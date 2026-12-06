@@ -126,28 +126,44 @@ function extractAdminNames(
   };
 }
 
+export interface PhotonPlaceSuggestion {
+  id: string;
+  label: string;
+  sublabel: string;
+  lat: number;
+  lng: number;
+  country: string;
+  state: string;
+  city: string;
+  district: string;
+}
+
+const HAS_GOOGLE_MAPS_KEY = Boolean(import.meta.env.VITE_GOOGLE_MAPS_API_KEY);
+
 function useGlobalAutocomplete(inputString: string) {
   const placesLib = useMapsLibrary('places');
   const sessionTokenRef = useRef<google.maps.places.AutocompleteSessionToken | null>(null);
   const lastFetchedKeyRef = useRef<string | null>(null);
 
   const [suggestions, setSuggestions] = useState<google.maps.places.AutocompleteSuggestion[]>([]);
+  const [photonSuggestions, setPhotonSuggestions] = useState<PhotonPlaceSuggestion[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const trimmed = inputString.trim();
 
   useEffect(() => {
-    if (!placesLib) return;
     if (trimmed === '') {
       lastFetchedKeyRef.current = null;
       setSuggestions([]);
+      setPhotonSuggestions([]);
       setErrorMsg(null);
       setIsLoading(false);
       return;
     }
 
-    const requestKey = `global::${trimmed}`;
+    const useGooglePlaces = Boolean(placesLib && HAS_GOOGLE_MAPS_KEY);
+    const requestKey = `${useGooglePlaces ? 'gmp' : 'photon'}::${trimmed}`;
     if (lastFetchedKeyRef.current === requestKey) return;
 
     let cancelled = false;
@@ -156,36 +172,89 @@ function useGlobalAutocomplete(inputString: string) {
     const timerId = window.setTimeout(() => {
       if (cancelled) return;
       lastFetchedKeyRef.current = requestKey;
-
-      const { AutocompleteSessionToken, AutocompleteSuggestion } = placesLib;
-      if (!sessionTokenRef.current) {
-        sessionTokenRef.current = new AutocompleteSessionToken();
-      }
-
       setIsLoading(true);
       setErrorMsg(null);
 
-      AutocompleteSuggestion.fetchAutocompleteSuggestions({
-        input: trimmed,
-        language: 'ko',
-        sessionToken: sessionTokenRef.current,
-      })
-        .then((res) => {
-          if (cancelled) return;
-          completed = true;
-          setSuggestions(res.suggestions);
-          setIsLoading(false);
+      if (useGooglePlaces && placesLib) {
+        const { AutocompleteSessionToken, AutocompleteSuggestion } = placesLib;
+        if (!sessionTokenRef.current) {
+          sessionTokenRef.current = new AutocompleteSessionToken();
+        }
+        AutocompleteSuggestion.fetchAutocompleteSuggestions({
+          input: trimmed,
+          language: 'ko',
+          sessionToken: sessionTokenRef.current,
         })
-        .catch((err: unknown) => {
-          if (cancelled) return;
-          completed = true;
-          setSuggestions([]);
-          setIsLoading(false);
-          if (isQuotaError(err)) {
-            window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-          }
-          setErrorMsg('장소 자동완성 요청에 실패했습니다.');
-        });
+          .then((res) => {
+            if (cancelled) return;
+            completed = true;
+            setSuggestions(res.suggestions);
+            setPhotonSuggestions([]);
+            setIsLoading(false);
+          })
+          .catch((err: unknown) => {
+            if (cancelled) return;
+            completed = true;
+            setSuggestions([]);
+            setIsLoading(false);
+            if (isQuotaError(err)) {
+              window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+            }
+            setErrorMsg('장소 자동완성 요청에 실패했습니다.');
+          });
+      } else {
+        fetch(`https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=6`)
+          .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP_${r.status}`))))
+          .then((data: {
+            features?: Array<{
+              geometry?: { coordinates?: [number, number] };
+              properties?: {
+                osm_id?: number;
+                name?: string;
+                country?: string;
+                state?: string;
+                city?: string;
+                district?: string;
+                suburb?: string;
+              };
+            }>;
+          }) => {
+            if (cancelled) return;
+            completed = true;
+            const list: PhotonPlaceSuggestion[] = [];
+            for (const f of data.features ?? []) {
+              const coords = f.geometry?.coordinates;
+              const p = f.properties;
+              if (!coords || coords.length < 2 || !p) continue;
+              const name = p.name || p.city || p.state || p.country;
+              if (!name) continue;
+              const sub = [p.country, p.state, p.city, p.district || p.suburb]
+                .filter(Boolean)
+                .join(' · ');
+              list.push({
+                id: `${p.osm_id ?? name}_${coords[1]}_${coords[0]}`,
+                label: name,
+                sublabel: sub,
+                lng: coords[0],
+                lat: coords[1],
+                country: p.country || '',
+                state: p.state || '',
+                city: p.city || p.name || '',
+                district: p.district || p.suburb || '',
+              });
+            }
+            setPhotonSuggestions(list);
+            setSuggestions([]);
+            setIsLoading(false);
+          })
+          .catch(() => {
+            if (cancelled) return;
+            completed = true;
+            setPhotonSuggestions([]);
+            setIsLoading(false);
+            setErrorMsg('전세계 장소 검색에 실패했습니다.');
+          });
+      }
     }, 320);
 
     return () => {
@@ -202,11 +271,12 @@ function useGlobalAutocomplete(inputString: string) {
     sessionTokenRef.current = null;
     lastFetchedKeyRef.current = null;
     setSuggestions([]);
+    setPhotonSuggestions([]);
     setErrorMsg(null);
     setIsLoading(false);
   }, []);
 
-  return { suggestions, isLoading, errorMsg, resetSession };
+  return { suggestions, photonSuggestions, isLoading, errorMsg, resetSession };
 }
 
 /** Inner Map Pan/Fit Controller */
@@ -259,8 +329,13 @@ export const KoreaGoogleMapModal: React.FC<KoreaGoogleMapModalProps> = ({
   const [scanError, setScanError] = useState<string | null>(null);
   const [attributions, setAttributions] = useState<string[]>([]);
 
-  const { suggestions, isLoading: isAutoLoading, errorMsg: autoError, resetSession } =
-    useGlobalAutocomplete(searchInput);
+  const {
+    suggestions,
+    photonSuggestions,
+    isLoading: isAutoLoading,
+    errorMsg: autoError,
+    resetSession,
+  } = useGlobalAutocomplete(searchInput);
 
   useEffect(() => {
     if (isOpen) {
@@ -472,6 +547,34 @@ export const KoreaGoogleMapModal: React.FC<KoreaGoogleMapModalProps> = ({
     [applyPlaceSelectionAndLaunch, resetSession]
   );
 
+  const handlePhotonSelect = useCallback(
+    (item: PhotonPlaceSuggestion) => {
+      const nearest = findNearestBaseCity(item.lat, item.lng);
+      const inKorea = isInsideKorea(item.lat, item.lng);
+      const region = inferGlobalRegion(item.country, item.state, item.lat, item.lng);
+      const prov = inKorea ? item.state || '대한민국' : item.country || item.state || '해외';
+      const next: KoreaCitySpec = {
+        ...nearest,
+        id: `custom_${item.lat.toFixed(4)}_${item.lng.toFixed(4)}`,
+        name: item.city || item.label,
+        englishName: item.label,
+        region,
+        province: prov,
+        districtName: item.district || item.state || item.label,
+        fullAddress: item.sublabel || undefined,
+        lat: item.lat,
+        lng: item.lng,
+        coordinates: formatCoords(item.lat, item.lng),
+        landmarks: [],
+        description: `${prov} ${item.label} 실제 건물·도로 3D 지형`,
+      };
+      setSearchInput('');
+      resetSession();
+      launchCityImmediately(next);
+    },
+    [launchCityImmediately, resetSession]
+  );
+
   const handleMapClick = useCallback(
     (e: { detail: { latLng?: google.maps.LatLngLiteral | null; placeId?: string | null } }) => {
       if (loadingMessage) return;
@@ -571,7 +674,8 @@ export const KoreaGoogleMapModal: React.FC<KoreaGoogleMapModalProps> = ({
                   className="w-full pl-9 pr-3 py-2 text-sm bg-[#131e33] border border-white/12 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:border-orange-500"
                 />
 
-                {(suggestions.length > 0 || isAutoLoading || autoError) && searchInput.trim() !== '' && (
+                {(suggestions.length > 0 || photonSuggestions.length > 0 || isAutoLoading || autoError) &&
+                  searchInput.trim() !== '' && (
                   <div className="absolute left-0 right-0 top-full mt-1.5 bg-[#0f182a] border border-white/15 rounded-xl shadow-2xl max-h-60 overflow-y-auto z-50">
                     {isAutoLoading && (
                       <div className="px-3.5 py-2.5 text-xs text-slate-400">
@@ -599,6 +703,23 @@ export const KoreaGoogleMapModal: React.FC<KoreaGoogleMapModalProps> = ({
                         </button>
                       );
                     })}
+                    {photonSuggestions.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handlePhotonSelect(item)}
+                        className="w-full text-left px-3.5 py-2.5 text-xs sm:text-sm text-slate-200 hover:bg-orange-500/20 hover:text-white border-b border-white/5 last:border-b-0 flex items-center justify-between gap-2.5 cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <MapPin className="w-3.5 h-3.5 text-orange-400 shrink-0" />
+                          <span className="truncate">
+                            {item.label}
+                            {item.sublabel ? ` (${item.sublabel})` : ''}
+                          </span>
+                        </span>
+                        <span className="text-[11px] text-orange-300 shrink-0">바로 불러오기</span>
+                      </button>
+                    ))}
                   </div>
                 )}
               </div>
@@ -639,47 +760,59 @@ export const KoreaGoogleMapModal: React.FC<KoreaGoogleMapModalProps> = ({
               </div>
             </div>
 
-            {/* Google Map Canvas */}
+            {/* Google Map Canvas (or zero-key fallback prompt) */}
             <div className="relative flex-1 w-full h-[300px] lg:h-full">
-              <GoogleMap
-                mapId="DEMO_MAP_ID"
-                defaultCenter={{ lat: 36.2, lng: 127.8 }}
-                defaultZoom={7}
-                mapTypeId={mapTypeId}
-                gestureHandling="greedy"
-                disableDefaultUI={true}
-                zoomControl={true}
-                internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-                onClick={handleMapClick}
-                className="w-full h-full"
-              >
-                <MapViewportController
-                  focusLat={focusCoords.lat}
-                  focusLng={focusCoords.lng}
-                  focusZoom={focusCoords.zoom}
-                  focusSeq={focusCoords.seq}
-                />
+              {HAS_GOOGLE_MAPS_KEY ? (
+                <GoogleMap
+                  mapId="DEMO_MAP_ID"
+                  defaultCenter={{ lat: 36.2, lng: 127.8 }}
+                  defaultZoom={7}
+                  mapTypeId={mapTypeId}
+                  gestureHandling="greedy"
+                  disableDefaultUI={true}
+                  zoomControl={true}
+                  internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
+                  onClick={handleMapClick}
+                  className="w-full h-full"
+                >
+                  <MapViewportController
+                    focusLat={focusCoords.lat}
+                    focusLng={focusCoords.lng}
+                    focusZoom={focusCoords.zoom}
+                    focusSeq={focusCoords.seq}
+                  />
 
-                {/* Korea + Global Major City Pins — single click launches that city immediately in 3D */}
-                {ALL_CITIES.map((city) => {
-                  const active = selectedBaseCity.id === city.id;
-                  return (
-                    <AdvancedMarker
-                      key={city.id}
-                      position={{ lat: city.lat, lng: city.lng }}
-                      title={`${city.name} (${city.province}) - 클릭 시 즉시 3D 불러오기`}
-                      onClick={() => launchCityImmediately(city)}
-                    >
-                      <Pin
-                        background={active ? '#f97316' : '#1e293b'}
-                        borderColor={active ? '#fff7ed' : city.accentColor}
-                        glyphColor={active ? '#ffffff' : city.accentColor}
-                        scale={active ? 1.15 : 0.92}
-                      />
-                    </AdvancedMarker>
-                  );
-                })}
-              </GoogleMap>
+                  {/* Korea + Global Major City Pins — single click launches that city immediately in 3D */}
+                  {ALL_CITIES.map((city) => {
+                    const active = selectedBaseCity.id === city.id;
+                    return (
+                      <AdvancedMarker
+                        key={city.id}
+                        position={{ lat: city.lat, lng: city.lng }}
+                        title={`${city.name} (${city.province}) - 클릭 시 즉시 3D 불러오기`}
+                        onClick={() => launchCityImmediately(city)}
+                      >
+                        <Pin
+                          background={active ? '#f97316' : '#1e293b'}
+                          borderColor={active ? '#fff7ed' : city.accentColor}
+                          glyphColor={active ? '#ffffff' : city.accentColor}
+                          scale={active ? 1.15 : 0.92}
+                        />
+                      </AdvancedMarker>
+                    );
+                  })}
+                </GoogleMap>
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-[#09101d]">
+                  <Globe className="w-10 h-10 text-sky-400 mb-3" />
+                  <h3 className="text-sm font-bold text-white">
+                    전세계 도시 · 장소 검색 및 우측 목록 선택 가능
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-2 max-w-sm leading-relaxed">
+                    현재 호스팅 환경에 Google Maps API 키가 설정되지 않아 인터랙티브 지도 타일만 비활성화되었습니다. 상단 검색창에서 전세계 어디든 검색하거나 우측 도시·구역을 클릭해 실제 3D 건물을 바로 불러올 수 있습니다.
+                  </p>
+                </div>
+              )}
             </div>
           </div>
 

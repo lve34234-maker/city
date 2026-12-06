@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Component, ErrorInfo, ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { APIProvider } from '@vis.gl/react-google-maps';
 import {
   Map,
@@ -33,6 +33,44 @@ const INITIAL_STATS: CityDestructionStats = {
 };
 
 const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
+
+interface ErrorBoundaryState {
+  hasError: boolean;
+  message: string;
+}
+
+class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { hasError: true, message: error.message || '알 수 없는 오류' };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('AppErrorBoundary:', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen w-full flex items-center justify-center bg-[#090d16] text-slate-100 p-6">
+          <div className="max-w-md w-full bg-[#101829] border border-white/15 rounded-2xl p-6 text-center shadow-2xl">
+            <h1 className="text-lg font-bold text-white">화면을 불러오는 중 문제가 발생했습니다</h1>
+            <p className="text-xs text-slate-400 mt-2 break-words">{this.state.message}</p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="mt-4 px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 text-white text-xs font-semibold cursor-pointer"
+            >
+              새로고침
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
@@ -199,11 +237,12 @@ export default function App() {
   }, [handleChangeMode, handleResetCity, handleSelectWeapon, interactionMode, mapModalOpen]);
 
   return (
-    <APIProvider
-      apiKey={MAPS_API_KEY}
-      language="ko"
-      libraries={['places', 'marker']}
-    >
+    <AppErrorBoundary>
+      <APIProvider
+        apiKey={MAPS_API_KEY}
+        language="ko"
+        libraries={['places', 'marker']}
+      >
       <div className="relative w-full h-full overflow-hidden bg-[#090d16]">
         {/* Demo Key Quota Banner (top-level state, persists cleanly) */}
         {quotaExceeded && (
@@ -375,6 +414,7 @@ export default function App() {
           onClose={() => setMapModalOpen(false)}
         />
       </div>
-    </APIProvider>
+      </APIProvider>
+    </AppErrorBoundary>
   );
 }
