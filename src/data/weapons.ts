@@ -34,8 +34,8 @@ export const WEAPONS: WeaponSpec[] = [
     damage: 165,
     impulse: 15,
     cooldownMs: 110,
-    accentHex: '#38bdf8',
-    description: '위성 이온 포가 조준한 지점의 고층·저층 부위만 정밀하게 절단합니다.',
+    accentHex: '#ef4444',
+    description: '적색 고출력 레이저 빔이 조준한 지점의 고층·저층 부위만 정밀하게 절단합니다.',
   },
   {
     id: 'nuke',

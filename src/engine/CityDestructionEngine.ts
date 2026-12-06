@@ -23,6 +23,7 @@ import { DestructibleBuilding, DestructibleSegment } from './types';
 // Reusable scratch math helpers (zero GC inside animation loop)
 const _v1 = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
+const _v3 = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
 const _dummy = new THREE.Object3D();
 const _color = new THREE.Color();
@@ -154,6 +155,9 @@ export class CityDestructionEngine {
   private isPointerDown = false;
   private isLaserFiring = false;
   private laserBeamGroup: THREE.Group;
+  private laserShaft!: THREE.Group;
+  private laserHotspot!: THREE.Mesh;
+  private laserRing!: THREE.Mesh;
   private reticleMesh: THREE.Mesh;
   private hoverPoint = new THREE.Vector3();
   private hasHoverPoint = false;
@@ -261,7 +265,8 @@ export class CityDestructionEngine {
     this.scene.add(this.reticleMesh);
     this.laserBeamGroup = this.createLaserBeam();
     this.laserBeamGroup.visible = false;
-    this.scene.add(this.laserBeamGroup);
+    this.laserRing.visible = false;
+    this.scene.add(this.laserBeamGroup, this.laserRing);
     this.scene.add(this.fxGroup);
 
     // GPU Post-Processing Bloom pipeline (skipped on software GL to avoid latency)
@@ -423,40 +428,79 @@ export class CityDestructionEngine {
 
   private createLaserBeam(): THREE.Group {
     const g = new THREE.Group();
-    const coreGeo = new THREE.CylinderGeometry(0.42, 0.42, 130, 12);
-    coreGeo.translate(0, 65, 0);
-    const coreMat = new THREE.MeshBasicMaterial({ color: '#f0f9ff' });
+    this.laserShaft = new THREE.Group();
+
+    // Unit-length cylinders oriented along +Z from z=0 (below player eye-line) to z=1 (target)
+    const coreGeo = new THREE.CylinderGeometry(0.16, 0.34, 1, 12);
+    coreGeo.rotateX(Math.PI / 2);
+    coreGeo.translate(0, 0, 0.5);
+    const coreMat = new THREE.MeshBasicMaterial({ color: '#fff1f2' });
     const core = new THREE.Mesh(coreGeo, coreMat);
 
-    const outerGeo = new THREE.CylinderGeometry(1.35, 1.65, 130, 14);
-    outerGeo.translate(0, 65, 0);
-    const outerMat = new THREE.MeshBasicMaterial({
-      color: '#38bdf8',
+    const midGeo = new THREE.CylinderGeometry(0.42, 0.85, 1, 14);
+    midGeo.rotateX(Math.PI / 2);
+    midGeo.translate(0, 0, 0.5);
+    const midMat = new THREE.MeshBasicMaterial({
+      color: '#ef4444',
       transparent: true,
-      opacity: 0.48,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+    const mid = new THREE.Mesh(midGeo, midMat);
+
+    const outerGeo = new THREE.CylinderGeometry(0.85, 1.45, 1, 14);
+    outerGeo.rotateX(Math.PI / 2);
+    outerGeo.translate(0, 0, 0.5);
+    const outerMat = new THREE.MeshBasicMaterial({
+      color: '#dc2626',
+      transparent: true,
+      opacity: 0.32,
       depthWrite: false,
     });
     const outer = new THREE.Mesh(outerGeo, outerMat);
 
-    const ringGeo = new THREE.RingGeometry(1.2, 3.2, 24);
+    this.laserShaft.add(core, mid, outer);
+
+    this.laserHotspot = new THREE.Mesh(
+      new THREE.SphereGeometry(1.45, 14, 14),
+      new THREE.MeshBasicMaterial({ color: '#fecaca', transparent: true, opacity: 0.92 })
+    );
+
+    const ringGeo = new THREE.RingGeometry(1.3, 3.6, 28);
     ringGeo.rotateX(-Math.PI / 2);
     const ringMat = new THREE.MeshBasicMaterial({
-      color: '#7dd3fc',
+      color: '#f87171',
       transparent: true,
-      opacity: 0.85,
+      opacity: 0.88,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
-    const ring = new THREE.Mesh(ringGeo, ringMat);
-    ring.position.y = 0.12;
+    this.laserRing = new THREE.Mesh(ringGeo, ringMat);
 
-    const hotspot = new THREE.Mesh(
-      new THREE.SphereGeometry(1.35, 12, 12),
-      new THREE.MeshBasicMaterial({ color: '#e0f2fe', transparent: true, opacity: 0.9 })
-    );
-
-    g.add(core, outer, ring, hotspot);
+    g.add(this.laserShaft, this.laserHotspot);
     return g;
+  }
+
+  private aimLaserAt(target: THREE.Vector3) {
+    // Emit from slightly below the player's camera forward sightline toward target
+    const camUp = _v1.set(0, 1, 0).applyQuaternion(this.camera.quaternion);
+    const camFwd = _v2.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
+    const origin = _v3
+      .copy(this.camera.position)
+      .addScaledVector(camFwd, 4.8)
+      .addScaledVector(camUp, -2.05);
+
+    const dist = Math.max(0.6, origin.distanceTo(target));
+    this.laserBeamGroup.position.copy(origin);
+    this.laserBeamGroup.lookAt(target);
+
+    const t = performance.now() * 0.032;
+    const pulse = 0.88 + Math.sin(t) * 0.16;
+    this.laserShaft.scale.set(pulse, pulse, dist);
+    this.laserHotspot.position.set(0, 0, dist);
+    this.laserHotspot.scale.setScalar(0.95 + Math.sin(t * 1.25) * 0.22);
+
+    this.laserRing.position.set(target.x, Math.max(0.12, target.y + 0.12), target.z);
   }
 
   public async loadCity(city: KoreaCitySpec, resetCamera = true) {
@@ -574,6 +618,7 @@ export class CityDestructionEngine {
     }
     this.isLaserFiring = false;
     this.laserBeamGroup.visible = false;
+    this.laserRing.visible = false;
   }
 
   public setInteractionMode(mode: InteractionMode) {
@@ -606,6 +651,7 @@ export class CityDestructionEngine {
       this.reticleMesh.visible = false;
       this.isLaserFiring = false;
       this.laserBeamGroup.visible = false;
+      this.laserRing.visible = false;
       this.renderer.domElement.style.cursor = 'grab';
     } else {
       this.renderer.domElement.style.cursor = 'crosshair';
@@ -721,6 +767,7 @@ export class CityDestructionEngine {
 
     this.isLaserFiring = false;
     this.laserBeamGroup.visible = false;
+    this.laserRing.visible = false;
   }
 
   private bindEvents() {
@@ -796,6 +843,8 @@ export class CityDestructionEngine {
       if (this.activeWeapon === 'laser') {
         this.isLaserFiring = true;
         this.laserBeamGroup.visible = true;
+        this.laserRing.visible = true;
+        this.aimLaserAt(pt);
         this.fireWeaponAt(pt);
       } else {
         this.fireWeaponAt(pt);
@@ -807,6 +856,7 @@ export class CityDestructionEngine {
     this.isPointerDown = false;
     this.isLaserFiring = false;
     this.laserBeamGroup.visible = false;
+    this.laserRing.visible = false;
   };
 
   public fireWeaponAt(target: THREE.Vector3) {
@@ -844,11 +894,14 @@ export class CityDestructionEngine {
       const startPt = new THREE.Vector3(target.x - 32, Math.max(76, target.y + 52), target.z - 22);
       this.spawnProjectile('meteor', startPt, strikePt, 48);
     } else if (spec.id === 'laser') {
-      // Laser beam ends precisely at the impacted 3D point height!
-      this.laserBeamGroup.position.set(target.x, Math.max(0, target.y), target.z);
-      this.applyExplosionDamage(target, 5.2, spec.damage, spec.impulse, '#38bdf8', false);
-      this.spawnFlashCore(target, 3.2, '#e0f2fe', 0.14);
-      this.spawnParticles(target, 7, 0x38bdf8, 9, 1.0);
+      // Red laser beam fires from just below the player's camera viewpoint straight into the 3D target point!
+      this.aimLaserAt(target);
+      this.applyExplosionDamage(target, 5.2, spec.damage, spec.impulse, '#ef4444', false);
+      this.spawnFlashCore(target, 3.2, '#fecaca', 0.14);
+      this.spawnParticles(target, 7, 0xef4444, 9, 1.0);
+      this.flashLight.position.set(target.x, Math.max(3, target.y + 3), target.z);
+      this.flashLight.color.set('#ef4444');
+      this.flashLight.intensity = 16;
       if (target.y < 1.2) this.addScorchCrater(target, 3.8);
       this.shakeIntensity = Math.max(this.shakeIntensity, 0.35);
     } else if (spec.id === 'nuke') {
@@ -1598,8 +1651,8 @@ export class CityDestructionEngine {
   private updateLaser(dt: number) {
     if (!this.isLaserFiring || this.activeWeapon !== 'laser' || !this.hasHoverPoint) return;
 
-    this.laserBeamGroup.position.set(this.hoverPoint.x, Math.max(0, this.hoverPoint.y), this.hoverPoint.z);
-    this.laserBeamGroup.rotation.y += dt * 9;
+    this.aimLaserAt(this.hoverPoint);
+    this.laserRing.rotation.y += dt * 7;
     const spec = WEAPONS.find((w) => w.id === 'laser')!;
     const now = performance.now();
     if (now - this.lastShotTime >= spec.cooldownMs) {
