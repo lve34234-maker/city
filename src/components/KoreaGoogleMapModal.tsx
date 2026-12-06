@@ -1,0 +1,858 @@
+/// <reference types="google.maps" />
+// Source: Google Maps Platform Code Assist (adapted for Korea 도·시·구 selector)
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Map as GoogleMap,
+  AdvancedMarker,
+  Pin,
+  useMap,
+  useMapsLibrary,
+} from '@vis.gl/react-google-maps';
+import { Compass, Globe, Layers, MapPin, Navigation, Search, X } from 'lucide-react';
+import { ALL_CITIES, KOREA_REGIONS } from '../data/koreaCities';
+import {
+  DistrictPreset,
+  KoreaCitySpec,
+  KoreaRegion,
+  TerrainType,
+} from '../types/city';
+
+interface KoreaGoogleMapModalProps {
+  isOpen: boolean;
+  currentCity: KoreaCitySpec;
+  cityDestructionHistory: Record<string, number>;
+  onSelectCity: (city: KoreaCitySpec) => void;
+  onClose: () => void;
+}
+
+function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('OVER_QUERY_LIMIT') ||
+    msg.includes('QuotaExceededError') ||
+    msg.includes('OverQuotaMapError')
+  );
+}
+
+function formatCoords(lat: number, lng: number): string {
+  const latDir = lat >= 0 ? 'N' : 'S';
+  const lngDir = lng >= 0 ? 'E' : 'W';
+  return `${Math.abs(lat).toFixed(2)}°${latDir} ${Math.abs(lng).toFixed(2)}°${lngDir}`;
+}
+
+function isInsideKorea(lat: number, lng: number): boolean {
+  return lat >= 33.0 && lat <= 38.7 && lng >= 124.5 && lng <= 132.0;
+}
+
+function inferGlobalRegion(
+  country: string,
+  province: string,
+  lat: number,
+  lng: number
+): KoreaRegion {
+  if (
+    country.includes('대한민국') ||
+    country.includes('Korea') ||
+    isInsideKorea(lat, lng)
+  ) {
+    if (province.includes('서울') || province.includes('인천') || province.includes('경기')) {
+      return '수도권';
+    }
+    if (
+      province.includes('강원') ||
+      province.includes('대전') ||
+      province.includes('세종') ||
+      province.includes('충청')
+    ) {
+      return '강원·충청';
+    }
+    if (
+      province.includes('부산') ||
+      province.includes('대구') ||
+      province.includes('울산') ||
+      province.includes('경상')
+    ) {
+      return '영남권';
+    }
+    if (
+      province.includes('광주') ||
+      province.includes('전라') ||
+      province.includes('전북') ||
+      province.includes('전남') ||
+      province.includes('제주')
+    ) {
+      return '호남·제주';
+    }
+    if (lat < 33.7) return '호남·제주';
+    if (lat > 36.9 && lng < 127.8) return '수도권';
+    if (lng > 128.1 && lat < 36.6) return '영남권';
+    if (lat > 36.2) return '강원·충청';
+    return '호남·제주';
+  }
+  if (lng >= 90 && lng <= 150 && lat >= -10 && lat <= 55) {
+    return '해외·아시아';
+  }
+  return '해외·미주/유럽/기타';
+}
+
+function findNearestBaseCity(lat: number, lng: number): KoreaCitySpec {
+  let best = ALL_CITIES[0];
+  let bestDist = Infinity;
+  for (const c of ALL_CITIES) {
+    const d = (c.lat - lat) ** 2 + (c.lng - lng) ** 2;
+    if (d < bestDist) {
+      bestDist = d;
+      best = c;
+    }
+  }
+  return best;
+}
+
+function extractAdminNames(
+  comps: google.maps.places.AddressComponent[] | undefined | null
+): { country: string; province: string; locality: string; sub1: string; sub2: string } {
+  if (!comps || comps.length === 0) {
+    return { country: '', province: '', locality: '', sub1: '', sub2: '' };
+  }
+  const findComp = (t: string) => comps.find((c) => c.types.includes(t))?.longText ?? '';
+  return {
+    country: findComp('country'),
+    province: findComp('administrative_area_level_1'),
+    locality: findComp('locality') || findComp('administrative_area_level_2'),
+    sub1: findComp('sublocality_level_1'),
+    sub2: findComp('sublocality_level_2'),
+  };
+}
+
+function useGlobalAutocomplete(inputString: string) {
+  const placesLib = useMapsLibrary('places');
+  const sessionTokenRef = useRef<google.maps.places.AutocompleteSessionToken | null>(null);
+  const lastFetchedKeyRef = useRef<string | null>(null);
+
+  const [suggestions, setSuggestions] = useState<google.maps.places.AutocompleteSuggestion[]>([]);
+  const [isLoading, setIsLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const trimmed = inputString.trim();
+
+  useEffect(() => {
+    if (!placesLib) return;
+    if (trimmed === '') {
+      lastFetchedKeyRef.current = null;
+      setSuggestions([]);
+      setErrorMsg(null);
+      setIsLoading(false);
+      return;
+    }
+
+    const requestKey = `global::${trimmed}`;
+    if (lastFetchedKeyRef.current === requestKey) return;
+
+    let cancelled = false;
+    let completed = false;
+
+    const timerId = window.setTimeout(() => {
+      if (cancelled) return;
+      lastFetchedKeyRef.current = requestKey;
+
+      const { AutocompleteSessionToken, AutocompleteSuggestion } = placesLib;
+      if (!sessionTokenRef.current) {
+        sessionTokenRef.current = new AutocompleteSessionToken();
+      }
+
+      setIsLoading(true);
+      setErrorMsg(null);
+
+      AutocompleteSuggestion.fetchAutocompleteSuggestions({
+        input: trimmed,
+        language: 'ko',
+        sessionToken: sessionTokenRef.current,
+      })
+        .then((res) => {
+          if (cancelled) return;
+          completed = true;
+          setSuggestions(res.suggestions);
+          setIsLoading(false);
+        })
+        .catch((err: unknown) => {
+          if (cancelled) return;
+          completed = true;
+          setSuggestions([]);
+          setIsLoading(false);
+          if (isQuotaError(err)) {
+            window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+          }
+          setErrorMsg('장소 자동완성 요청에 실패했습니다.');
+        });
+    }, 320);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+      if (!completed && lastFetchedKeyRef.current === requestKey) {
+        lastFetchedKeyRef.current = null;
+        setIsLoading(false);
+      }
+    };
+  }, [placesLib, trimmed]);
+
+  const resetSession = useCallback(() => {
+    sessionTokenRef.current = null;
+    lastFetchedKeyRef.current = null;
+    setSuggestions([]);
+    setErrorMsg(null);
+    setIsLoading(false);
+  }, []);
+
+  return { suggestions, isLoading, errorMsg, resetSession };
+}
+
+/** Inner Map Pan/Fit Controller */
+const MapViewportController: React.FC<{
+  focusLat: number;
+  focusLng: number;
+  focusZoom: number;
+  focusSeq: number;
+}> = ({ focusLat, focusLng, focusZoom, focusSeq }) => {
+  const map = useMap();
+
+  useEffect(() => {
+    if (!map || focusSeq === 0) return;
+    map.panTo({ lat: focusLat, lng: focusLng });
+    map.setZoom(focusZoom);
+  }, [map, focusLat, focusLng, focusZoom, focusSeq]);
+
+  return null;
+};
+
+export const KoreaGoogleMapModal: React.FC<KoreaGoogleMapModalProps> = ({
+  isOpen,
+  currentCity,
+  cityDestructionHistory,
+  onSelectCity,
+  onClose,
+}) => {
+  const placesLib = useMapsLibrary('places');
+
+  const [regionFilter, setRegionFilter] = useState<(typeof KOREA_REGIONS)[number]>('전체');
+  const [searchInput, setSearchInput] = useState('');
+  const [mapTypeId, setMapTypeId] = useState<'roadmap' | 'hybrid'>('roadmap');
+
+  const [selectedBaseCity, setSelectedBaseCity] = useState<KoreaCitySpec>(currentCity);
+  const [draftCity, setDraftCity] = useState<KoreaCitySpec>(currentCity);
+
+  const [focusCoords, setFocusCoords] = useState<{
+    lat: number;
+    lng: number;
+    zoom: number;
+    seq: number;
+  }>({
+    lat: currentCity.lat,
+    lng: currentCity.lng,
+    zoom: 12,
+    seq: 1,
+  });
+
+  const [loadingMessage, setLoadingMessage] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [attributions, setAttributions] = useState<string[]>([]);
+
+  const { suggestions, isLoading: isAutoLoading, errorMsg: autoError, resetSession } =
+    useGlobalAutocomplete(searchInput);
+
+  useEffect(() => {
+    if (isOpen) {
+      setSelectedBaseCity(currentCity);
+      setDraftCity(currentCity);
+      setLoadingMessage(null);
+      setScanError(null);
+      setFocusCoords((prev) => ({
+        lat: currentCity.lat,
+        lng: currentCity.lng,
+        zoom: currentCity.districtName ? 13 : 11,
+        seq: prev.seq + 1,
+      }));
+    }
+  }, [isOpen, currentCity]);
+
+  const filteredCities = useMemo(() => {
+    return ALL_CITIES.filter((c) => regionFilter === '전체' || c.region === regionFilter);
+  }, [regionFilter]);
+
+  /** Immediately load the chosen city into 3D and close modal */
+  const launchCityImmediately = useCallback(
+    (city: KoreaCitySpec) => {
+      setLoadingMessage(null);
+      onSelectCity(city);
+      onClose();
+    },
+    [onClose, onSelectCity]
+  );
+
+  /**
+   * Resolves accurate Korean 도·시·구 administrative address via Places API (quick timeout)
+   * and immediately launches exact real-world 3D building/road reconstruction at (lat, lng).
+   */
+  const launchLocationImmediateWithAdmin = useCallback(
+    async (
+      seedCity: KoreaCitySpec,
+      nearestBase: KoreaCitySpec,
+      resolveAdminFromNearby: boolean
+    ) => {
+      if (!placesLib || !resolveAdminFromNearby) {
+        launchCityImmediately(seedCity);
+        return;
+      }
+
+      setLoadingMessage('선택한 위치의 행정구역 확인 중...');
+      setScanError(null);
+
+      try {
+        const searchPromise = placesLib.Place.searchNearby({
+          fields: ['displayName', 'formattedAddress', 'addressComponents'],
+          locationRestriction: {
+            center: { lat: seedCity.lat, lng: seedCity.lng },
+            radius: 500,
+          },
+          maxResultCount: 1,
+          language: 'ko',
+          internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
+        } as google.maps.places.SearchNearbyRequest);
+
+        const timeoutPromise = new Promise<null>((resolve) =>
+          window.setTimeout(() => resolve(null), 900)
+        );
+        const result = await Promise.race([searchPromise, timeoutPromise]);
+
+        if (!result || !result.places || result.places.length === 0) {
+          launchCityImmediately(seedCity);
+          return;
+        }
+
+        const p = result.places[0];
+        let resolvedCity = { ...seedCity };
+        if (p.addressComponents) {
+          const admin = extractAdminNames(p.addressComponents);
+          const inKorea =
+            admin.country.includes('대한민국') ||
+            admin.country.includes('Korea') ||
+            isInsideKorea(seedCity.lat, seedCity.lng);
+
+          if (admin.country || admin.province || admin.locality || admin.sub1) {
+            const prov = inKorea
+              ? admin.province || nearestBase.province
+              : admin.country || admin.province || '해외';
+            const cityLabel =
+              admin.locality || admin.province || admin.sub1 || p.displayName || prov;
+            const distLabel =
+              [admin.sub1, admin.sub2].filter(Boolean).join(' ') ||
+              (inKorea ? p.displayName : admin.province) ||
+              '';
+            resolvedCity = {
+              ...resolvedCity,
+              name: cityLabel,
+              province: prov,
+              region: inferGlobalRegion(admin.country, prov, seedCity.lat, seedCity.lng),
+              districtName: distLabel || resolvedCity.districtName,
+              fullAddress: p.formattedAddress ?? resolvedCity.fullAddress,
+              landmarks: [],
+              description: `${prov} ${cityLabel} ${distLabel} 실제 3D 건물·도로 지형`,
+            };
+          }
+        }
+        launchCityImmediately(resolvedCity);
+      } catch (err: unknown) {
+        if (isQuotaError(err)) {
+          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+        }
+        launchCityImmediately(seedCity);
+      }
+    },
+    [launchCityImmediately, placesLib]
+  );
+
+  const applyDistrictPresetImmediate = useCallback(
+    (base: KoreaCitySpec, d: DistrictPreset) => {
+      const terrain: TerrainType = d.terrainOverride ?? base.terrain;
+      const next: KoreaCitySpec = {
+        ...base,
+        id: `${base.id}_${d.name}`,
+        districtName: d.name,
+        lat: d.lat,
+        lng: d.lng,
+        coordinates: formatCoords(d.lat, d.lng),
+        terrain,
+        waterDirection: d.waterDirection ?? base.waterDirection,
+        density: Math.min(1.0, Math.max(0.65, base.density + (d.densityBoost ?? 0))),
+        maxHeight: Math.max(11, base.maxHeight + (d.maxHeightBoost ?? 0)),
+        hanokRatio: d.hanokRatio ?? base.hanokRatio,
+        industrialRatio: d.industrialRatio ?? base.industrialRatio,
+      };
+      launchCityImmediately(next);
+    },
+    [launchCityImmediately]
+  );
+
+  const applyPlaceSelectionAndLaunch = useCallback(
+    async (place: google.maps.places.Place) => {
+      setLoadingMessage('선택한 장소를 3D 도시로 불러오는 중...');
+      try {
+        await place.fetchFields({
+          fields: ['displayName', 'formattedAddress', 'addressComponents', 'location'],
+        });
+
+        const loc = place.location;
+        if (!loc) {
+          setLoadingMessage(null);
+          return;
+        }
+        const lat = typeof loc.lat === 'function' ? loc.lat() : Number(loc.lat);
+        const lng = typeof loc.lng === 'function' ? loc.lng() : Number(loc.lng);
+
+        const admin = extractAdminNames(place.addressComponents);
+        const inKorea =
+          admin.country.includes('대한민국') ||
+          admin.country.includes('Korea') ||
+          isInsideKorea(lat, lng);
+        const province = inKorea
+          ? admin.province || '대한민국'
+          : admin.country || admin.province || '해외';
+        const display = place.displayName || admin.locality || province;
+
+        const nearest = findNearestBaseCity(lat, lng);
+        const region = inferGlobalRegion(admin.country, admin.province, lat, lng);
+        const districtLabel =
+          [admin.sub1, admin.sub2].filter(Boolean).join(' · ') ||
+          (!inKorea && admin.province && admin.province !== display ? admin.province : display);
+
+        const attrTexts = (place.attributions ?? [])
+          .map((a) => a.provider)
+          .filter((v): v is string => Boolean(v));
+        setAttributions(attrTexts);
+
+        const next: KoreaCitySpec = {
+          ...nearest,
+          id: `custom_${lat.toFixed(4)}_${lng.toFixed(4)}`,
+          name: admin.locality || admin.sub1 || display,
+          englishName: display,
+          region,
+          province,
+          districtName: districtLabel,
+          fullAddress: place.formattedAddress ?? undefined,
+          lat,
+          lng,
+          coordinates: formatCoords(lat, lng),
+          landmarks: [],
+          description:
+            place.formattedAddress || `${province} ${districtLabel} 실제 건물·도로 3D 지형`,
+        };
+
+        await launchLocationImmediateWithAdmin(next, nearest, false);
+      } catch (err: unknown) {
+        if (isQuotaError(err)) {
+          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+        }
+        setLoadingMessage(null);
+        setScanError('장소 상세 정보를 불러오지 못했습니다.');
+      }
+    },
+    [launchLocationImmediateWithAdmin]
+  );
+
+  const handleSuggestionSelect = useCallback(
+    async (suggestion: google.maps.places.AutocompleteSuggestion) => {
+      if (!suggestion.placePrediction) return;
+      const place = suggestion.placePrediction.toPlace();
+      setSearchInput('');
+      resetSession();
+      await applyPlaceSelectionAndLaunch(place);
+    },
+    [applyPlaceSelectionAndLaunch, resetSession]
+  );
+
+  const handleMapClick = useCallback(
+    (e: { detail: { latLng?: google.maps.LatLngLiteral | null; placeId?: string | null } }) => {
+      if (loadingMessage) return;
+
+      if (e.detail.placeId && placesLib) {
+        const place = new placesLib.Place({
+          id: e.detail.placeId,
+          requestedLanguage: 'ko',
+        });
+        void applyPlaceSelectionAndLaunch(place);
+        return;
+      }
+
+      if (e.detail.latLng) {
+        const { lat, lng } = e.detail.latLng;
+        const nearest = findNearestBaseCity(lat, lng);
+        const inKorea = isInsideKorea(lat, lng);
+        const isFar = Math.hypot(lat - nearest.lat, lng - nearest.lng) > 0.08;
+        const seedCity: KoreaCitySpec = {
+          ...nearest,
+          id: `pin_${lat.toFixed(4)}_${lng.toFixed(4)}`,
+          name: inKorea
+            ? isFar
+              ? `${nearest.province} 선택 지역`
+              : nearest.name
+            : isFar
+              ? '해외 선택 도시'
+              : nearest.name,
+          province: inKorea ? nearest.province : isFar ? '해외' : nearest.province,
+          region: inferGlobalRegion('', nearest.province, lat, lng),
+          districtName: formatCoords(lat, lng),
+          lat,
+          lng,
+          coordinates: formatCoords(lat, lng),
+          landmarks: [],
+        };
+        setSelectedBaseCity(nearest);
+        setDraftCity(seedCity);
+        void launchLocationImmediateWithAdmin(seedCity, nearest, true);
+      }
+    },
+    [applyPlaceSelectionAndLaunch, launchLocationImmediateWithAdmin, loadingMessage, placesLib]
+  );
+
+  if (!isOpen) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-40 flex items-center justify-center p-3 sm:p-5 bg-black/80"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Google 지도 전세계 도시·구역 선택"
+    >
+      <div className="relative w-full max-w-6xl h-[90vh] flex flex-col bg-[#0b1220] border border-white/15 rounded-2xl shadow-2xl overflow-hidden">
+        {/* Quick non-blocking Loading Indicator when clicking directly on map */}
+        {loadingMessage && (
+          <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/65">
+            <div className="px-5 py-3.5 rounded-xl bg-[#0e1729] border border-orange-500/60 text-sm font-semibold text-white shadow-2xl">
+              {loadingMessage}
+            </div>
+          </div>
+        )}
+
+        {/* Header */}
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/10 shrink-0">
+          <div>
+            <h2 className="text-base sm:text-lg font-bold text-white tracking-tight">
+              Google 지도 기반 전세계 도시 · 구역 실제 지형 선택
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              한국 및 전세계 어디든 검색·지도 클릭 시 해당 좌표의 실제 건물·도로 배치를 그대로 3D로 불러옵니다
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+            aria-label="닫기"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 flex-1 min-h-0">
+          {/* Left: Interactive Google Map (1-click instant 3D launch!) */}
+          <div className="lg:col-span-7 relative flex flex-col min-h-[300px] lg:min-h-0 border-b lg:border-b-0 lg:border-r border-white/10 bg-[#080d18]">
+            {/* Search Bar */}
+            <div className="p-3 bg-[#0c1424] border-b border-white/10 flex flex-col sm:flex-row gap-2 z-20 relative">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
+                  placeholder="한국·전세계 도시/장소 검색 (예: 강남역, 도쿄 시부야, 뉴욕 타임스퀘어, 파리 에펠탑)"
+                  className="w-full pl-9 pr-3 py-2 text-sm bg-[#131e33] border border-white/12 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:border-orange-500"
+                />
+
+                {(suggestions.length > 0 || isAutoLoading || autoError) && searchInput.trim() !== '' && (
+                  <div className="absolute left-0 right-0 top-full mt-1.5 bg-[#0f182a] border border-white/15 rounded-xl shadow-2xl max-h-60 overflow-y-auto z-50">
+                    {isAutoLoading && (
+                      <div className="px-3.5 py-2.5 text-xs text-slate-400">
+                        전세계 도시 · 장소 검색 중...
+                      </div>
+                    )}
+                    {autoError && (
+                      <div className="px-3.5 py-2.5 text-xs text-amber-300">{autoError}</div>
+                    )}
+                    {suggestions.map((sug) => {
+                      const pred = sug.placePrediction;
+                      if (!pred) return null;
+                      return (
+                        <button
+                          key={pred.placeId || pred.text.text}
+                          type="button"
+                          onClick={() => void handleSuggestionSelect(sug)}
+                          className="w-full text-left px-3.5 py-2.5 text-xs sm:text-sm text-slate-200 hover:bg-orange-500/20 hover:text-white border-b border-white/5 last:border-b-0 flex items-center justify-between gap-2.5 cursor-pointer"
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <MapPin className="w-3.5 h-3.5 text-orange-400 shrink-0" />
+                            <span className="truncate">{pred.text.text}</span>
+                          </span>
+                          <span className="text-[11px] text-orange-300 shrink-0">바로 불러오기</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMapTypeId((prev) => (prev === 'roadmap' ? 'hybrid' : 'roadmap'))
+                  }
+                  className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-[#152238] hover:bg-[#1c2d4a] text-xs font-medium text-slate-200 border border-white/10 cursor-pointer whitespace-nowrap"
+                >
+                  <Layers className="w-3.5 h-3.5 text-sky-400" />
+                  <span>{mapTypeId === 'roadmap' ? '위성' : '지도'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setFocusCoords((prev) => ({ lat: 36.2, lng: 127.8, zoom: 7, seq: prev.seq + 1 }))
+                  }
+                  className="flex items-center gap-1 px-2.5 py-2 rounded-lg bg-[#152238] hover:bg-[#1c2d4a] text-xs font-medium text-slate-200 border border-white/10 cursor-pointer whitespace-nowrap"
+                  title="대한민국 전체 보기"
+                >
+                  <Compass className="w-3.5 h-3.5 text-slate-300" />
+                  <span>한국</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setFocusCoords((prev) => ({ lat: 24, lng: 15, zoom: 2, seq: prev.seq + 1 }))
+                  }
+                  className="flex items-center gap-1 px-2.5 py-2 rounded-lg bg-[#152238] hover:bg-[#1c2d4a] text-xs font-medium text-slate-200 border border-white/10 cursor-pointer whitespace-nowrap"
+                  title="전세계 보기"
+                >
+                  <Globe className="w-3.5 h-3.5 text-emerald-300" />
+                  <span>세계</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Google Map Canvas */}
+            <div className="relative flex-1 w-full h-[300px] lg:h-full">
+              <GoogleMap
+                mapId="DEMO_MAP_ID"
+                defaultCenter={{ lat: 36.2, lng: 127.8 }}
+                defaultZoom={7}
+                mapTypeId={mapTypeId}
+                gestureHandling="greedy"
+                disableDefaultUI={true}
+                zoomControl={true}
+                internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
+                onClick={handleMapClick}
+                className="w-full h-full"
+              >
+                <MapViewportController
+                  focusLat={focusCoords.lat}
+                  focusLng={focusCoords.lng}
+                  focusZoom={focusCoords.zoom}
+                  focusSeq={focusCoords.seq}
+                />
+
+                {/* Korea + Global Major City Pins — single click launches that city immediately in 3D */}
+                {ALL_CITIES.map((city) => {
+                  const active = selectedBaseCity.id === city.id;
+                  return (
+                    <AdvancedMarker
+                      key={city.id}
+                      position={{ lat: city.lat, lng: city.lng }}
+                      title={`${city.name} (${city.province}) - 클릭 시 즉시 3D 불러오기`}
+                      onClick={() => launchCityImmediately(city)}
+                    >
+                      <Pin
+                        background={active ? '#f97316' : '#1e293b'}
+                        borderColor={active ? '#fff7ed' : city.accentColor}
+                        glyphColor={active ? '#ffffff' : city.accentColor}
+                        scale={active ? 1.15 : 0.92}
+                      />
+                    </AdvancedMarker>
+                  );
+                })}
+              </GoogleMap>
+            </div>
+          </div>
+
+          {/* Right: 도·시·구 Quick-Click Selector */}
+          <div className="lg:col-span-5 flex flex-col min-h-0 p-4 bg-[#0b1220]">
+            {/* Region Filter */}
+            <div className="flex items-center gap-1 p-1 bg-[#121c30] rounded-lg border border-white/10 overflow-x-auto shrink-0 mb-3">
+              {KOREA_REGIONS.map((reg) => {
+                const active = regionFilter === reg;
+                return (
+                  <button
+                    key={reg}
+                    type="button"
+                    onClick={() => {
+                      setRegionFilter(reg);
+                      if (reg === '해외·아시아') {
+                        setFocusCoords((prev) => ({ lat: 24, lng: 118, zoom: 3, seq: prev.seq + 1 }));
+                      } else if (reg === '해외·미주/유럽/기타') {
+                        setFocusCoords((prev) => ({ lat: 30, lng: -10, zoom: 2, seq: prev.seq + 1 }));
+                      } else if (reg !== '전체') {
+                        setFocusCoords((prev) => ({ lat: 36.2, lng: 127.8, zoom: 7, seq: prev.seq + 1 }));
+                      }
+                    }}
+                    className={`px-2.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      active ? 'bg-orange-500 text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {reg}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* 1단계 국가·도시 */}
+            <div className="flex items-center justify-between text-[11px] font-semibold text-slate-400 mb-1.5">
+              <span>1단계 · 한국 및 해외 주요 도시 (클릭: 세부 지역 · 출격: 즉시 로드)</span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-2 gap-2 max-h-44 overflow-y-auto custom-scrollbar pr-1 mb-3 shrink-0">
+              {filteredCities.map((city) => {
+                const isSelected = selectedBaseCity.id === city.id;
+                const dmg = cityDestructionHistory[city.id] ?? 0;
+                return (
+                  <div
+                    key={city.id}
+                    className={`flex items-center justify-between rounded-lg border transition-colors ${
+                      isSelected
+                        ? 'bg-orange-500/15 border-orange-500/80 text-white'
+                        : 'bg-[#121b2d] border-white/10 text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isSelected) {
+                          launchCityImmediately(city);
+                          return;
+                        }
+                        setSelectedBaseCity(city);
+                        setDraftCity(city);
+                        setScanError(null);
+                        setFocusCoords((prev) => ({
+                          lat: city.lat,
+                          lng: city.lng,
+                          zoom: 12,
+                          seq: prev.seq + 1,
+                        }));
+                      }}
+                      className="flex-1 text-left px-2.5 py-2 min-w-0 cursor-pointer"
+                    >
+                      <div className="text-xs font-semibold truncate">{city.name}</div>
+                      <div className="text-[10px] text-slate-400 truncate mt-0.5">
+                        {dmg > 0 ? `파괴율 ${dmg.toFixed(0)}%` : city.province}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => launchCityImmediately(city)}
+                      className="px-2 py-2 mr-1 rounded text-[11px] font-semibold text-orange-300 hover:text-white hover:bg-orange-500/30 cursor-pointer shrink-0"
+                      title={`${city.name} 즉시 3D 불러오기`}
+                    >
+                      출격
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* 2단계 주요 구역 — Clicking ANY district immediately loads it in 3D */}
+            <div className="text-[11px] font-semibold text-slate-400 mb-1.5">
+              2단계 · {selectedBaseCity.name} 주요 구역 클릭 즉시 3D 불러오기
+            </div>
+            <div className="flex flex-wrap gap-1.5 mb-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => launchCityImmediately(selectedBaseCity)}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-semibold border bg-sky-500/20 border-sky-400/70 text-sky-100 hover:bg-sky-500/35 cursor-pointer transition-colors"
+              >
+                {selectedBaseCity.name} 전체 바로 불러오기
+              </button>
+              {selectedBaseCity.districts?.map((d) => {
+                const active = draftCity.districtName === d.name;
+                return (
+                  <button
+                    key={d.name}
+                    type="button"
+                    onClick={() => applyDistrictPresetImmediate(selectedBaseCity, d)}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-orange-500/25 border-orange-400 text-orange-100'
+                        : 'bg-[#121b2d] border-white/10 text-slate-200 hover:border-orange-400/70 hover:bg-orange-500/15'
+                    }`}
+                  >
+                    {d.name}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Active Target Preview + Nearby Scan */}
+            <div className="flex-1 min-h-0 flex flex-col justify-between bg-[#10192b] border border-white/12 rounded-xl p-3.5 overflow-y-auto custom-scrollbar">
+              <div>
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-orange-400 font-semibold">
+                      {draftCity.province} · {draftCity.region}
+                    </div>
+                    <h3 className="text-sm font-bold text-white truncate mt-0.5">
+                      {draftCity.name}{' '}
+                      {draftCity.districtName ? `· ${draftCity.districtName}` : ''}
+                    </h3>
+                  </div>
+                  <span className="font-mono-tabular text-[11px] text-slate-400 shrink-0">
+                    {draftCity.coordinates}
+                  </span>
+                </div>
+
+                {draftCity.fullAddress && (
+                  <p className="text-[11px] text-sky-300 mt-1 truncate">{draftCity.fullAddress}</p>
+                )}
+
+                <p className="text-xs text-slate-300 mt-1.5 leading-relaxed">
+                  {draftCity.description}
+                </p>
+
+                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#18253d] border border-sky-400/30 text-[11px] text-sky-200">
+                    <Globe className="w-3 h-3 text-sky-400" />
+                    실제 지도 건물 · 높이 · 도로 실시간 3D 추출
+                  </span>
+                </div>
+
+                {scanError && <p className="text-xs text-amber-300 mt-2">{scanError}</p>}
+                {attributions.length > 0 && (
+                  <p className="text-[10px] text-slate-500 mt-2">
+                    제공: {attributions.join(', ')}
+                  </p>
+                )}
+              </div>
+
+              <div className="mt-4 pt-3 border-t border-white/10 flex flex-col sm:flex-row gap-2">
+                <button
+                  type="button"
+                  onClick={() => launchCityImmediately(draftCity)}
+                  className="flex-1 flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-white text-xs sm:text-sm font-bold cursor-pointer transition-colors shadow-lg"
+                >
+                  <Navigation className="w-4 h-4" />
+                  <span>이 구역 실제 3D 지형 불러오기</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

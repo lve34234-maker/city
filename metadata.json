@@ -1,0 +1,6 @@
+{
+  "name": "대한민국 3D 도시 파괴 시뮬레이터",
+  "description": "대한민국 전국 12개 주요 도시와 랜드마크를 3D로 구현하여 미사일, 운석, 궤도 레이저, 핵탄두, 대지진, 토네이도 등 다양한 무기로 파괴할 수 있는 인터랙티브 3D 시뮬레이터입니다.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
