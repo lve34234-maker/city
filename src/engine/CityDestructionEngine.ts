@@ -8,17 +8,21 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
   CameraPreset,
   CityDestructionStats,
+  CreatureId,
   InteractionMode,
   KoreaCitySpec,
   WeaponId,
+  WeaponSpec,
 } from '../types/city';
-import { WEAPONS } from '../data/weapons';
+import { WEAPON_MAP, WEAPONS } from '../data/weapons';
 import { createCityMaterialLibrary, CityMaterialLibrary } from './materials';
 import { buildCityScene, BuiltCityResult } from './cityBuilder';
 import { buildRealCityScene } from './realCityBuilder';
 import { loadRealWorldCityGeo, RealWorldGeoData } from './realWorldLoader';
 import { soundEngine } from './sound';
 import { DestructibleBuilding, DestructibleSegment } from './types';
+import { CityCreatureManager } from './creatures';
+import { updateVehicleVisuals } from './vehicles';
 
 // Reusable scratch math helpers (zero GC inside animation loop)
 const _v1 = new THREE.Vector3();
@@ -52,11 +56,12 @@ interface ParticleItem {
 }
 
 interface ProjectileEntity {
-  kind: 'missile' | 'meteor' | 'nuke_bomb';
+  kind: 'missile' | 'meteor' | 'nuke_bomb' | 'carpet' | 'lava' | 'submunition';
   mesh: THREE.Group;
   pos: THREE.Vector3;
   target: THREE.Vector3;
   vel: THREE.Vector3;
+  gravity?: number;
   weapon: WeaponId;
   trailTimer: number;
 }
@@ -105,6 +110,42 @@ interface TornadoEntity {
   damageTimer: number;
 }
 
+interface BlackHoleEntity {
+  group: THREE.Group;
+  ring: THREE.Mesh;
+  pos: THREE.Vector3;
+  radius: number;
+  age: number;
+  duration: number;
+  detonated: boolean;
+}
+
+interface AntiGravityEntity {
+  origin: THREE.Vector3;
+  ring: THREE.Mesh;
+  radius: number;
+  age: number;
+  duration: number;
+  slammed: boolean;
+}
+
+interface TransientFxEntity {
+  obj: THREE.Object3D;
+  age: number;
+  duration: number;
+  kind: 'beam' | 'bolt' | 'dome' | 'pillar';
+}
+
+interface DelayedStrikeEntity {
+  delay: number;
+  pos: THREE.Vector3;
+  weapon: WeaponId;
+  radius: number;
+  damage: number;
+  impulse: number;
+  color: string;
+}
+
 export interface EngineCallbacks {
   onStatsChange: (stats: CityDestructionStats) => void;
   onLandmarkDestroyed: (landmarkName: string) => void;
@@ -131,6 +172,12 @@ export class CityDestructionEngine {
 
   private matLib: CityMaterialLibrary | null = null;
   private builtCity: BuiltCityResult | null = null;
+  private creatureManager: CityCreatureManager | null = null;
+  private summonedCreatures: Record<CreatureId, boolean> = {
+    godzilla: false,
+    dialga: false,
+    pikachu: false,
+  };
   private currentCity: KoreaCitySpec | null = null;
   private currentRealGeo: RealWorldGeoData | null = null;
   private loadAbortController: AbortController | null = null;
@@ -141,6 +188,10 @@ export class CityDestructionEngine {
   private activeWeapon: WeaponId = 'missile';
   private lastShotTime = 0;
   private shotsFired = 0;
+  private lastFrameMs = 0;
+  private smoothedFrameMs = 16.7;
+  private isLowFpsProtected = false;
+  private lowFpsProtectionUntil = 0;
 
   // Camera transition & shake
   private camPresetActive = false;
@@ -184,6 +235,10 @@ export class CityDestructionEngine {
   private mushroomClouds: MushroomCloudEntity[] = [];
   private earthquakes: EarthquakeWaveEntity[] = [];
   private tornadoes: TornadoEntity[] = [];
+  private blackholes: BlackHoleEntity[] = [];
+  private antigravities: AntiGravityEntity[] = [];
+  private transientFx: TransientFxEntity[] = [];
+  private delayedStrikes: DelayedStrikeEntity[] = [];
   private craters: THREE.Mesh[] = [];
   private fissures: THREE.Mesh[] = [];
   private fxGroup = new THREE.Group();
@@ -538,6 +593,10 @@ export class CityDestructionEngine {
     this.clearCurrentCity();
     this.currentCity = city;
     this.shotsFired = 0;
+    this.lastFrameMs = 0;
+    this.smoothedFrameMs = this.isSoftwareGl ? 95 : 16.7;
+    this.isLowFpsProtected = false;
+    this.lowFpsProtectionUntil = 0;
     this.matLib = createCityMaterialLibrary(this.renderer, city.groundTint);
 
     if (geoData && (geoData.buildings.length > 0 || geoData.roads.length > 0 || geoData.waterPolygons.length > 0)) {
@@ -561,10 +620,35 @@ export class CityDestructionEngine {
 
     this.scene.add(this.builtCity.cityGroup);
 
+    // Register Godzilla, Dialga, and Pikachu (initially unsummoned until player toggles summon)
+    this.creatureManager = new CityCreatureManager(this.builtCity, this.isSoftwareGl);
+    this.creatureManager.syncSummonedState(this.summonedCreatures);
+    this.scene.add(this.creatureManager.group);
+
     if (resetCamera) {
       this.setCameraPreset('aerial');
     }
     this.emitStats(true);
+  }
+
+  public toggleCreatureSummon(id: CreatureId): boolean {
+    const next = !this.summonedCreatures[id];
+    this.summonedCreatures[id] = next;
+    this.creatureManager?.setSummoned(id, next);
+
+    if (next && this.creatureManager) {
+      const pose = this.creatureManager.getCreaturePose(id);
+      const waveColor =
+        id === 'godzilla' ? '#38bdf8' : id === 'dialga' ? '#60a5fa' : '#facc15';
+      this.spawnShockwave(
+        new THREE.Vector3(pose.pos.x, 0.2, pose.pos.z),
+        id === 'godzilla' ? 14 : id === 'dialga' ? 10 : 6,
+        waveColor,
+        0.7
+      );
+      this.setCameraPreset(id);
+    }
+    return next;
   }
 
   public resetCity() {
@@ -610,7 +694,7 @@ export class CityDestructionEngine {
 
   public setWeapon(weapon: WeaponId) {
     this.activeWeapon = weapon;
-    const spec = WEAPONS.find((w) => w.id === weapon);
+    const spec = WEAPON_MAP[weapon] ?? WEAPONS[0];
     if (spec) {
       (this.reticleMesh.material as THREE.MeshBasicMaterial).color.set(spec.accentHex);
       const scale = Math.max(0.65, spec.blastRadius / 11);
@@ -619,6 +703,7 @@ export class CityDestructionEngine {
     this.isLaserFiring = false;
     this.laserBeamGroup.visible = false;
     this.laserRing.visible = false;
+    soundEngine.stopLaserBeamSound();
   }
 
   public setInteractionMode(mode: InteractionMode) {
@@ -652,6 +737,7 @@ export class CityDestructionEngine {
       this.isLaserFiring = false;
       this.laserBeamGroup.visible = false;
       this.laserRing.visible = false;
+      soundEngine.stopLaserBeamSound();
       this.renderer.domElement.style.cursor = 'grab';
     } else {
       this.renderer.domElement.style.cursor = 'crosshair';
@@ -666,6 +752,17 @@ export class CityDestructionEngine {
     } else if (preset === 'low') {
       this.camTargetPos.set(34, 14, 40);
       this.camTargetLook.set(0, 6, -4);
+    } else if (preset === 'godzilla' || preset === 'dialga' || preset === 'pikachu') {
+      if (this.creatureManager) {
+        const pose = this.creatureManager.getCreaturePose(preset);
+        this.creatureManager.triggerCreature(preset);
+        this.camTargetPos.set(
+          pose.pos.x + pose.viewDist * 0.72,
+          pose.height + pose.viewDist * 0.25,
+          pose.pos.z + pose.viewDist * 0.85
+        );
+        this.camTargetLook.set(pose.pos.x, pose.height * 0.78, pose.pos.z);
+      }
     } else if (preset === 'landmark') {
       const realLm = this.currentRealGeo?.matchedLandmarks[0];
       if (realLm) {
@@ -694,6 +791,12 @@ export class CityDestructionEngine {
   }
 
   private clearCurrentCity() {
+    soundEngine.stopLaserBeamSound();
+    if (this.creatureManager) {
+      this.scene.remove(this.creatureManager.group);
+      this.creatureManager.dispose();
+      this.creatureManager = null;
+    }
     if (this.builtCity) {
       this.scene.remove(this.builtCity.cityGroup);
       this.builtCity.disposables.geometries.forEach((g) => g.dispose());
@@ -725,6 +828,13 @@ export class CityDestructionEngine {
     this.earthquakes = [];
     this.tornadoes.forEach((t) => this.fxGroup.remove(t.group));
     this.tornadoes = [];
+    this.blackholes.forEach((b) => this.fxGroup.remove(b.group));
+    this.blackholes = [];
+    this.antigravities.forEach((a) => this.fxGroup.remove(a.ring));
+    this.antigravities = [];
+    this.transientFx.forEach((fx) => this.fxGroup.remove(fx.obj));
+    this.transientFx = [];
+    this.delayedStrikes = [];
     this.craters.forEach((c) => {
       this.fxGroup.remove(c);
       c.geometry.dispose();
@@ -775,6 +885,7 @@ export class CityDestructionEngine {
     canvas.addEventListener('pointermove', this.onPointerMove);
     canvas.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('blur', this.onPointerUp);
     window.addEventListener('resize', this.onResize);
     canvas.addEventListener('webglcontextlost', this.onContextLost);
     canvas.addEventListener('contextmenu', this.onContextMenu);
@@ -844,6 +955,7 @@ export class CityDestructionEngine {
         this.isLaserFiring = true;
         this.laserBeamGroup.visible = true;
         this.laserRing.visible = true;
+        soundEngine.startLaserBeamSound();
         this.aimLaserAt(pt);
         this.fireWeaponAt(pt);
       } else {
@@ -857,14 +969,23 @@ export class CityDestructionEngine {
     this.isLaserFiring = false;
     this.laserBeamGroup.visible = false;
     this.laserRing.visible = false;
+    soundEngine.stopLaserBeamSound();
   };
 
+  private getEffectiveCooldownMs(spec: WeaponSpec): number {
+    if (!this.isLowFpsProtected) return 0;
+    return spec.id === 'laser'
+      ? 160
+      : Math.max(260, Math.min(spec.cooldownMs, 850));
+  }
+
   public fireWeaponAt(target: THREE.Vector3) {
-    const spec = WEAPONS.find((w) => w.id === this.activeWeapon);
+    const spec = WEAPON_MAP[this.activeWeapon];
     if (!spec) return;
 
     const now = performance.now();
-    if (now - this.lastShotTime < spec.cooldownMs) return;
+    const effectiveCooldownMs = this.getEffectiveCooldownMs(spec);
+    if (effectiveCooldownMs > 0 && now - this.lastShotTime < effectiveCooldownMs) return;
     this.lastShotTime = now;
     this.shotsFired += 1;
     this.statsDirty = true;
@@ -872,7 +993,6 @@ export class CityDestructionEngine {
     soundEngine.playWeaponLaunch(spec.id);
 
     if (spec.id === 'missile') {
-      // Precision cluster of 3 missiles converging right onto exact clicked 3D target point
       for (let i = 0; i < 3; i++) {
         const spread = i === 0 ? 0 : 1.4;
         const offsetX = (Math.random() - 0.5) * spread * 2;
@@ -894,7 +1014,6 @@ export class CityDestructionEngine {
       const startPt = new THREE.Vector3(target.x - 32, Math.max(76, target.y + 52), target.z - 22);
       this.spawnProjectile('meteor', startPt, strikePt, 48);
     } else if (spec.id === 'laser') {
-      // Red laser beam fires from just below the player's camera viewpoint straight into the 3D target point!
       this.aimLaserAt(target);
       this.applyExplosionDamage(target, 5.2, spec.damage, spec.impulse, '#ef4444', false);
       this.spawnFlashCore(target, 3.2, '#fecaca', 0.14);
@@ -912,48 +1031,76 @@ export class CityDestructionEngine {
       this.spawnEarthquake(new THREE.Vector3(target.x, 0, target.z), spec.blastRadius);
     } else if (spec.id === 'tornado') {
       this.spawnTornado(new THREE.Vector3(target.x, 0, target.z));
+    } else if (spec.id === 'virus') {
+      this.spawnVirusInfection(target, spec.blastRadius);
+    } else if (spec.id === 'blackhole') {
+      this.spawnBlackHole(new THREE.Vector3(target.x, Math.max(6, target.y + 5), target.z), spec.blastRadius);
+    } else if (spec.id === 'blizzard') {
+      this.spawnBlizzard(target, spec.blastRadius, spec.damage, spec.impulse);
+    } else if (spec.id === 'railgun') {
+      this.fireRailgun(target, spec.blastRadius, spec.damage, spec.impulse);
+    } else if (spec.id === 'carpet_bomb') {
+      this.fireCarpetBomb(target, spec.damage, spec.impulse);
+    } else if (spec.id === 'lightning_storm') {
+      this.fireLightningStorm(target, spec.blastRadius, spec.damage, spec.impulse);
+    } else if (spec.id === 'antigravity') {
+      this.spawnAntiGravity(new THREE.Vector3(target.x, 0.3, target.z), spec.blastRadius);
+    } else if (spec.id === 'volcano') {
+      this.fireVolcano(target, spec.blastRadius, spec.damage, spec.impulse);
+    } else if (spec.id === 'cluster_bomb') {
+      this.fireClusterBomb(target, spec.damage, spec.impulse);
+    } else if (spec.id === 'sonic_boom') {
+      this.fireSonicBoom(target, spec.blastRadius, spec.damage, spec.impulse);
+    } else if (spec.id === 'solar_flare') {
+      this.fireSolarFlare(target, spec.blastRadius, spec.damage, spec.impulse);
+    } else if (spec.id === 'emp_storm') {
+      this.fireEmpStorm(target, spec.blastRadius, spec.damage, spec.impulse);
     }
   }
 
   private spawnProjectile(
-    kind: 'missile' | 'meteor' | 'nuke_bomb',
+    kind: ProjectileEntity['kind'],
     start: THREE.Vector3,
     target: THREE.Vector3,
-    speed: number
+    speed: number,
+    customVel?: THREE.Vector3,
+    gravity = 0
   ) {
     const group = new THREE.Group();
-    if (kind === 'missile') {
+    if (kind === 'missile' || kind === 'carpet' || kind === 'submunition') {
+      const col = kind === 'submunition' ? '#fb7185' : '#f97316';
       const body = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.24, 0.28, 2.2, 8),
+        new THREE.CylinderGeometry(0.22, 0.26, kind === 'submunition' ? 1.4 : 2.2, 8),
         new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.75, roughness: 0.25 })
       );
       body.rotation.x = Math.PI / 2;
       const tip = new THREE.Mesh(
-        new THREE.ConeGeometry(0.24, 0.7, 8),
-        new THREE.MeshBasicMaterial({ color: '#f97316' })
+        new THREE.ConeGeometry(0.24, 0.65, 8),
+        new THREE.MeshBasicMaterial({ color: col })
       );
       tip.rotation.x = Math.PI / 2;
-      tip.position.z = 1.45;
+      tip.position.z = kind === 'submunition' ? 0.95 : 1.45;
       const thruster = new THREE.Mesh(
-        new THREE.ConeGeometry(0.32, 1.3, 8),
+        new THREE.ConeGeometry(0.28, 1.1, 8),
         new THREE.MeshBasicMaterial({ color: '#fde047', transparent: true, opacity: 0.9 })
       );
       thruster.rotation.x = -Math.PI / 2;
-      thruster.position.z = -1.75;
+      thruster.position.z = -1.55;
       group.add(body, tip, thruster);
-    } else if (kind === 'meteor') {
+    } else if (kind === 'meteor' || kind === 'lava') {
+      const isLava = kind === 'lava';
       const rock = new THREE.Mesh(
-        new THREE.DodecahedronGeometry(2.3, 1),
+        new THREE.DodecahedronGeometry(isLava ? 0.95 : 2.3, 1),
         new THREE.MeshStandardMaterial({
-          color: '#3b251e',
-          emissive: '#ea580c',
-          emissiveIntensity: 1.8,
+          color: isLava ? '#7c2d12' : '#3b251e',
+          emissive: isLava ? '#f97316' : '#ea580c',
+          emissiveIntensity: isLava ? 2.4 : 1.8,
           roughness: 0.9,
         })
       );
       const aura = new THREE.Mesh(
-        new THREE.SphereGeometry(3.2, 12, 12),
-        new THREE.MeshBasicMaterial({ color: '#fb923c', transparent: true, opacity: 0.42 })
+        new THREE.SphereGeometry(isLava ? 1.35 : 3.2, 10, 10),
+        new THREE.MeshBasicMaterial({ color: '#fb923c', transparent: true, opacity: 0.44 })
       );
       group.add(rock, aura);
     } else {
@@ -972,19 +1119,40 @@ export class CityDestructionEngine {
     group.lookAt(target);
     this.fxGroup.add(group);
 
-    const dir = target.clone().sub(start).normalize();
+    const vel = customVel ? customVel.clone() : target.clone().sub(start).normalize().multiplyScalar(speed);
+    const weapon: WeaponId =
+      kind === 'missile'
+        ? 'missile'
+        : kind === 'meteor'
+          ? 'meteor'
+          : kind === 'nuke_bomb'
+            ? 'nuke'
+            : kind === 'lava'
+              ? 'volcano'
+              : kind === 'carpet'
+                ? 'carpet_bomb'
+                : 'cluster_bomb';
     this.projectiles.push({
       kind,
       mesh: group,
       pos: start.clone(),
       target: target.clone(),
-      vel: dir.multiplyScalar(speed),
-      weapon: kind === 'missile' ? 'missile' : kind === 'meteor' ? 'meteor' : 'nuke',
+      vel,
+      gravity,
+      weapon,
       trailTimer: 0,
     });
   }
 
   private spawnFlashCore(pos: THREE.Vector3, maxScale: number, colorHex: string, duration = 0.22) {
+    if (this.flashCores.length >= 26) {
+      const oldest = this.flashCores.shift();
+      if (oldest) {
+        this.fxGroup.remove(oldest.mesh);
+        oldest.mesh.geometry.dispose();
+        (oldest.mesh.material as THREE.Material).dispose();
+      }
+    }
     const geo = new THREE.SphereGeometry(1, 14, 12);
     const mat = new THREE.MeshBasicMaterial({
       color: colorHex,
@@ -1000,6 +1168,14 @@ export class CityDestructionEngine {
   }
 
   private spawnShockwave(pos: THREE.Vector3, maxRadius: number, colorHex: string, duration = 0.65) {
+    if (this.shockwaves.length >= 26) {
+      const oldest = this.shockwaves.shift();
+      if (oldest) {
+        this.fxGroup.remove(oldest.mesh);
+        oldest.mesh.geometry.dispose();
+        (oldest.mesh.material as THREE.Material).dispose();
+      }
+    }
     const geo = new THREE.RingGeometry(0.75, 1.28, 40);
     geo.rotateX(-Math.PI / 2);
     const mat = new THREE.MeshBasicMaterial({
@@ -1022,6 +1198,10 @@ export class CityDestructionEngine {
   }
 
   private spawnMushroomCloud(pos: THREE.Vector3) {
+    if (this.mushroomClouds.length >= 6) {
+      const oldest = this.mushroomClouds.shift();
+      if (oldest) this.fxGroup.remove(oldest.group);
+    }
     const group = new THREE.Group();
     group.position.set(pos.x, Math.max(0, pos.y * 0.3), pos.z);
 
@@ -1169,6 +1349,390 @@ export class CityDestructionEngine {
       duration: 5.5,
       damageTimer: 0,
     });
+  }
+
+  private infectSegment(seg: DestructibleSegment, speed: number) {
+    if (seg.destroyed || seg.infected) return;
+    seg.infected = true;
+    seg.meltProgress = 0;
+    seg.meltSpeed = speed;
+    seg.meltSporeTimer = 0.05;
+    seg.initialScaleX = seg.mesh.scale.x;
+    seg.initialScaleY = seg.mesh.scale.y;
+    seg.initialScaleZ = seg.mesh.scale.z;
+    seg.initialPosY = seg.mesh.position.y;
+
+    if (!seg.materialCloned) {
+      const cloned = (seg.mesh.material as THREE.MeshStandardMaterial).clone();
+      seg.mesh.material = cloned;
+      seg.materialCloned = true;
+    }
+    const mat = seg.mesh.material as THREE.MeshStandardMaterial;
+    mat.color.lerp(_color.setHex(0x4ade80), 0.48);
+    mat.emissive.setHex(0x22c55e);
+    mat.emissiveIntensity = 0.75;
+  }
+
+  private spawnVirusInfection(center: THREE.Vector3, radius: number) {
+    if (!this.builtCity) return;
+    this.spawnShockwave(center, radius * 1.1, '#4ade80', 0.7);
+    this.spawnFlashCore(center, 4.4, '#a3e635', 0.25);
+    this.spawnParticles(center, 20, 0x22c55e, 10, 1.8);
+    this.spawnParticles(center, 12, 0xa855f7, 7, 1.4);
+    this.flashLight.position.set(center.x, Math.max(4, center.y + 4), center.z);
+    this.flashLight.color.set('#4ade80');
+    this.flashLight.intensity = 18;
+    this.shakeIntensity = Math.max(this.shakeIntensity, 0.55);
+
+    const radiusSq = radius * radius;
+    for (const b of this.builtCity.buildings) {
+      if (b.destroyed) continue;
+      // Check if any intact segment or building footprint is inside virus cloud radius
+      const dxB = b.center.x - center.x;
+      const dzB = b.center.z - center.z;
+      let hitBuilding = dxB * dxB + dzB * dzB <= radiusSq;
+
+      if (!hitBuilding) {
+        for (const seg of b.segments) {
+          if (seg.destroyed) continue;
+          seg.mesh.getWorldPosition(seg.worldPos);
+          const dx = seg.worldPos.x - center.x;
+          const dy = seg.worldPos.y - center.y;
+          const dz = seg.worldPos.z - center.z;
+          if (dx * dx + dy * dy + dz * dz <= radiusSq) {
+            hitBuilding = true;
+            break;
+          }
+        }
+      }
+
+      if (hitBuilding) {
+        // Always infect topmost intact segment first so building melts from the roof downward!
+        let topSeg: DestructibleSegment | null = null;
+        let maxTopY = -Infinity;
+        for (const seg of b.segments) {
+          if (seg.destroyed) continue;
+          const topY = seg.basePosition.y + seg.halfExtents.y;
+          if (topY > maxTopY) {
+            maxTopY = topY;
+            topSeg = seg;
+          }
+        }
+        if (topSeg && !topSeg.infected) {
+          this.infectSegment(topSeg, 0.34 + Math.random() * 0.14);
+        }
+      }
+    }
+  }
+
+  private spawnBlackHole(pos: THREE.Vector3, radius: number) {
+    const group = new THREE.Group();
+    group.position.copy(pos);
+
+    const core = new THREE.Mesh(
+      new THREE.SphereGeometry(2.1, 18, 16),
+      new THREE.MeshBasicMaterial({ color: '#05030a' })
+    );
+    const halo = new THREE.Mesh(
+      new THREE.SphereGeometry(2.85, 16, 14),
+      new THREE.MeshBasicMaterial({
+        color: '#8b5cf6',
+        transparent: true,
+        opacity: 0.38,
+        side: THREE.BackSide,
+      })
+    );
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(4.4, 0.48, 10, 32),
+      new THREE.MeshBasicMaterial({
+        color: '#c084fc',
+        transparent: true,
+        opacity: 0.85,
+      })
+    );
+    ring.rotation.x = Math.PI * 0.42;
+    group.add(core, halo, ring);
+    this.fxGroup.add(group);
+
+    this.blackholes.push({
+      group,
+      ring,
+      pos: pos.clone(),
+      radius,
+      age: 0,
+      duration: 2.1,
+      detonated: false,
+    });
+    this.flashLight.position.copy(pos);
+    this.flashLight.color.set('#8b5cf6');
+    this.flashLight.intensity = 20;
+  }
+
+  private spawnBlizzard(center: THREE.Vector3, radius: number, damage: number, impulse: number) {
+    const domeGeo = new THREE.SphereGeometry(radius, 22, 16, 0, Math.PI * 2, 0, Math.PI * 0.52);
+    const domeMat = new THREE.MeshBasicMaterial({
+      color: '#bae6fd',
+      transparent: true,
+      opacity: 0.36,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const dome = new THREE.Mesh(domeGeo, domeMat);
+    dome.position.set(center.x, 0.1, center.z);
+    this.fxGroup.add(dome);
+    this.transientFx.push({ obj: dome, age: 0, duration: 1.3, kind: 'dome' });
+
+    this.spawnShockwave(center, radius, '#38bdf8', 0.75);
+    this.spawnParticles(center, 36, 0xe0f2fe, 14, 1.9);
+    this.spawnParticles(center, 18, 0x38bdf8, 11, 2.2);
+
+    if (this.builtCity) {
+      const rSq = radius * radius;
+      for (const seg of this.builtCity.segments) {
+        if (seg.destroyed) continue;
+        seg.mesh.getWorldPosition(seg.worldPos);
+        const dx = seg.worldPos.x - center.x;
+        const dz = seg.worldPos.z - center.z;
+        if (dx * dx + dz * dz <= rSq) {
+          if (!seg.materialCloned) {
+            seg.mesh.material = (seg.mesh.material as THREE.MeshStandardMaterial).clone();
+            seg.materialCloned = true;
+          }
+          const mat = seg.mesh.material as THREE.MeshStandardMaterial;
+          mat.color.lerp(_color.setHex(0xbae6fd), 0.52);
+          mat.emissive.setHex(0x0284c7);
+          mat.emissiveIntensity = 0.25;
+        }
+      }
+    }
+
+    this.applyExplosionDamage(center, radius, damage, impulse, '#38bdf8', false);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 1.05);
+  }
+
+  private fireRailgun(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
+    const camUp = _v1.set(0, 1, 0).applyQuaternion(this.camera.quaternion);
+    const camFwd = _v2.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
+    const origin = _v3
+      .copy(this.camera.position)
+      .addScaledVector(camFwd, 3.6)
+      .addScaledVector(camUp, -1.6);
+
+    const dist = Math.max(2, origin.distanceTo(target)) + 28;
+    const beamGroup = new THREE.Group();
+    const coreGeo = new THREE.CylinderGeometry(0.24, 0.24, dist, 10);
+    coreGeo.rotateX(Math.PI / 2);
+    coreGeo.translate(0, 0, dist * 0.5);
+    const core = new THREE.Mesh(coreGeo, new THREE.MeshBasicMaterial({ color: '#ecfeff' }));
+
+    const outerGeo = new THREE.CylinderGeometry(0.85, 0.85, dist, 12);
+    outerGeo.rotateX(Math.PI / 2);
+    outerGeo.translate(0, 0, dist * 0.5);
+    const outer = new THREE.Mesh(
+      outerGeo,
+      new THREE.MeshBasicMaterial({
+        color: '#06b6d4',
+        transparent: true,
+        opacity: 0.62,
+        depthWrite: false,
+      })
+    );
+    beamGroup.add(core, outer);
+    beamGroup.position.copy(origin);
+    beamGroup.lookAt(target);
+    this.fxGroup.add(beamGroup);
+    this.transientFx.push({ obj: beamGroup, age: 0, duration: 0.36, kind: 'beam' });
+
+    this.spawnFlashCore(target, 6.2, '#cffafe', 0.24);
+    this.spawnShockwave(target, radius * 1.4, '#06b6d4', 0.45);
+    this.spawnParticles(target, 24, 0x22d3ee, 18, 1.8);
+    this.applyExplosionDamage(target, radius, damage, impulse, '#06b6d4', true);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 1.6);
+  }
+
+  private fireCarpetBomb(target: THREE.Vector3, damage: number, impulse: number) {
+    const camFwd = _v2.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
+    camFwd.y = 0;
+    if (camFwd.lengthSq() < 0.01) camFwd.set(0, 0, -1);
+    camFwd.normalize();
+
+    for (let i = 0; i < 10; i++) {
+      const along = (i - 4.5) * 4.4;
+      const side = (Math.random() - 0.5) * 5.0;
+      const strikePt = new THREE.Vector3(
+        target.x + camFwd.x * along - camFwd.z * side,
+        Math.max(0, target.y * 0.4),
+        target.z + camFwd.z * along + camFwd.x * side
+      );
+      const startPt = new THREE.Vector3(
+        strikePt.x - camFwd.x * 16,
+        54 + i * 2.5,
+        strikePt.z - camFwd.z * 16
+      );
+      this.spawnProjectile('carpet', startPt, strikePt, 66);
+      this.delayedStrikes.push({
+        delay: 0.55 + i * 0.06,
+        pos: strikePt,
+        weapon: 'carpet_bomb',
+        radius: 6.5,
+        damage: damage * 0.65,
+        impulse,
+        color: '#fb923c',
+      });
+    }
+  }
+
+  private fireLightningStorm(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
+    for (let i = 0; i < 7; i++) {
+      const ang = (i / 7) * Math.PI * 2 + Math.random() * 0.5;
+      const dist = i === 0 ? 0 : 4 + Math.random() * (radius * 0.72);
+      const pt = new THREE.Vector3(
+        target.x + Math.cos(ang) * dist,
+        i === 0 ? Math.max(0, target.y) : 0.4,
+        target.z + Math.sin(ang) * dist
+      );
+
+      // Jagged multi-segment lightning bolt from sky
+      const boltGroup = new THREE.Group();
+      const segs = 6;
+      let curX = pt.x + (Math.random() - 0.5) * 8;
+      let curY = 72;
+      let curZ = pt.z + (Math.random() - 0.5) * 8;
+      for (let s = 1; s <= segs; s++) {
+        const t = s / segs;
+        const nextX = THREE.MathUtils.lerp(curX, pt.x, t) + (s === segs ? 0 : (Math.random() - 0.5) * 4.2);
+        const nextY = THREE.MathUtils.lerp(72, pt.y, t);
+        const nextZ = THREE.MathUtils.lerp(curZ, pt.z, t) + (s === segs ? 0 : (Math.random() - 0.5) * 4.2);
+        const segLen = Math.hypot(nextX - curX, nextY - curY, nextZ - curZ);
+        const cylGeo = new THREE.CylinderGeometry(0.28, 0.36, segLen, 6);
+        cylGeo.rotateX(Math.PI / 2);
+        const cyl = new THREE.Mesh(
+          cylGeo,
+          new THREE.MeshBasicMaterial({ color: s % 2 === 0 ? '#fef08a' : '#facc15' })
+        );
+        cyl.position.set((curX + nextX) * 0.5, (curY + nextY) * 0.5, (curZ + nextZ) * 0.5);
+        cyl.lookAt(nextX, nextY, nextZ);
+        boltGroup.add(cyl);
+        curX = nextX;
+        curY = nextY;
+        curZ = nextZ;
+      }
+      this.fxGroup.add(boltGroup);
+      this.transientFx.push({ obj: boltGroup, age: 0, duration: 0.32 + i * 0.04, kind: 'bolt' });
+
+      this.spawnFlashCore(pt, 4.2, '#fef9c3', 0.22);
+      this.spawnParticles(pt, 10, 0xfacc15, 13, 1.5);
+      this.applyExplosionDamage(pt, 7.2, damage * 0.72, impulse, '#facc15', i === 0);
+    }
+    this.shakeIntensity = Math.max(this.shakeIntensity, 1.75);
+  }
+
+  private spawnAntiGravity(origin: THREE.Vector3, radius: number) {
+    const ringGeo = new THREE.RingGeometry(1.0, radius, 40);
+    ringGeo.rotateX(-Math.PI / 2);
+    const ring = new THREE.Mesh(
+      ringGeo,
+      new THREE.MeshBasicMaterial({
+        color: '#c084fc',
+        transparent: true,
+        opacity: 0.48,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    ring.position.copy(origin);
+    this.fxGroup.add(ring);
+
+    this.antigravities.push({
+      origin: origin.clone(),
+      ring,
+      radius,
+      age: 0,
+      duration: 1.25,
+      slammed: false,
+    });
+    this.spawnParticles(origin, 22, 0xc084fc, 12, 1.7);
+  }
+
+  private fireVolcano(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
+    const base = new THREE.Vector3(target.x, 0.2, target.z);
+    this.spawnFlashCore(base, 7.5, '#fb923c', 0.34);
+    this.spawnShockwave(base, radius, '#ea580c', 0.75);
+    this.spawnParticles(base, 36, 0xf97316, 18, 2.5);
+    this.addScorchCrater(base, 9.5);
+    this.applyExplosionDamage(base, radius * 0.78, damage, impulse, '#ea580c', true);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 2.1);
+
+    for (let i = 0; i < 12; i++) {
+      const ang = (i / 12) * Math.PI * 2 + Math.random() * 0.4;
+      const horiz = 9 + Math.random() * 14;
+      const vel = new THREE.Vector3(
+        Math.cos(ang) * horiz,
+        24 + Math.random() * 14,
+        Math.sin(ang) * horiz
+      );
+      const start = new THREE.Vector3(base.x, 2.0, base.z);
+      const roughTarget = new THREE.Vector3(base.x + vel.x * 1.4, 0, base.z + vel.z * 1.4);
+      this.spawnProjectile('lava', start, roughTarget, 0, vel, 28);
+    }
+  }
+
+  private fireClusterBomb(target: THREE.Vector3, damage: number, impulse: number) {
+    const airBurstPt = new THREE.Vector3(target.x, Math.max(16, target.y + 14), target.z);
+    this.spawnFlashCore(airBurstPt, 5.2, '#fda4af', 0.24);
+    this.spawnParticles(airBurstPt, 18, 0xf43f5e, 14, 1.6);
+
+    for (let i = 0; i < 8; i++) {
+      const ang = (i / 8) * Math.PI * 2;
+      const r = 4.5 + Math.random() * 7.5;
+      const subTarget = new THREE.Vector3(
+        target.x + Math.cos(ang) * r,
+        Math.max(0, target.y * 0.35),
+        target.z + Math.sin(ang) * r
+      );
+      this.spawnProjectile('submunition', airBurstPt.clone(), subTarget, 42);
+    }
+    this.applyExplosionDamage(target, 6.5, damage * 0.55, impulse * 0.8, '#f43f5e', true);
+  }
+
+  private fireSonicBoom(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
+    this.spawnShockwave(target, radius * 1.18, '#22d3ee', 0.45);
+    this.spawnShockwave(new THREE.Vector3(target.x, target.y + 3, target.z), radius * 0.85, '#e0f2fe', 0.35);
+    this.spawnFlashCore(target, 5.2, '#cffafe', 0.18);
+    this.spawnParticles(target, 24, 0x22d3ee, 20, 1.8);
+    this.applyExplosionDamage(target, radius, damage, impulse, '#22d3ee', true);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 1.85);
+  }
+
+  private fireSolarFlare(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
+    const colGeo = new THREE.CylinderGeometry(4.2, 5.4, 96, 18);
+    const colMat = new THREE.MeshBasicMaterial({
+      color: '#fde047',
+      transparent: true,
+      opacity: 0.78,
+      depthWrite: false,
+    });
+    const pillar = new THREE.Mesh(colGeo, colMat);
+    pillar.position.set(target.x, 48, target.z);
+    this.fxGroup.add(pillar);
+    this.transientFx.push({ obj: pillar, age: 0, duration: 0.65, kind: 'pillar' });
+
+    this.spawnFlashCore(target, 9.5, '#fffbeb', 0.32);
+    this.spawnShockwave(target, radius * 1.15, '#fbbf24', 0.7);
+    this.spawnParticles(target, 34, 0xfbbf24, 18, 2.6);
+    this.addScorchCrater(new THREE.Vector3(target.x, 0, target.z), 11);
+    this.applyExplosionDamage(target, radius, damage, impulse, '#fbbf24', true);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 2.4);
+  }
+
+  private fireEmpStorm(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
+    this.spawnShockwave(target, radius * 1.22, '#60a5fa', 0.62);
+    this.spawnFlashCore(target, 7.0, '#dbeafe', 0.24);
+    this.spawnParticles(target, 32, 0x60a5fa, 18, 2.0);
+    this.applyExplosionDamage(target, radius, damage, impulse, '#60a5fa', true);
+    this.flingCarsNear(target, radius * 1.65, impulse * 1.35);
+    this.builtCity?.pedestrianSystem?.flingNear(target, radius * 1.5, impulse);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 1.5);
   }
 
   private addScorchCrater(pos: THREE.Vector3, radius: number) {
@@ -1322,8 +1886,9 @@ export class CityDestructionEngine {
       }
     }
 
-    // Fling nearby live traffic cars into the air!
+    // Fling nearby live traffic cars & sidewalk pedestrians into the air!
     this.flingCarsNear(center, radius * 1.35, impulse);
+    this.builtCity.pedestrianSystem?.flingNear(center, radius * 1.45, impulse);
 
     // Cascade settling: ONLY drop unsupported floors directly above a destroyed lower floor
     if (affectedBuildingIds.size > 0) {
@@ -1499,6 +2064,29 @@ export class CityDestructionEngine {
   private tick = () => {
     if (this.disposed) return;
 
+    const frameNow = performance.now();
+    if (this.lastFrameMs > 0) {
+      const rawFrameMs = frameNow - this.lastFrameMs;
+      if (rawFrameMs > 0 && rawFrameMs < 450) {
+        this.smoothedFrameMs = this.smoothedFrameMs * 0.85 + rawFrameMs * 0.15;
+      }
+    }
+    this.lastFrameMs = frameNow;
+
+    const currentFps = 1000 / Math.max(1, this.smoothedFrameMs);
+    const lowThreshold = this.isSoftwareGl ? 5 : 24;
+    const recoverThreshold = this.isSoftwareGl ? 7.5 : 32;
+    if (currentFps < lowThreshold) {
+      this.isLowFpsProtected = true;
+      this.lowFpsProtectionUntil = frameNow + 1800;
+    } else if (
+      this.isLowFpsProtected &&
+      frameNow >= this.lowFpsProtectionUntil &&
+      currentFps >= recoverThreshold
+    ) {
+      this.isLowFpsProtected = false;
+    }
+
     const dt = Math.min(this.clock.getDelta(), 0.05);
 
     this.updateCamera(dt);
@@ -1509,8 +2097,24 @@ export class CityDestructionEngine {
     this.updateMushroomClouds(dt);
     this.updateEarthquakes(dt);
     this.updateTornadoes(dt);
+    this.updateBlackHoles(dt);
+    this.updateAntiGravities(dt);
+    this.updateTransientFx(dt);
+    this.updateDelayedStrikes(dt);
+    this.updateInfectedSegments(dt);
     this.updateFallingSegmentsAndSmoke(dt);
     this.updateTraffic(dt);
+    this.builtCity?.pedestrianSystem?.update(dt, this.currentCity?.terrain === 'river');
+    this.creatureManager?.update(dt, {
+      isSoftwareGl: this.isSoftwareGl,
+      onAreaDamage: (center, radius, damage, impulse, colorHex) => {
+        this.applyExplosionDamage(center, radius, damage, impulse, colorHex, true);
+        this.spawnParticles(center, 10, new THREE.Color(colorHex).getHex(), 11, 1.5);
+      },
+      onStepShake: (intensity) => {
+        this.shakeIntensity = Math.max(this.shakeIntensity, intensity);
+      },
+    });
     this.updateDebris(dt);
     this.updateParticles(dt);
 
@@ -1585,14 +2189,24 @@ export class CityDestructionEngine {
   private updateProjectiles(dt: number) {
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i];
+      if (p.gravity && p.gravity > 0) {
+        p.vel.y -= p.gravity * dt;
+      }
       p.pos.addScaledVector(p.vel, dt);
       p.mesh.position.copy(p.pos);
 
       p.trailTimer += dt;
       if (p.trailTimer > 0.028) {
         p.trailTimer = 0;
-        const trailCol = p.kind === 'meteor' ? 0xf97316 : p.kind === 'missile' ? 0xe2e8f0 : 0xfacc15;
-        this.spawnParticles(p.pos, 1, trailCol, 2.2, p.kind === 'meteor' ? 2.1 : 0.85);
+        const trailCol =
+          p.kind === 'meteor' || p.kind === 'lava'
+            ? 0xf97316
+            : p.kind === 'submunition'
+              ? 0xf43f5e
+              : p.kind === 'missile' || p.kind === 'carpet'
+                ? 0xe2e8f0
+                : 0xfacc15;
+        this.spawnParticles(p.pos, 1, trailCol, 2.2, p.kind === 'meteor' ? 2.1 : 0.9);
       }
 
       // Check direct surface hit with intact segments OR reaching target 3D point / ground
@@ -1615,10 +2229,12 @@ export class CityDestructionEngine {
       }
 
       const distToTarget = p.pos.distanceTo(p.target);
-      const reachedTarget = distToTarget <= p.vel.length() * dt * 1.15 || p.pos.y <= 0.4;
+      const reachedTarget =
+        (p.gravity ? false : distToTarget <= p.vel.length() * dt * 1.15) || p.pos.y <= 0.45;
 
       if (hitPos || reachedTarget) {
-        const impactPoint = hitPos ?? p.target.clone();
+        const impactPoint = hitPos ?? (p.gravity ? p.pos.clone() : p.target.clone());
+        impactPoint.y = Math.max(0.15, impactPoint.y);
         this.fxGroup.remove(p.mesh);
         this.projectiles.splice(i, 1);
         soundEngine.playImpact(p.weapon);
@@ -1629,6 +2245,24 @@ export class CityDestructionEngine {
           this.spawnParticles(impactPoint, 16, 0xfb923c, 13, 1.7);
           if (impactPoint.y < 1.8) this.addScorchCrater(impactPoint, 4.8);
           this.shakeIntensity = Math.max(this.shakeIntensity, 0.9);
+        } else if (p.kind === 'carpet') {
+          this.applyExplosionDamage(impactPoint, 7.2, 145, 22, '#fb923c', true);
+          this.spawnFlashCore(impactPoint, 4.8, '#ffedd5', 0.22);
+          this.spawnParticles(impactPoint, 14, 0xf97316, 12, 1.6);
+          if (impactPoint.y < 2.0) this.addScorchCrater(impactPoint, 5.2);
+          this.shakeIntensity = Math.max(this.shakeIntensity, 0.85);
+        } else if (p.kind === 'submunition') {
+          this.applyExplosionDamage(impactPoint, 6.8, 130, 21, '#f43f5e', true);
+          this.spawnFlashCore(impactPoint, 4.2, '#ffe4e6', 0.2);
+          this.spawnParticles(impactPoint, 12, 0xf43f5e, 12, 1.5);
+          if (impactPoint.y < 2.0) this.addScorchCrater(impactPoint, 4.2);
+          this.shakeIntensity = Math.max(this.shakeIntensity, 0.7);
+        } else if (p.kind === 'lava') {
+          this.applyExplosionDamage(impactPoint, 7.6, 155, 22, '#ea580c', true);
+          this.spawnFlashCore(impactPoint, 4.5, '#fed7aa', 0.22);
+          this.spawnParticles(impactPoint, 14, 0xea580c, 11, 1.6);
+          if (impactPoint.y < 2.0) this.addScorchCrater(impactPoint, 4.5);
+          this.shakeIntensity = Math.max(this.shakeIntensity, 0.65);
         } else if (p.kind === 'meteor') {
           this.applyExplosionDamage(impactPoint, 13.5, 240, 32, '#ef4444', true);
           this.spawnFlashCore(impactPoint, 8.2, '#ffedd5', 0.26);
@@ -1655,7 +2289,8 @@ export class CityDestructionEngine {
     this.laserRing.rotation.y += dt * 7;
     const spec = WEAPONS.find((w) => w.id === 'laser')!;
     const now = performance.now();
-    if (now - this.lastShotTime >= spec.cooldownMs) {
+    const effectiveCooldownMs = this.getEffectiveCooldownMs(spec);
+    if (effectiveCooldownMs === 0 || now - this.lastShotTime >= effectiveCooldownMs) {
       this.fireWeaponAt(this.hoverPoint);
     }
   }
@@ -1821,6 +2456,7 @@ export class CityDestructionEngine {
       }
 
       this.flingCarsNear(tor.pos, 11, 20);
+      this.builtCity.pedestrianSystem?.flingNear(tor.pos, 12, 22);
 
       tor.damageTimer += dt;
       if (tor.damageTimer >= 0.14) {
@@ -1829,6 +2465,237 @@ export class CityDestructionEngine {
         this.applyExplosionDamage(new THREE.Vector3(tor.pos.x, 8, tor.pos.z), 10.5, 95, 22, '#2dd4bf', false);
         this.spawnParticles(tor.pos, 3, 0x94a3b8, 9, 1.8);
       }
+    }
+  }
+
+  private updateBlackHoles(dt: number) {
+    if (!this.builtCity) return;
+    for (let i = this.blackholes.length - 1; i >= 0; i--) {
+      const bh = this.blackholes[i];
+      bh.age += dt;
+      bh.ring.rotation.z += dt * 7.5;
+      const pullPulse = 0.92 + Math.sin(bh.age * 10) * 0.12;
+      bh.group.scale.setScalar(pullPulse);
+
+      // Pull active debris & nearby cars inward before implosion
+      for (let d = 0; d < this.MAX_DEBRIS; d++) {
+        const deb = this.debrisPool[d];
+        if (!deb.active) continue;
+        const dx = bh.pos.x - deb.pos.x;
+        const dy = bh.pos.y - deb.pos.y;
+        const dz = bh.pos.z - deb.pos.z;
+        const dist = Math.hypot(dx, dy, dz);
+        if (dist < bh.radius * 1.4 && dist > 0.3) {
+          deb.vel.x += (dx / dist) * 58 * dt - (dz / dist) * 28 * dt;
+          deb.vel.y += (dy / dist) * 58 * dt + 14 * dt;
+          deb.vel.z += (dz / dist) * 58 * dt + (dx / dist) * 28 * dt;
+        }
+      }
+
+      if (!bh.detonated && bh.age >= bh.duration * 0.72) {
+        bh.detonated = true;
+        soundEngine.playImpact('blackhole');
+        this.applyExplosionDamage(bh.pos, bh.radius, 340, 38, '#8b5cf6', true);
+        this.spawnFlashCore(bh.pos, 10.5, '#ede9fe', 0.3);
+        this.spawnParticles(bh.pos, 34, 0x8b5cf6, 20, 2.5);
+        this.shakeIntensity = Math.max(this.shakeIntensity, 2.5);
+      }
+
+      if (bh.age >= bh.duration) {
+        this.fxGroup.remove(bh.group);
+        this.blackholes.splice(i, 1);
+      }
+    }
+  }
+
+  private updateAntiGravities(dt: number) {
+    if (!this.builtCity) return;
+    for (let i = this.antigravities.length - 1; i >= 0; i--) {
+      const ag = this.antigravities[i];
+      ag.age += dt;
+      const t = ag.age / ag.duration;
+      const rSq = ag.radius * ag.radius;
+
+      // Gently float debris & cars upward during first 0.75s, then slam!
+      if (!ag.slammed) {
+        for (let d = 0; d < this.MAX_DEBRIS; d++) {
+          const deb = this.debrisPool[d];
+          if (!deb.active) continue;
+          const dx = deb.pos.x - ag.origin.x;
+          const dz = deb.pos.z - ag.origin.z;
+          if (dx * dx + dz * dz < rSq) {
+            deb.vel.y += 42 * dt;
+          }
+        }
+        (ag.ring.material as THREE.MeshBasicMaterial).opacity = 0.45 * (1 - t * 0.5);
+        if (ag.age >= ag.duration * 0.65) {
+          ag.slammed = true;
+          this.applyExplosionDamage(ag.origin, ag.radius, 195, 32, '#c084fc', true);
+          this.spawnFlashCore(ag.origin, 7.0, '#f3e8ff', 0.25);
+          this.spawnParticles(ag.origin, 28, 0xc084fc, 16, 2.0);
+          this.shakeIntensity = Math.max(this.shakeIntensity, 2.0);
+        }
+      }
+
+      if (ag.age >= ag.duration) {
+        this.fxGroup.remove(ag.ring);
+        ag.ring.geometry.dispose();
+        (ag.ring.material as THREE.Material).dispose();
+        this.antigravities.splice(i, 1);
+      }
+    }
+  }
+
+  private updateTransientFx(dt: number) {
+    for (let i = this.transientFx.length - 1; i >= 0; i--) {
+      const fx = this.transientFx[i];
+      fx.age += dt;
+      const t = fx.age / fx.duration;
+      if (t >= 1) {
+        this.fxGroup.remove(fx.obj);
+        this.transientFx.splice(i, 1);
+      } else {
+        if (fx.kind === 'dome' || fx.kind === 'pillar' || fx.kind === 'beam') {
+          fx.obj.traverse((child) => {
+            if ((child as THREE.Mesh).isMesh) {
+              const mat = (child as THREE.Mesh).material as THREE.MeshBasicMaterial;
+              if (mat && mat.transparent) {
+                mat.opacity = Math.max(0, (1 - t) * 0.72);
+              }
+            }
+          });
+        }
+      }
+    }
+  }
+
+  private updateDelayedStrikes(dt: number) {
+    for (let i = this.delayedStrikes.length - 1; i >= 0; i--) {
+      const ds = this.delayedStrikes[i];
+      ds.delay -= dt;
+      if (ds.delay <= 0) {
+        this.delayedStrikes.splice(i, 1);
+        this.spawnParticles(ds.pos, 6, 0xfb923c, 10, 1.3);
+      }
+    }
+  }
+
+  private updateInfectedSegments(dt: number) {
+    if (!this.builtCity) return;
+    let anyMeltedCompletely = false;
+
+    for (const b of this.builtCity.buildings) {
+      if (b.destroyed) continue;
+
+      let buildingChanged = false;
+      for (const seg of b.segments) {
+        if (seg.destroyed || !seg.infected) continue;
+
+        seg.meltProgress = (seg.meltProgress ?? 0) + dt * (seg.meltSpeed ?? 0.36);
+        const p = Math.min(1, seg.meltProgress);
+
+        // Top-down melting: keep bottom face anchored while top edge dissolves downward
+        const initSX = seg.initialScaleX ?? 1;
+        const initSY = seg.initialScaleY ?? 1;
+        const initSZ = seg.initialScaleZ ?? 1;
+        const initPosY = seg.initialPosY ?? seg.basePosition.y;
+        const sag = 1 + Math.sin(p * Math.PI) * 0.14;
+
+        seg.mesh.scale.set(initSX * sag, initSY * Math.max(0.01, 1 - p), initSZ * sag);
+        seg.mesh.position.y = initPosY - seg.halfExtents.y * p;
+
+        // Toxic glow transition: emerald green -> corrosive neon violet
+        const mat = seg.mesh.material as THREE.MeshStandardMaterial;
+        mat.emissive.setHex(p > 0.55 ? 0x9333ea : 0x22c55e);
+        mat.emissiveIntensity = 0.75 + p * 0.7;
+
+        // Emit dripping glowing droplets from the melting roof surface
+        seg.meltSporeTimer = (seg.meltSporeTimer ?? 0) - dt;
+        if (seg.meltSporeTimer <= 0) {
+          seg.meltSporeTimer = 0.16 + Math.random() * 0.18;
+          seg.mesh.getWorldPosition(_v1);
+          _v1.y += seg.halfExtents.y * (1 - p);
+          this.spawnParticles(
+            _v1,
+            1,
+            Math.random() > 0.32 ? 0x4ade80 : 0xa855f7,
+            2.6,
+            1.05
+          );
+        }
+
+        // Cascade downward to the next intact segment below once this floor is ~45% melted
+        if (p >= 0.45) {
+          let nextBelow: DestructibleSegment | null = null;
+          let bestY = -Infinity;
+          const curTop = seg.basePosition.y + seg.halfExtents.y;
+          for (const candidate of b.segments) {
+            if (candidate.destroyed || candidate.infected || candidate.id === seg.id) continue;
+            const candTop = candidate.basePosition.y + candidate.halfExtents.y;
+            if (candTop <= curTop + 0.05 && candTop > bestY) {
+              bestY = candTop;
+              nextBelow = candidate;
+            }
+          }
+          if (!nextBelow) {
+            // Fallback to any remaining uninfected segment in building
+            for (const candidate of b.segments) {
+              if (!candidate.destroyed && !candidate.infected && candidate.id !== seg.id) {
+                nextBelow = candidate;
+                break;
+              }
+            }
+          }
+          if (nextBelow) {
+            this.infectSegment(nextBelow, 0.34 + Math.random() * 0.14);
+          }
+        }
+
+        // Fully dissolved!
+        if (p >= 1) {
+          seg.hp = 0;
+          seg.destroyed = true;
+          seg.infected = false;
+          seg.mesh.visible = false;
+          seg.mesh.getWorldPosition(_v1);
+          this.spawnParticles(_v1, 5, 0x22c55e, 5.2, 1.35);
+          this.spawnParticles(_v1, 3, 0xa855f7, 4.0, 1.1);
+          anyMeltedCompletely = true;
+          buildingChanged = true;
+
+          // Mild viral spread to one close neighboring building (< 6.8m)
+          for (const neighbor of this.builtCity.buildings) {
+            if (neighbor.destroyed || neighbor.id === b.id) continue;
+            const dSq =
+              (neighbor.center.x - b.center.x) ** 2 + (neighbor.center.z - b.center.z) ** 2;
+            if (dSq < 6.8 * 6.8) {
+              let nTop: DestructibleSegment | null = null;
+              let nMaxY = -Infinity;
+              for (const nSeg of neighbor.segments) {
+                if (nSeg.destroyed || nSeg.infected) continue;
+                const ty = nSeg.basePosition.y + nSeg.halfExtents.y;
+                if (ty > nMaxY) {
+                  nMaxY = ty;
+                  nTop = nSeg;
+                }
+              }
+              if (nTop) {
+                this.infectSegment(nTop, 0.31 + Math.random() * 0.12);
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      if (buildingChanged) {
+        this.statsDirty = true;
+      }
+    }
+
+    if (anyMeltedCompletely) {
+      this.checkLandmarkStatus();
+      this.statsDirty = true;
     }
   }
 
@@ -1867,14 +2734,19 @@ export class CityDestructionEngine {
 
   private updateTraffic(dt: number) {
     if (!this.builtCity) return;
-    const { trafficCars, trafficMesh } = this.builtCity;
+    const { trafficCars } = this.builtCity;
     if (trafficCars.length === 0) return;
 
     const isRiverCity = this.currentCity?.terrain === 'river';
+    const nowSec = performance.now() * 0.001;
 
     for (let i = 0; i < trafficCars.length; i++) {
       const car = trafficCars[i];
+      const baseSpeed = car.baseSpeed ?? car.speed;
+
       if (car.flung) {
+        car.braking = false;
+        car.turnSignalDir = 0;
         car.respawnTimer -= dt;
         car.vel.y -= 28 * dt;
         car.pos.addScaledVector(car.vel, dt);
@@ -1892,6 +2764,7 @@ export class CityDestructionEngine {
           car.flung = false;
           car.vel.set(0, 0, 0);
           car.angVel.set(0, 0, 0);
+          car.currentSpeed = baseSpeed * 0.4;
           if (car.roadPath && car.roadPath.length >= 2) {
             const idx = Math.min(car.roadPath.length - 2, car.roadSegIdx ?? 0);
             const [x1, z1] = car.roadPath[idx];
@@ -1900,91 +2773,132 @@ export class CityDestructionEngine {
             car.pos.set((x1 + x2) * 0.5, 0.26, (z1 + z2) * 0.5);
             car.rot.set(0, Math.atan2(-(z2 - z1) * dir, (x2 - x1) * dir), 0);
           } else {
-            car.rot.set(0, car.axis === 'x' ? 0 : Math.PI / 2, 0);
+            const yaw =
+              car.axis === 'x'
+                ? car.dir === 1
+                  ? 0
+                  : Math.PI
+                : car.dir === 1
+                  ? -Math.PI / 2
+                  : Math.PI / 2;
+            car.rot.set(0, yaw, 0);
             if (car.axis === 'x') {
               car.pos.set((Math.random() - 0.5) * 100, 0.24, car.laneCenter + car.laneOffset);
             } else {
               car.pos.set(car.laneCenter + car.laneOffset, 0.24, (Math.random() - 0.5) * 100);
             }
           }
+          car.prevYaw = car.rot.y;
         }
-      } else if (car.roadPath && car.roadPath.length >= 2) {
-        let segIdx = car.roadSegIdx ?? 0;
-        let dir = car.roadDir ?? 1;
-        let prog = car.roadProgress ?? 0;
-        const p1 = car.roadPath[segIdx];
-        const p2 = car.roadPath[segIdx + 1];
-        const dx = p2[0] - p1[0];
-        const dz = p2[1] - p1[1];
-        const len = Math.max(0.2, Math.hypot(dx, dz));
-        prog += (dir * car.speed * dt) / len;
-
-        if (prog > 1) {
-          if (segIdx + 1 < car.roadPath.length - 1) {
-            segIdx += 1;
-            prog = 0;
-          } else {
-            dir = -1;
-            prog = 1;
-          }
-        } else if (prog < 0) {
-          if (segIdx > 0) {
-            segIdx -= 1;
-            prog = 1;
-          } else {
-            dir = 1;
-            prog = 0;
-          }
-        }
-
-        car.roadSegIdx = segIdx;
-        car.roadDir = dir;
-        car.roadProgress = prog;
-
-        const cur1 = car.roadPath[segIdx];
-        const cur2 = car.roadPath[segIdx + 1];
-        const cdx = cur2[0] - cur1[0];
-        const cdz = cur2[1] - cur1[1];
-        const clen = Math.max(0.05, Math.hypot(cdx, cdz));
-        const nx = (-cdz / clen) * car.laneOffset;
-        const nz = (cdx / clen) * car.laneOffset;
-
-        car.pos.set(cur1[0] + cdx * prog + nx, 0.26, cur1[1] + cdz * prog + nz);
-        car.rot.set(0, Math.atan2(-cdz * dir, cdx * dir), 0);
       } else {
-        if (car.axis === 'x') {
-          car.pos.x += car.dir * car.speed * dt;
-          if (car.pos.x > 57) car.pos.x = -57;
-          if (car.pos.x < -57) car.pos.x = 57;
-          car.pos.y = 0.24;
-        } else {
-          car.pos.z += car.dir * car.speed * dt;
-          if (car.pos.z > 57) car.pos.z = -57;
-          if (car.pos.z < -57) car.pos.z = 57;
+        // Realistic deceleration / acceleration rhythm & intersection slowdown
+        car.brakeTimer = (car.brakeTimer ?? 0) + dt;
+        const nearIntersection =
+          !car.roadPath &&
+          ((car.axis === 'x' && Math.abs(car.pos.x % 24) < 3.2) ||
+            (car.axis === 'z' && Math.abs(car.pos.z % 24) < 3.2));
+        const periodicSlow = ((car.brakeTimer + i * 0.7) % 11) > 8.6;
+        const shouldBrake = nearIntersection || periodicSlow;
+        car.braking = shouldBrake;
 
-          // Smoothly drive over the x=0 Han/Expo bridge instead of driving through water!
-          if (isRiverCity && Math.abs(car.pos.z) < 28) {
-            if (car.laneCenter === 0) {
-              const distFromBank = Math.max(0, 27 - Math.abs(car.pos.z));
-              car.pos.y = Math.min(3.92, 0.24 + (distFromBank / 9) * 3.68);
-            } else if (Math.abs(car.pos.z) < 9.5) {
-              // Turn back/teleport past river on non-bridged avenues
-              car.pos.z = car.dir > 0 ? 9.6 : -9.6;
+        const targetSpd = shouldBrake ? baseSpeed * 0.28 : baseSpeed;
+        const prevSpd = car.currentSpeed ?? baseSpeed;
+        const curSpd = THREE.MathUtils.damp(prevSpd, targetSpd, shouldBrake ? 4.8 : 2.8, dt);
+        car.currentSpeed = curSpd;
+        const accelDelta = (curSpd - prevSpd) / Math.max(0.001, dt);
+        // Pitch forward when braking (-Z), squat slightly back when accelerating (+Z)
+        car.pitchAngle = THREE.MathUtils.clamp(accelDelta * 0.012, -0.055, 0.055);
+
+        const prevYaw = car.prevYaw ?? car.rot.y;
+
+        if (car.roadPath && car.roadPath.length >= 2) {
+          let segIdx = car.roadSegIdx ?? 0;
+          let dir = car.roadDir ?? 1;
+          let prog = car.roadProgress ?? 0;
+          const p1 = car.roadPath[segIdx];
+          const p2 = car.roadPath[segIdx + 1];
+          const dx = p2[0] - p1[0];
+          const dz = p2[1] - p1[1];
+          const len = Math.max(0.2, Math.hypot(dx, dz));
+          prog += (dir * curSpd * dt) / len;
+
+          if (prog > 1) {
+            if (segIdx + 1 < car.roadPath.length - 1) {
+              segIdx += 1;
+              prog = 0;
+            } else {
+              dir = -1;
+              prog = 1;
+            }
+          } else if (prog < 0) {
+            if (segIdx > 0) {
+              segIdx -= 1;
+              prog = 1;
+            } else {
+              dir = 1;
+              prog = 0;
+            }
+          }
+
+          car.roadSegIdx = segIdx;
+          car.roadDir = dir;
+          car.roadProgress = prog;
+
+          const cur1 = car.roadPath[segIdx];
+          const cur2 = car.roadPath[segIdx + 1];
+          const cdx = cur2[0] - cur1[0];
+          const cdz = cur2[1] - cur1[1];
+          const clen = Math.max(0.05, Math.hypot(cdx, cdz));
+          const nx = (-cdz / clen) * car.laneOffset;
+          const nz = (cdx / clen) * car.laneOffset;
+
+          car.pos.set(cur1[0] + cdx * prog + nx, 0.26, cur1[1] + cdz * prog + nz);
+          const nextYaw = Math.atan2(-cdz * dir, cdx * dir);
+          car.rot.set(0, nextYaw, 0);
+        } else {
+          if (car.axis === 'x') {
+            car.pos.x += car.dir * curSpd * dt;
+            if (car.pos.x > 57) car.pos.x = -57;
+            if (car.pos.x < -57) car.pos.x = 57;
+            car.pos.y = 0.24;
+          } else {
+            car.pos.z += car.dir * curSpd * dt;
+            if (car.pos.z > 57) car.pos.z = -57;
+            if (car.pos.z < -57) car.pos.z = 57;
+
+            // Smoothly drive over the x=0 Han/Expo bridge instead of driving through water!
+            if (isRiverCity && Math.abs(car.pos.z) < 28) {
+              if (car.laneCenter === 0) {
+                const distFromBank = Math.max(0, 27 - Math.abs(car.pos.z));
+                car.pos.y = Math.min(3.92, 0.24 + (distFromBank / 9) * 3.68);
+              } else if (Math.abs(car.pos.z) < 9.5) {
+                car.pos.z = car.dir > 0 ? 9.6 : -9.6;
+                car.pos.y = 0.24;
+              }
+            } else {
               car.pos.y = 0.24;
             }
-          } else {
-            car.pos.y = 0.24;
           }
         }
+
+        // Steering front wheels + body corner roll + turn indicators
+        let yawDiff = car.rot.y - prevYaw;
+        while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+        while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+        const yawRate = yawDiff / Math.max(0.001, dt);
+        car.steerAngle = THREE.MathUtils.damp(
+          car.steerAngle ?? 0,
+          THREE.MathUtils.clamp(yawRate * 0.18, -0.42, 0.42),
+          10,
+          dt
+        );
+        car.rollAngle = THREE.MathUtils.clamp(-yawRate * 0.03, -0.08, 0.08);
+        car.turnSignalDir = Math.abs(yawRate) > 0.35 ? (yawRate > 0 ? 1 : -1) : 0;
+        car.prevYaw = car.rot.y;
       }
 
-      _dummy.position.copy(car.pos);
-      _dummy.rotation.copy(car.rot);
-      _dummy.scale.setScalar(1);
-      _dummy.updateMatrix();
-      trafficMesh.setMatrixAt(i, _dummy.matrix);
+      updateVehicleVisuals(car, dt, this.isNight, nowSec);
     }
-    trafficMesh.instanceMatrix.needsUpdate = true;
   }
 
   private updateDebris(dt: number) {
@@ -2093,6 +3007,7 @@ export class CityDestructionEngine {
     canvas.removeEventListener('pointermove', this.onPointerMove);
     canvas.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('blur', this.onPointerUp);
     window.removeEventListener('resize', this.onResize);
     canvas.removeEventListener('webglcontextlost', this.onContextLost);
     canvas.removeEventListener('contextmenu', this.onContextMenu);

@@ -9,18 +9,38 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { ALL_CITIES, KOREA_CITIES } from './data/koreaCities';
-import { WEAPONS } from './data/weapons';
+import { DEFAULT_HOTBAR_IDS, WEAPON_MAP } from './data/weapons';
 import { CityDestructionEngine } from './engine/CityDestructionEngine';
 import { soundEngine } from './engine/sound';
 import {
   CameraPreset,
   CityDestructionStats,
+  CreatureId,
   InteractionMode,
   KoreaCitySpec,
   WeaponId,
 } from './types/city';
 import { KoreaGoogleMapModal } from './components/KoreaGoogleMapModal';
 import { ControlDock } from './components/ControlDock';
+import { WeaponInventoryModal } from './components/WeaponInventoryModal';
+
+const HOTBAR_STORAGE_KEY = 'k_city_hotbar_v1';
+
+function loadSavedHotbar(): WeaponId[] {
+  try {
+    const raw = localStorage.getItem(HOTBAR_STORAGE_KEY);
+    if (!raw) return [...DEFAULT_HOTBAR_IDS];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length !== 7) {
+      return [...DEFAULT_HOTBAR_IDS];
+    }
+    return parsed.map((id, idx) =>
+      typeof id === 'string' && id in WEAPON_MAP ? (id as WeaponId) : DEFAULT_HOTBAR_IDS[idx]
+    );
+  } catch {
+    return [...DEFAULT_HOTBAR_IDS];
+  }
+}
 
 const INITIAL_STATS: CityDestructionStats = {
   totalSegments: 0,
@@ -77,12 +97,19 @@ export default function App() {
   const engineRef = useRef<CityDestructionEngine | null>(null);
 
   const [currentCity, setCurrentCity] = useState<KoreaCitySpec>(KOREA_CITIES[0]);
-  const [activeWeapon, setActiveWeapon] = useState<WeaponId>('missile');
+  const [hotbarWeapons, setHotbarWeapons] = useState<WeaponId[]>(loadSavedHotbar);
+  const [activeWeapon, setActiveWeapon] = useState<WeaponId>(() => loadSavedHotbar()[0]);
   const [interactionMode, setInteractionMode] = useState<InteractionMode>('attack');
   const [isNight, setIsNight] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [summonedCreatures, setSummonedCreatures] = useState<Record<CreatureId, boolean>>({
+    godzilla: false,
+    dialga: false,
+    pikachu: false,
+  });
   const [mapModalOpen, setMapModalOpen] = useState(false);
+  const [inventoryOpen, setInventoryOpen] = useState(false);
   const [stats, setStats] = useState<CityDestructionStats>(INITIAL_STATS);
   const [cityHistory, setCityHistory] = useState<Record<string, number>>({});
   const [landmarkNotice, setLandmarkNotice] = useState<string | null>(null);
@@ -129,7 +156,7 @@ export default function App() {
       });
 
       void engine.loadCity(KOREA_CITIES[0], true);
-      engine.setWeapon('missile');
+      engine.setWeapon(loadSavedHotbar()[0]);
       engine.setInteractionMode('attack');
       engineRef.current = engine;
 
@@ -156,6 +183,34 @@ export default function App() {
     engineRef.current?.setInteractionMode('attack');
   }, []);
 
+  const handleAssignHotbarSlot = useCallback((slotIndex: number, weaponId: WeaponId) => {
+    setHotbarWeapons((prev) => {
+      const next = [...prev];
+      const existingIdx = next.indexOf(weaponId);
+      if (existingIdx !== -1 && existingIdx !== slotIndex) {
+        next[existingIdx] = next[slotIndex];
+      }
+      next[slotIndex] = weaponId;
+      try {
+        localStorage.setItem(HOTBAR_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
+  const handleResetHotbar = useCallback(() => {
+    const next = [...DEFAULT_HOTBAR_IDS];
+    setHotbarWeapons(next);
+    handleSelectWeapon(next[0]);
+    try {
+      localStorage.setItem(HOTBAR_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [handleSelectWeapon]);
+
   const handleChangeMode = useCallback((mode: InteractionMode) => {
     setInteractionMode(mode);
     engineRef.current?.setInteractionMode(mode);
@@ -163,6 +218,13 @@ export default function App() {
 
   const handleCameraPreset = useCallback((preset: CameraPreset) => {
     engineRef.current?.setCameraPreset(preset);
+  }, []);
+
+  const handleToggleCreature = useCallback((id: CreatureId) => {
+    const next = engineRef.current?.toggleCreatureSummon(id);
+    if (typeof next === 'boolean') {
+      setSummonedCreatures((prev) => ({ ...prev, [id]: next }));
+    }
   }, []);
 
   const handleResetCity = useCallback(() => {
@@ -210,16 +272,29 @@ export default function App() {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
       }
-      if (e.key === 'Escape' && mapModalOpen) {
-        setMapModalOpen(false);
+      if (e.key === 'Escape') {
+        if (inventoryOpen) {
+          setInventoryOpen(false);
+          return;
+        }
+        if (mapModalOpen) {
+          setMapModalOpen(false);
+          return;
+        }
+      }
+      if (e.key.toLowerCase() === 'i' && !mapModalOpen) {
+        setInventoryOpen((prev) => !prev);
         return;
       }
-      if (mapModalOpen) return;
+      if (mapModalOpen || inventoryOpen) return;
 
-      const weaponMatch = WEAPONS.find((w) => w.hotkey === e.key);
-      if (weaponMatch) {
-        handleSelectWeapon(weaponMatch.id);
-        return;
+      const slotNum = Number(e.key);
+      if (slotNum >= 1 && slotNum <= 7) {
+        const slotWeapon = hotbarWeapons[slotNum - 1];
+        if (slotWeapon) {
+          handleSelectWeapon(slotWeapon);
+          return;
+        }
       }
       if (e.key.toLowerCase() === 'h') {
         setDockCollapsed((prev) => !prev);
@@ -234,7 +309,15 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleChangeMode, handleResetCity, handleSelectWeapon, interactionMode, mapModalOpen]);
+  }, [
+    handleChangeMode,
+    handleResetCity,
+    handleSelectWeapon,
+    hotbarWeapons,
+    interactionMode,
+    inventoryOpen,
+    mapModalOpen,
+  ]);
 
   return (
     <AppErrorBoundary>
@@ -395,14 +478,29 @@ export default function App() {
         <ControlDock
           collapsed={dockCollapsed}
           onToggleCollapse={() => setDockCollapsed((p) => !p)}
+          hotbarWeapons={hotbarWeapons}
           activeWeapon={activeWeapon}
           onSelectWeapon={handleSelectWeapon}
+          onOpenInventory={() => setInventoryOpen(true)}
           interactionMode={interactionMode}
           onChangeMode={handleChangeMode}
           onSelectCameraPreset={handleCameraPreset}
+          summonedCreatures={summonedCreatures}
+          onToggleCreature={handleToggleCreature}
           onPrevCity={handlePrevCity}
           onNextCity={handleNextCity}
           cityName={currentCity.districtName ? `${currentCity.name} (${currentCity.districtName})` : currentCity.name}
+        />
+
+        {/* Weapon Inventory & 1-7 Hotbar Configurator Modal */}
+        <WeaponInventoryModal
+          isOpen={inventoryOpen}
+          hotbarWeapons={hotbarWeapons}
+          activeWeapon={activeWeapon}
+          onAssignSlot={handleAssignHotbarSlot}
+          onSelectWeapon={handleSelectWeapon}
+          onResetHotbar={handleResetHotbar}
+          onClose={() => setInventoryOpen(false)}
         />
 
         {/* Google Maps South Korea 도·시·구 Precision Selector Modal */}

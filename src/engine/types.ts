@@ -23,6 +23,15 @@ export interface DestructibleSegment {
   fallDirX: number;
   fallDirZ: number;
   smokeTimer: number;
+  // Top-down viral/corrosion melting state
+  infected?: boolean;
+  meltProgress?: number;
+  meltSpeed?: number;
+  meltSporeTimer?: number;
+  initialScaleX?: number;
+  initialScaleY?: number;
+  initialScaleZ?: number;
+  initialPosY?: number;
 }
 
 export interface DestructibleBuilding {
@@ -34,6 +43,8 @@ export interface DestructibleBuilding {
   destroyed: boolean;
 }
 
+export type VehicleStyle = 'sedan' | 'suv' | 'sports' | 'compact';
+
 export interface TrafficCar {
   active: boolean;
   axis: 'x' | 'z';
@@ -41,6 +52,9 @@ export interface TrafficCar {
   laneCenter: number; // e.g., -48, -24, 0, 24, 48
   laneOffset: number; // +0.7 or -0.7
   speed: number;
+  currentSpeed?: number;
+  baseSpeed?: number;
+  style?: VehicleStyle;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
   rot: THREE.Euler;
@@ -52,4 +66,48 @@ export interface TrafficCar {
   roadSegIdx?: number;
   roadProgress?: number;
   roadDir?: 1 | -1;
+  prevYaw?: number;
+  steerAngle?: number;
+  pitchAngle?: number;
+  rollAngle?: number;
+  braking?: boolean;
+  brakeTimer?: number;
+  group?: THREE.Group;
+  chassisPivot?: THREE.Group;
+  frontWheelPivots?: THREE.Group[];
+  wheelSpinMeshes?: THREE.Object3D[];
+  wheelRadius?: number;
+  tailMat?: THREE.MeshStandardMaterial;
+  headMat?: THREE.MeshStandardMaterial;
+  turnLeftMat?: THREE.MeshStandardMaterial;
+  turnRightMat?: THREE.MeshStandardMaterial;
+  turnSignalDir?: -1 | 0 | 1;
 }
+
+export interface PedestrianAgent {
+  active: boolean;
+  axis: 'x' | 'z';
+  dir: 1 | -1;
+  roadCenter: number;
+  sidewalkOffset: number;
+  baseY: number;
+  speed: number;
+  scale: number;
+  phase: number;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  yaw: number;
+  flung: boolean;
+  rotVel: THREE.Vector3;
+  rotEuler: THREE.Euler;
+  respawnTimer: number;
+  roadPath?: Array<[number, number]>;
+  roadSegIdx?: number;
+  roadProgress?: number;
+  roadDir?: 1 | -1;
+  skinColor: number;
+  hairColor: number;
+  topColor: number;
+  pantsColor: number;
+}
+

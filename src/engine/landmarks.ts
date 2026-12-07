@@ -438,23 +438,72 @@ export function buildKoreaLandmark(
       break;
     }
 
-    case 'suwon_hwaseong': {
-      // Flush fortress walls meeting the central stone gate arch with zero gap + double rectangular giwa roof
-      addPart(0, new THREE.BoxGeometry(9.0, 3.4, 3.2), mats.stoneFortress, -8.1, 1.7, 0, 160, 0x9ca3af);
-      addPart(0, new THREE.BoxGeometry(9.0, 3.4, 3.2), mats.stoneFortress, 8.1, 1.7, 0, 160, 0x9ca3af);
-      // Crenellated wall teeth (여장)
-      [-11.0, -8.0, -5.0, 5.0, 8.0, 11.0].forEach((bx) => {
-        addPart(1, new THREE.BoxGeometry(1.8, 0.75, 0.7), mats.stoneFortress, bx, 3.75, 1.2, 35, 0x9ca3af);
+    case 'suwon_hwaseong':
+    case 'korean_castle': {
+      // Monumental Korean Castle (한국풍 성곽): battered granite walls + 여장 battlements + corner watchtowers (각루) + crimson dancheong gatehouse (문루) + curved Korean giwa hipped roofs (팔작지붕)
+      // Main front & rear fortified granite curtain walls flanking arched Hongyemun gate
+      addPart(0, new THREE.BoxGeometry(9.6, 3.6, 3.3), mats.stoneFortress, -8.4, 1.8, 0, 175, 0x9ca3af);
+      addPart(0, new THREE.BoxGeometry(9.6, 3.6, 3.3), mats.stoneFortress, 8.4, 1.8, 0, 175, 0x9ca3af);
+      // Side returning rampart wings forming true enclosed fortress compound
+      addPart(0, new THREE.BoxGeometry(2.9, 3.4, 15.0), mats.stoneFortress, -12.6, 1.7, -7.8, 170, 0x9ca3af);
+      addPart(0, new THREE.BoxGeometry(2.9, 3.4, 15.0), mats.stoneFortress, 12.6, 1.7, -7.8, 170, 0x9ca3af);
+      addPart(0, new THREE.BoxGeometry(22.6, 3.4, 2.9), mats.stoneFortress, 0, 1.7, -14.2, 175, 0x9ca3af);
+
+      // Crenellated Korean stone parapet teeth (여장 / 성가퀴) along front & side walls
+      [-11.2, -8.4, -5.6, 5.6, 8.4, 11.2].forEach((bx) => {
+        addPart(1, new THREE.BoxGeometry(1.9, 0.85, 0.7), mats.stoneFortress, bx, 4.0, 1.25, 38, 0x9ca3af);
       });
-      // Central gate base piers + lintel (flush from -3.6 to +3.6)
-      addPart(0, new THREE.BoxGeometry(2.1, 3.8, 4.4), mats.stoneFortress, -2.55, 1.9, 0, 150, 0x9ca3af);
-      addPart(0, new THREE.BoxGeometry(2.1, 3.8, 4.4), mats.stoneFortress, 2.55, 1.9, 0, 150, 0x9ca3af);
-      addPart(1, new THREE.BoxGeometry(7.2, 1.3, 4.4), mats.stoneFortress, 0, 3.75, 0, 130, 0x9ca3af);
-      // Paldalmun double-tier crimson gatehouse + true rectangular Korean hipped roofs
-      addPart(2, new THREE.BoxGeometry(5.6, 2.2, 3.2), mats.brickCathedral, 0, 5.5, 0, 110, 0xb91c1c);
-      addPart(3, createKoreanHipRoofGeometry(7.2, 1.5, 4.5), mats.hanokRoof, 0, 6.5, 0, 90, 0x334155);
-      addPart(3, new THREE.BoxGeometry(4.0, 1.5, 2.3), mats.brickCathedral, 0, 7.6, 0, 80, 0xb91c1c);
-      addPart(4, createKoreanHipRoofGeometry(5.6, 1.4, 3.6), mats.hanokRoof, 0, 8.35, 0, 75, 0x334155);
+      [-11.5, -7.5, -3.5].forEach((bz) => {
+        addPart(1, new THREE.BoxGeometry(0.7, 0.85, 2.2), mats.stoneFortress, -13.6, 3.8, bz, 36, 0x9ca3af);
+        addPart(1, new THREE.BoxGeometry(0.7, 0.85, 2.2), mats.stoneFortress, 13.6, 3.8, bz, 36, 0x9ca3af);
+      });
+
+      // Central Hongyemun (홍예문) stone gate piers + lintel
+      addPart(0, new THREE.BoxGeometry(2.2, 4.0, 4.6), mats.stoneFortress, -2.6, 2.0, 0, 160, 0x9ca3af);
+      addPart(0, new THREE.BoxGeometry(2.2, 4.0, 4.6), mats.stoneFortress, 2.6, 2.0, 0, 160, 0x9ca3af);
+      addPart(1, new THREE.BoxGeometry(7.6, 1.35, 4.6), mats.stoneFortress, 0, 3.95, 0, 140, 0x9ca3af);
+
+      // Double-tier crimson dancheong wooden Gatehouse Pavilion (팔달문 / 중층 문루)
+      addPart(2, new THREE.BoxGeometry(5.8, 2.3, 3.4), mats.brickCathedral, 0, 5.75, 0, 115, 0xb91c1c);
+      addPart(2, new THREE.BoxGeometry(6.1, 0.28, 3.7), mats.goldOrnament, 0, 6.85, 0, 40, 0x10b981);
+      addPart(3, createKoreanHipRoofGeometry(7.8, 1.6, 4.8), mats.hanokRoof, 0, 6.95, 0, 95, 0x334155);
+      addPart(3, new THREE.BoxGeometry(4.2, 1.6, 2.5), mats.brickCathedral, 0, 8.1, 0, 85, 0xb91c1c);
+      addPart(4, createKoreanHipRoofGeometry(6.2, 1.5, 4.0), mats.hanokRoof, 0, 8.9, 0, 80, 0x334155);
+      addPart(4, new THREE.BoxGeometry(3.4, 0.22, 0.24), mats.goldOrnament, 0, 10.45, 0, 28, 0xfbbf24);
+
+      // Four Corner Watchtowers (동·서 각루 / 포루) with stone bastions & Korean curved roofs
+      [
+        [-12.6, 0],
+        [12.6, 0],
+        [-12.6, -14.2],
+        [12.6, -14.2],
+      ].forEach(([tx, tz]) => {
+        addPart(0, new THREE.BoxGeometry(4.0, 4.2, 4.0), mats.stoneFortress, tx, 2.1, tz, 150, 0x9ca3af);
+        addPart(1, new THREE.BoxGeometry(3.1, 1.9, 3.1), mats.brickCathedral, tx, 5.15, tz, 90, 0xb91c1c);
+        addPart(2, createKoreanHipRoofGeometry(4.5, 1.35, 4.5), mats.hanokRoof, tx, 6.1, tz, 70, 0x334155);
+      });
+
+      // Inner Royal Hall / Dongjangdae Command Pavilion (동장대) inside castle courtyard
+      addPart(0, new THREE.BoxGeometry(7.2, 0.9, 5.0), mats.stoneFortress, 0, 0.45, -7.2, 130, 0x9ca3af);
+      addPart(1, new THREE.BoxGeometry(5.6, 2.1, 3.6), mats.hanokWall, 0, 1.95, -7.2, 95, 0xe6d7be);
+      addPart(2, createKoreanHipRoofGeometry(7.2, 1.55, 5.0), mats.hanokRoof, 0, 3.0, -7.2, 75, 0x334155);
+      break;
+    }
+
+    case 'foreign_castle': {
+      // Non-Korean Stone Castle / Fortress (for castles outside South Korea: stone keep + cylindrical turrets + spires)
+      addPart(0, new THREE.BoxGeometry(9.2, 4.6, 8.2), mats.stoneFortress, 0, 2.3, 0, 220, 0x94a3b8);
+      addPart(1, new THREE.BoxGeometry(6.4, 4.2, 5.6), mats.stoneFortress, 0, 6.7, 0, 165, 0x94a3b8);
+      addPart(2, new THREE.ConeGeometry(3.8, 3.2, 4), mats.hanokRoof, 0, 10.4, 0, 95, 0x334155, new THREE.Euler(0, Math.PI / 4, 0));
+      [
+        [-4.6, -4.1],
+        [4.6, -4.1],
+        [-4.6, 4.1],
+        [4.6, 4.1],
+      ].forEach(([tx, tz]) => {
+        addPart(0, new THREE.CylinderGeometry(1.35, 1.5, 6.6, 12), mats.stoneFortress, tx, 3.3, tz, 145, 0x94a3b8);
+        addPart(1, new THREE.ConeGeometry(1.55, 2.4, 12), mats.hanokRoof, tx, 7.8, tz, 70, 0x334155);
+      });
       break;
     }
 

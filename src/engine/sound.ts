@@ -4,8 +4,16 @@ class SoundEngine {
   private ctx: AudioContext | null = null;
   private muted = false;
   private noiseBuffer: AudioBuffer | null = null;
-  private lastLaserTime = 0;
   private lastDebrisTime = 0;
+  private lastLaunchSoundTime = 0;
+  private lastImpactSoundTime = 0;
+  private laserNodes: {
+    masterGain: GainNode;
+    osc1: OscillatorNode;
+    osc2: OscillatorNode;
+    osc3: OscillatorNode;
+    lfo: OscillatorNode;
+  } | null = null;
 
   private ensureContext(): AudioContext | null {
     if (this.muted) return null;
@@ -35,16 +43,114 @@ class SoundEngine {
 
   public setMuted(muted: boolean) {
     this.muted = muted;
+    if (muted) {
+      this.stopLaserBeamSound();
+    }
   }
 
   public isMuted(): boolean {
     return this.muted;
   }
 
+  /** Continuous high-energy orbital laser hum: "위이이이이이이이이이이잉" */
+  public startLaserBeamSound() {
+    const ctx = this.ensureContext();
+    if (!ctx || this.laserNodes) return;
+    const now = ctx.currentTime;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(1150, now);
+    filter.frequency.exponentialRampToValueAtTime(2200, now + 0.35);
+    filter.Q.value = 3.6;
+
+    const masterGain = ctx.createGain();
+    masterGain.gain.setValueAtTime(0.0001, now);
+    masterGain.gain.exponentialRampToValueAtTime(0.095, now + 0.09);
+
+    filter.connect(masterGain).connect(ctx.destination);
+
+    // Primary beam carrier rising smoothly into sustained "위이이잉" whine
+    const osc1 = ctx.createOscillator();
+    osc1.type = 'sawtooth';
+    osc1.frequency.setValueAtTime(230, now);
+    osc1.frequency.exponentialRampToValueAtTime(340, now + 0.32);
+
+    // Slightly detuned second carrier for thick plasma chorus
+    const osc2 = ctx.createOscillator();
+    osc2.type = 'triangle';
+    osc2.frequency.setValueAtTime(235, now);
+    osc2.frequency.exponentialRampToValueAtTime(347, now + 0.32);
+
+    // High harmonic overtone giving the crisp "이이잉" laser edge
+    const osc3 = ctx.createOscillator();
+    osc3.type = 'sine';
+    osc3.frequency.setValueAtTime(460, now);
+    osc3.frequency.exponentialRampToValueAtTime(685, now + 0.32);
+
+    const osc3Gain = ctx.createGain();
+    osc3Gain.gain.value = 0.28;
+
+    // Vibrato LFO for continuous high-voltage energy shimmer
+    const lfo = ctx.createOscillator();
+    lfo.type = 'sine';
+    lfo.frequency.setValueAtTime(22, now);
+
+    const lfoPitchGain = ctx.createGain();
+    lfoPitchGain.gain.value = 8.5;
+    const lfoFilterGain = ctx.createGain();
+    lfoFilterGain.gain.value = 220;
+
+    lfo.connect(lfoPitchGain);
+    lfoPitchGain.connect(osc1.frequency);
+    lfoPitchGain.connect(osc2.frequency);
+    lfo.connect(lfoFilterGain).connect(filter.frequency);
+
+    osc1.connect(filter);
+    osc2.connect(filter);
+    osc3.connect(osc3Gain).connect(filter);
+
+    osc1.start(now);
+    osc2.start(now);
+    osc3.start(now);
+    lfo.start(now);
+
+    this.laserNodes = { masterGain, osc1, osc2, osc3, lfo };
+  }
+
+  public stopLaserBeamSound() {
+    if (!this.laserNodes || !this.ctx) {
+      this.laserNodes = null;
+      return;
+    }
+    const { masterGain, osc1, osc2, osc3, lfo } = this.laserNodes;
+    this.laserNodes = null;
+
+    const now = this.ctx.currentTime;
+    try {
+      masterGain.gain.cancelScheduledValues(now);
+      masterGain.gain.setValueAtTime(Math.max(0.0001, masterGain.gain.value), now);
+      masterGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.1);
+      const stopAt = now + 0.12;
+      osc1.stop(stopAt);
+      osc2.stop(stopAt);
+      osc3.stop(stopAt);
+      lfo.stop(stopAt);
+    } catch {
+      // ignore if already stopped
+    }
+  }
+
   public playWeaponLaunch(weapon: WeaponId) {
+    if (weapon === 'laser') {
+      this.startLaserBeamSound();
+      return;
+    }
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
+    if (now - this.lastLaunchSoundTime < 0.038) return;
+    this.lastLaunchSoundTime = now;
 
     if (weapon === 'missile') {
       const osc = ctx.createOscillator();
@@ -59,19 +165,6 @@ class SoundEngine {
       osc.stop(now + 0.27);
     } else if (weapon === 'meteor') {
       this.playNoiseSweep(900, 120, 0.55, 0.14);
-    } else if (weapon === 'laser') {
-      if (now - this.lastLaserTime < 0.09) return;
-      this.lastLaserTime = now;
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(210, now);
-      osc.frequency.linearRampToValueAtTime(140, now + 0.12);
-      gain.gain.setValueAtTime(0.07, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
-      osc.connect(gain).connect(ctx.destination);
-      osc.start(now);
-      osc.stop(now + 0.14);
     } else if (weapon === 'nuke') {
       // Short ominous whistle drop
       const osc = ctx.createOscillator();
@@ -88,6 +181,115 @@ class SoundEngine {
       this.playNoiseSweep(160, 45, 1.4, 0.28);
     } else if (weapon === 'tornado') {
       this.playNoiseSweep(240, 520, 1.1, 0.16);
+    } else if (weapon === 'virus') {
+      // Bubbling toxic spore hiss + eerie dissolving sweep
+      this.playNoiseSweep(640, 220, 0.58, 0.11);
+      [520, 390, 310].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, now + idx * 0.06);
+        osc.frequency.exponentialRampToValueAtTime(freq * 0.62, now + idx * 0.06 + 0.16);
+        gain.gain.setValueAtTime(0.055, now + idx * 0.06);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.06 + 0.17);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(now + idx * 0.06);
+        osc.stop(now + idx * 0.06 + 0.18);
+      });
+    } else if (weapon === 'blackhole') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(190, now);
+      osc.frequency.exponentialRampToValueAtTime(36, now + 1.35);
+      gain.gain.setValueAtTime(0.18, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 1.4);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 1.45);
+      this.playNoiseSweep(320, 75, 1.2, 0.14);
+    } else if (weapon === 'blizzard') {
+      this.playNoiseSweep(2200, 950, 1.1, 0.14);
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1320, now);
+      osc.frequency.exponentialRampToValueAtTime(880, now + 0.45);
+      gain.gain.setValueAtTime(0.06, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.5);
+    } else if (weapon === 'railgun') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(1450, now);
+      osc.frequency.exponentialRampToValueAtTime(95, now + 0.24);
+      gain.gain.setValueAtTime(0.16, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.28);
+      this.playExplosion(0.24, 0.42, 160);
+    } else if (weapon === 'carpet_bomb') {
+      this.playNoiseSweep(340, 140, 0.9, 0.14);
+    } else if (weapon === 'lightning_storm') {
+      this.playNoiseSweep(2600, 180, 0.48, 0.2);
+      this.playExplosion(0.22, 0.9, 70);
+    } else if (weapon === 'antigravity') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(130, now);
+      osc.frequency.exponentialRampToValueAtTime(640, now + 0.68);
+      osc.frequency.exponentialRampToValueAtTime(90, now + 1.05);
+      gain.gain.setValueAtTime(0.11, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 1.08);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 1.1);
+    } else if (weapon === 'volcano') {
+      this.playExplosion(0.3, 1.15, 55);
+      this.playNoiseSweep(210, 85, 1.1, 0.18);
+    } else if (weapon === 'cluster_bomb') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(480, now);
+      osc.frequency.exponentialRampToValueAtTime(190, now + 0.28);
+      gain.gain.setValueAtTime(0.08, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.32);
+    } else if (weapon === 'sonic_boom') {
+      this.playExplosion(0.32, 0.55, 130);
+      this.playNoiseSweep(1600, 90, 0.32, 0.18);
+    } else if (weapon === 'solar_flare') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(360, now);
+      osc.frequency.exponentialRampToValueAtTime(720, now + 0.35);
+      gain.gain.setValueAtTime(0.12, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.85);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.88);
+      this.playExplosion(0.28, 0.95, 85);
+    } else if (weapon === 'emp_storm') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(980, now);
+      osc.frequency.exponentialRampToValueAtTime(42, now + 0.52);
+      gain.gain.setValueAtTime(0.11, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.55);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.58);
+      this.playNoiseSweep(1800, 120, 0.5, 0.14);
     }
   }
 
@@ -95,11 +297,15 @@ class SoundEngine {
     const ctx = this.ensureContext();
     if (!ctx) return;
     const now = ctx.currentTime;
+    if (now - this.lastImpactSoundTime < 0.038) return;
+    this.lastImpactSoundTime = now;
 
-    if (weapon === 'missile') {
+    if (weapon === 'missile' || weapon === 'cluster_bomb' || weapon === 'carpet_bomb') {
       this.playExplosion(0.16, 0.42, 95);
-    } else if (weapon === 'meteor') {
+    } else if (weapon === 'meteor' || weapon === 'volcano') {
       this.playExplosion(0.28, 0.85, 65);
+    } else if (weapon === 'blackhole') {
+      this.playExplosion(0.36, 1.15, 48);
     } else if (weapon === 'nuke') {
       this.playExplosion(0.4, 1.65, 42);
       // Secondary sub-bass rumble

@@ -2,7 +2,9 @@ import * as THREE from 'three';
 import { KoreaCitySpec } from '../types/city';
 import { CityMaterialLibrary } from './materials';
 import { buildKoreaLandmark } from './landmarks';
-import { DestructibleBuilding, DestructibleSegment, TrafficCar } from './types';
+import { DestructibleBuilding, DestructibleSegment, PedestrianAgent, TrafficCar } from './types';
+import { createVehicleRigFactory } from './vehicles';
+import { createPedestrianCrowd, PedestrianCrowdSystem } from './pedestrians';
 
 function createSeededRandom(seedStr: string) {
   let h = 2166136261 >>> 0;
@@ -27,7 +29,8 @@ export interface BuiltCityResult {
   buildings: DestructibleBuilding[];
   segments: DestructibleSegment[];
   trafficCars: TrafficCar[];
-  trafficMesh: THREE.InstancedMesh;
+  trafficMesh?: THREE.InstancedMesh;
+  pedestrianSystem?: PedestrianCrowdSystem;
   disposables: { geometries: THREE.BufferGeometry[]; materials: THREE.Material[] };
 }
 
@@ -549,22 +552,14 @@ export function buildCityScene(
     cityGroup.add(poleMesh, bulbMesh);
   }
 
-  // 8. Live Moving City Traffic Cars driving on dry road corridors
-  const carGeo = trackGeo(new THREE.BoxGeometry(0.9, 0.44, 0.48));
-  const carMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      roughness: 0.28,
-      metalness: 0.65,
-    })
-  );
-  const maxCars = 64;
+  // 8. Detailed Multi-Part PBR City Traffic Cars driving on dry road corridors
+  const maxCars = 36;
   const trafficCars: TrafficCar[] = [];
-  const carColors = [0xf8fafc, 0x94a3b8, 0x1e293b, 0x38bdf8, 0xfbbf24, 0xef4444];
+  const carColors = [0xf8fafc, 0x94a3b8, 0x1e293b, 0x2563eb, 0xf59e0b, 0xdc2626, 0x0d9488];
+  const vehicleFactory = createVehicleRigFactory(isNight, isSoftwareGl, trackGeo, trackMat);
 
   for (let i = 0; i < maxCars; i++) {
     const axis: 'x' | 'z' = i % 2 === 0 ? 'x' : 'z';
-    // Choose a dry avenue centerline
     const candidates = ROAD_CENTERS.filter((rc) => {
       if (axis === 'x' && city.terrain === 'river' && rc === 0) return false;
       if (axis === 'x' && city.terrain === 'coastal' && city.waterDirection === 'south' && rc >= 24) return false;
@@ -574,47 +569,93 @@ export function buildCityScene(
     });
     const laneCenter = candidates[Math.floor(rand() * candidates.length)] ?? -24;
     const dir: 1 | -1 = rand() < 0.5 ? 1 : -1;
-    const laneOffset = dir === 1 ? 0.72 : -0.72;
+    const laneOffset = dir === 1 ? 0.78 : -0.78;
     const coord = (rand() - 0.5) * 108;
     const pos =
       axis === 'x'
         ? new THREE.Vector3(coord, 0.24, laneCenter + laneOffset)
         : new THREE.Vector3(laneCenter + laneOffset, 0.24, coord);
     const col = carColors[Math.floor(rand() * carColors.length)];
+    // Car forward axis is +X: +X=0, -X=PI, +Z=-PI/2, -Z=PI/2
+    const yaw = axis === 'x' ? (dir === 1 ? 0 : Math.PI) : dir === 1 ? -Math.PI / 2 : Math.PI / 2;
 
-    trafficCars.push({
+    const car: TrafficCar = {
       active: true,
       axis,
       dir,
       laneCenter,
       laneOffset,
-      speed: 4.6 + rand() * 4.2,
+      speed: 4.8 + rand() * 4.4,
       pos,
       vel: new THREE.Vector3(),
-      rot: new THREE.Euler(0, axis === 'x' ? 0 : Math.PI / 2, 0),
+      rot: new THREE.Euler(0, yaw, 0),
       angVel: new THREE.Vector3(),
       flung: false,
       respawnTimer: 0,
       color: col,
+    };
+    const carGroup = vehicleFactory.createVehicleMesh(car, i);
+    cityGroup.add(carGroup);
+    trafficCars.push(car);
+  }
+
+  // 9. Articulated Sidewalk Pedestrians walking along concrete avenue sidewalks (인도)
+  const skinTones = [0xf5d0b5, 0xedc4a3, 0xe0ac8b, 0xc68b67, 0xfbe2cc];
+  const hairTones = [0x111827, 0x1f2937, 0x3b2417, 0x5c3a21, 0x92400e, 0xd97706];
+  const topTones = [0xf8fafc, 0x1e293b, 0x2563eb, 0xdc2626, 0x059669, 0xd97706, 0x7c3aed, 0x475569, 0xfbbf24, 0xdb2777];
+  const pantsTones = [0x1e293b, 0x334155, 0x0f172a, 0x475569, 0x78716c, 0x1d4ed8];
+  const pedestrianAgents: PedestrianAgent[] = [];
+
+  for (let i = 0; i < 120; i++) {
+    const axis: 'x' | 'z' = i % 2 === 0 ? 'x' : 'z';
+    const candidates = ROAD_CENTERS.filter((rc) => {
+      if (axis === 'x' && city.terrain === 'river' && rc === 0) return false;
+      if (axis === 'x' && city.terrain === 'coastal' && city.waterDirection === 'south' && rc >= 24) return false;
+      if (axis === 'z' && city.terrain === 'coastal' && city.waterDirection === 'east' && rc >= 24) return false;
+      if (axis === 'z' && city.terrain === 'coastal' && city.waterDirection === 'west' && rc <= -24) return false;
+      return true;
+    });
+    const roadCenter = candidates[Math.floor(rand() * candidates.length)] ?? -24;
+    const sidewalkOffset = (rand() < 0.5 ? 1 : -1) * (2.26 + rand() * 0.34);
+    const dir: 1 | -1 = rand() < 0.5 ? 1 : -1;
+    let coord = (rand() - 0.5) * 104;
+    if (city.terrain === 'river' && axis === 'z' && roadCenter !== 0 && Math.abs(coord) < 9.5) {
+      coord = coord >= 0 ? 11 + rand() * 35 : -11 - rand() * 35;
+    }
+
+    const px = axis === 'x' ? coord : roadCenter + sidewalkOffset;
+    const pz = axis === 'x' ? roadCenter + sidewalkOffset : coord;
+    if (isPointInWater(px, pz) && !(city.terrain === 'river' && axis === 'z' && roadCenter === 0)) {
+      continue;
+    }
+
+    const yaw = axis === 'x' ? (dir === 1 ? Math.PI / 2 : -Math.PI / 2) : dir === 1 ? 0 : Math.PI;
+    pedestrianAgents.push({
+      active: true,
+      axis,
+      dir,
+      roadCenter,
+      sidewalkOffset,
+      baseY: 0.02,
+      speed: 1.05 + rand() * 0.72,
+      scale: 0.58 + rand() * 0.11,
+      phase: rand() * Math.PI * 2,
+      pos: new THREE.Vector3(px, 0.02, pz),
+      vel: new THREE.Vector3(),
+      yaw,
+      flung: false,
+      rotVel: new THREE.Vector3(),
+      rotEuler: new THREE.Euler(0, yaw, 0),
+      respawnTimer: 0,
+      skinColor: skinTones[Math.floor(rand() * skinTones.length)],
+      hairColor: hairTones[Math.floor(rand() * hairTones.length)],
+      topColor: topTones[Math.floor(rand() * topTones.length)],
+      pantsColor: pantsTones[Math.floor(rand() * pantsTones.length)],
     });
   }
 
-  const trafficMesh = new THREE.InstancedMesh(carGeo, carMat, trafficCars.length);
-  trafficMesh.frustumCulled = false;
-  trafficMesh.castShadow = !isSoftwareGl;
-  const cDummy = new THREE.Object3D();
-  const cColor = new THREE.Color();
-
-  trafficCars.forEach((car, i) => {
-    cDummy.position.copy(car.pos);
-    cDummy.rotation.copy(car.rot);
-    cDummy.updateMatrix();
-    trafficMesh.setMatrixAt(i, cDummy.matrix);
-    trafficMesh.setColorAt(i, cColor.setHex(car.color));
-  });
-  trafficMesh.instanceMatrix.needsUpdate = true;
-  if (trafficMesh.instanceColor) trafficMesh.instanceColor.needsUpdate = true;
-  cityGroup.add(trafficMesh);
+  const pedestrianSystem = createPedestrianCrowd(pedestrianAgents, isSoftwareGl, trackGeo, trackMat);
+  cityGroup.add(pedestrianSystem.group);
 
   return {
     cityGroup,
@@ -622,7 +663,7 @@ export function buildCityScene(
     buildings,
     segments,
     trafficCars,
-    trafficMesh,
+    pedestrianSystem,
     disposables: { geometries, materials },
   };
 }

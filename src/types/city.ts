@@ -37,7 +37,11 @@ export type LandmarkType =
   | 'hallasan'
   | 'dol_hareubang'
   | 'jeju_airport'
+  | 'korean_castle'
+  | 'foreign_castle'
   | 'real_place_tower';
+
+export type CreatureId = 'godzilla' | 'dialga' | 'pikachu';
 
 export interface CityLandmarkSpec {
   type: LandmarkType;
@@ -86,19 +90,34 @@ export interface KoreaCitySpec {
   estimatedValueTrillionKRW: number;
 }
 
+export type WeaponCategory = '폭격/화력' | '에너지/중력' | '자연/재해' | '특수/융해';
+
 export type WeaponId =
   | 'missile'
   | 'meteor'
   | 'laser'
   | 'nuke'
   | 'earthquake'
-  | 'tornado';
+  | 'tornado'
+  | 'virus'
+  | 'blackhole'
+  | 'blizzard'
+  | 'railgun'
+  | 'carpet_bomb'
+  | 'lightning_storm'
+  | 'antigravity'
+  | 'volcano'
+  | 'cluster_bomb'
+  | 'sonic_boom'
+  | 'solar_flare'
+  | 'emp_storm';
 
 export interface WeaponSpec {
   id: WeaponId;
   name: string;
   shortName: string;
   hotkey: string;
+  category: WeaponCategory;
   blastRadius: number;
   damage: number;
   impulse: number;
@@ -108,7 +127,7 @@ export interface WeaponSpec {
 }
 
 export type InteractionMode = 'attack' | 'orbit';
-export type CameraPreset = 'aerial' | 'low' | 'landmark';
+export type CameraPreset = 'aerial' | 'low' | 'landmark' | CreatureId;
 
 export interface CityDestructionStats {
   totalSegments: number;

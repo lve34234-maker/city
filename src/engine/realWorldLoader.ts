@@ -13,8 +13,14 @@ export type RealBuildingStyle =
   | 'apartment'
   | 'commercial'
   | 'hanok'
+  | 'korean_castle'
+  | 'foreign_castle'
   | 'industrial'
   | 'house';
+
+export function isInsideKoreaLatLng(lat: number, lng: number): boolean {
+  return lat >= 33.0 && lat <= 38.9 && lng >= 124.5 && lng <= 131.9;
+}
 
 export interface RealBuildingFootprint {
   id: string;
@@ -450,8 +456,29 @@ function classifyBuildingStyle(
   colourHex: number | undefined,
   hanokHint: boolean,
   minH: number,
-  randVal: number
+  randVal: number,
+  buildingName: string | undefined,
+  insideKorea: boolean
 ): RealBuildingStyle {
+  const nameStr = buildingName || '';
+  const isModernWord = /아파트|빌딩|오피스텔|타워|마트|백화점|병원|학교|호텔|센터|tower|mall|apt|hotel/i.test(nameStr);
+  const isKoreaCastleName =
+    !isModernWord &&
+    /성곽|산성|읍성|행궁|문루|숭례문|흥인지문|팔달문|장안문|창룡문|화서문|광화문|동대문|남대문|진주성|공산성|상당산성|남한산성|북한산성|독산성|행주산성|해미읍성|고창읍성|낙안읍성|수원화성/i.test(
+      nameStr
+    );
+  const isGenericCastleTag =
+    cls === 'castle' ||
+    cls === 'fortress' ||
+    cls === 'fort' ||
+    (!isModernWord && /castle|fortress|citadel|château|chateau|schloss|城/i.test(nameStr));
+
+  if (insideKorea && (isKoreaCastleName || isGenericCastleTag)) {
+    return 'korean_castle';
+  }
+  if (!insideKorea && isGenericCastleTag) {
+    return 'foreign_castle';
+  }
   if (hanokHint && totalH < 8.8 && areaMetersSq < 320 && minH === 0) {
     return 'hanok';
   }
@@ -845,6 +872,8 @@ async function loadFromOvertureAndOpenFreeMap(
             ? Math.round(rawFloors)
             : Math.round(spanMeters / 3.3)
         );
+        const bName = parseOvertureName(props);
+        const insideKorea = isInsideKoreaLatLng(centerLat, centerLng);
         const colourHex = parseHexColor(props.facade_color) ?? parseHexColor(props.roof_color);
         const style = classifyBuildingStyle(
           totalH,
@@ -855,7 +884,9 @@ async function loadFromOvertureAndOpenFreeMap(
           colourHex,
           hanokHint,
           minH,
-          randVal
+          randVal,
+          bName,
+          insideKorea
         );
 
         const minY = minH * REAL_WORLD_HEIGHT_SCALE;
@@ -863,7 +894,7 @@ async function loadFromOvertureAndOpenFreeMap(
 
         buildings.push({
           id: `ov_${bIdx++}`,
-          name: parseOvertureName(props),
+          name: bName,
           cx,
           cz,
           points: ccwRing.map(([px, pz]) => [px - cx, pz - cz]),
@@ -1041,14 +1072,21 @@ function parseOsmElementsFallback(
       const levels = Math.max(1, parseFloat(el.tags['building:levels'] || '') || 4);
       const hm = parseFloat((el.tags.height || '').replace(/[^0-9.]/g, '')) || levels * 3.3;
       const minHm = parseFloat((el.tags.min_height || '').replace(/[^0-9.]/g, '')) || 0;
-      const style: RealBuildingStyle =
-        hanokHint && levels <= 2
-          ? 'hanok'
-          : hm >= 30
-            ? 'glass'
-            : el.tags.building === 'apartments'
-              ? 'apartment'
-              : 'commercial';
+      const bName = el.tags['name:ko'] || el.tags.name;
+      const clsTag = el.tags.historic || el.tags.building || '';
+      const style = classifyBuildingStyle(
+        hm,
+        levels,
+        areaAbs / (REAL_WORLD_SCALE * REAL_WORLD_SCALE),
+        '',
+        clsTag,
+        parseHexColor(el.tags['building:colour']),
+        hanokHint,
+        minHm,
+        0.5,
+        bName,
+        isInsideKoreaLatLng(centerLat, centerLng)
+      );
 
       const localPts: Array<[number, number]> = ccw.map(([x, z]) => [x - cx, z - cz]);
       buildings.push({

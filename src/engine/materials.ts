@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createKoreanCastleStoneTexture } from './textures';
 
 export interface CityMaterialLibrary {
   glassTowerDay: THREE.MeshPhysicalMaterial;
@@ -540,8 +541,10 @@ export function createCityMaterialLibrary(
     metalness: 0.24,
   });
 
+  const stoneMasonryTex = createKoreanCastleStoneTexture(maxAniso);
   const stoneFortress = new THREE.MeshStandardMaterial({
-    color: new THREE.Color('#9ca3af'),
+    map: stoneMasonryTex,
+    color: new THREE.Color('#c4cbd4'),
     roughness: 0.88,
     metalness: 0.06,
   });
@@ -609,6 +612,7 @@ export function createCityMaterialLibrary(
     hanokRoofTex,
     roadTex,
     scorchTex,
+    stoneMasonryTex,
   ];
 
   return {

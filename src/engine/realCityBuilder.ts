@@ -3,8 +3,10 @@ import { KoreaCitySpec } from '../types/city';
 import { BuiltCityResult } from './cityBuilder';
 import { buildKoreaLandmark } from './landmarks';
 import { CityMaterialLibrary } from './materials';
-import { RealWorldGeoData } from './realWorldLoader';
-import { DestructibleBuilding, DestructibleSegment, TrafficCar } from './types';
+import { isInsideKoreaLatLng, RealWorldGeoData } from './realWorldLoader';
+import { DestructibleBuilding, DestructibleSegment, PedestrianAgent, TrafficCar } from './types';
+import { createVehicleRigFactory } from './vehicles';
+import { createPedestrianCrowd } from './pedestrians';
 
 function createSeededRandom(seedStr: string) {
   let h = 2166136261 >>> 0;
@@ -432,8 +434,17 @@ export function buildRealCityScene(
     let mainMat: THREE.Material = mats.commercialStone;
     let podiumMat: THREE.Material = mats.commercialStone;
     let debrisColor = 0x94a3b8;
+    const isKoreaLoc = isInsideKoreaLatLng(geoData.centerLat, geoData.centerLng);
 
-    if (b.style === 'glass') {
+    if (b.style === 'korean_castle' && isKoreaLoc) {
+      mainMat = mats.brickCathedral;
+      podiumMat = mats.stoneFortress;
+      debrisColor = 0xb91c1c;
+    } else if (b.style === 'foreign_castle') {
+      mainMat = mats.stoneFortress;
+      podiumMat = mats.stoneFortress;
+      debrisColor = 0x9ca3af;
+    } else if (b.style === 'glass') {
       mainMat = glassMat;
       podiumMat = mats.commercialStone;
       debrisColor = 0x38bdf8;
@@ -500,16 +511,16 @@ export function buildRealCityScene(
       });
     }
 
-    // Add pitched giwa roof on real Hanok footprints or red aviation beacon on skyscrapers
-    if (b.style === 'hanok') {
-      const roofH = 0.72;
+    // Add pitched giwa roof on Hanoks & Korean castles (ONLY inside Korea), spires on foreign castles, or beacons on skyscrapers
+    if (b.style === 'hanok' || (b.style === 'korean_castle' && isKoreaLoc)) {
+      const roofH = b.style === 'korean_castle' ? 1.15 : 0.72;
       const roofGeo = trackGeo(
         new THREE.ExtrudeGeometry(shape, {
           depth: roofH,
           bevelEnabled: true,
-          bevelThickness: 0.16,
-          bevelSize: 0.22,
-          bevelSegments: 1,
+          bevelThickness: 0.2,
+          bevelSize: 0.3,
+          bevelSegments: 2,
         })
       );
       roofGeo.rotateX(-Math.PI / 2);
@@ -533,8 +544,8 @@ export function buildRealCityScene(
         mesh: roofMesh,
         worldPos: new THREE.Vector3(b.cx, cy, b.cz),
         halfExtents: rSize.multiplyScalar(0.5),
-        hp: 26,
-        maxHp: 26,
+        hp: 34,
+        maxHp: 34,
         destroyed: false,
         debrisColor: 0x334155,
         materialCloned: false,
@@ -548,6 +559,94 @@ export function buildRealCityScene(
         fallDirX: (rand() - 0.5) * 1.6,
         fallDirZ: (rand() - 0.5) * 1.6,
         smokeTimer: rand() * 0.4,
+      });
+
+      if (b.style === 'korean_castle') {
+        // Crenellated granite castle battlements + corner watchtower finials
+        const cornerR = Math.max(1.2, b.radius * 0.72);
+        const towerGeo = trackGeo(new THREE.BoxGeometry(1.1, b.height + 1.2, 1.1));
+        const turretRoofGeo = trackGeo(new THREE.ConeGeometry(1.0, 0.9, 4));
+        const angles = [Math.PI * 0.25, Math.PI * 0.75, Math.PI * 1.25, Math.PI * 1.75];
+        angles.forEach((ang, ti) => {
+          const tx = b.cx + Math.cos(ang) * cornerR * 0.65;
+          const tz = b.cz + Math.sin(ang) * cornerR * 0.65;
+          const th = (b.height + 1.2) * 0.5;
+          const tMesh = new THREE.Mesh(towerGeo, mats.stoneFortress);
+          tMesh.position.set(tx, b.minY + th, tz);
+          tMesh.castShadow = !isSoftwareGl;
+          tMesh.receiveShadow = true;
+          cityGroup.add(tMesh);
+
+          const trMesh = new THREE.Mesh(turretRoofGeo, mats.hanokRoof);
+          trMesh.position.set(tx, b.minY + b.height + 1.6, tz);
+          trMesh.rotation.y = Math.PI / 4;
+          cityGroup.add(trMesh);
+
+          bSegs.push({
+            id: `${bId}_ct${ti}`,
+            buildingId: bId,
+            floorIndex: 0,
+            mesh: tMesh,
+            worldPos: tMesh.position.clone(),
+            halfExtents: new THREE.Vector3(0.55, th, 0.55),
+            hp: 75,
+            maxHp: 75,
+            destroyed: false,
+            debrisColor: 0x9ca3af,
+            materialCloned: false,
+            tiltAxis: new THREE.Vector3(1, 0, 0),
+            basePosition: tMesh.position.clone(),
+            baseRotation: new THREE.Euler(),
+            falling: false,
+            fallVelY: 0,
+            targetY: tMesh.position.y,
+            fallTiltSpeed: 0.4,
+            fallDirX: 0.4,
+            fallDirZ: 0.4,
+            smokeTimer: 0.2,
+          });
+        });
+      }
+    } else if (b.style === 'foreign_castle') {
+      // Non-Korean stone turrets on corners (NEVER Korean giwa/dancheong outside Korea)
+      const cornerR = Math.max(1.2, b.radius * 0.72);
+      const turretGeo = trackGeo(new THREE.CylinderGeometry(0.65, 0.72, b.height + 1.4, 10));
+      const coneGeo = trackGeo(new THREE.ConeGeometry(0.8, 1.3, 10));
+      [0.25, 0.75, 1.25, 1.75].forEach((mult, ti) => {
+        const ang = Math.PI * mult;
+        const tx = b.cx + Math.cos(ang) * cornerR * 0.65;
+        const tz = b.cz + Math.sin(ang) * cornerR * 0.65;
+        const tMesh = new THREE.Mesh(turretGeo, mats.stoneFortress);
+        tMesh.position.set(tx, b.minY + (b.height + 1.4) * 0.5, tz);
+        cityGroup.add(tMesh);
+
+        const cMesh = new THREE.Mesh(coneGeo, mats.hanokRoof);
+        cMesh.position.set(tx, b.minY + b.height + 2.0, tz);
+        cityGroup.add(cMesh);
+
+        bSegs.push({
+          id: `${bId}_ft${ti}`,
+          buildingId: bId,
+          floorIndex: 0,
+          mesh: tMesh,
+          worldPos: tMesh.position.clone(),
+          halfExtents: new THREE.Vector3(0.7, (b.height + 1.4) * 0.5, 0.7),
+          hp: 75,
+          maxHp: 75,
+          destroyed: false,
+          debrisColor: 0x9ca3af,
+          materialCloned: false,
+          tiltAxis: new THREE.Vector3(1, 0, 0),
+          basePosition: tMesh.position.clone(),
+          baseRotation: new THREE.Euler(),
+          falling: false,
+          fallVelY: 0,
+          targetY: tMesh.position.y,
+          fallTiltSpeed: 0.4,
+          fallDirX: 0.4,
+          fallDirZ: 0.4,
+          smokeTimer: 0.2,
+        });
       });
     } else if (b.height > 12) {
       const cy = b.minY + b.height + 0.9;
@@ -632,7 +731,7 @@ export function buildRealCityScene(
     cityGroup.add(trunkMesh, crownMesh);
   }
 
-  // 9. Live Traffic Cars driving along Real-World Curving Streets
+  // 9. Detailed Multi-Part PBR Traffic Cars driving along Real-World Curving Streets
   const drivableRoads = geoData.roads.filter(
     (r) =>
       r.points.length >= 2 &&
@@ -641,18 +740,11 @@ export function buildRealCityScene(
       r.points.some(([px, pz]) => Math.abs(px) < 76 && Math.abs(pz) < 76)
   );
   const trafficCars: TrafficCar[] = [];
-  const carColors = [0xf8fafc, 0x94a3b8, 0x1e293b, 0x38bdf8, 0xfbbf24, 0xef4444];
-  const carGeo = trackGeo(new THREE.BoxGeometry(0.88, 0.42, 0.46));
-  const carMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      roughness: 0.28,
-      metalness: 0.65,
-    })
-  );
+  const carColors = [0xf8fafc, 0x94a3b8, 0x1e293b, 0x2563eb, 0xf59e0b, 0xdc2626, 0x0d9488];
+  const vehicleFactory = createVehicleRigFactory(isNight, isSoftwareGl, trackGeo, trackMat);
 
   if (drivableRoads.length > 0) {
-    const targetCars = Math.min(68, Math.max(16, drivableRoads.length * 2));
+    const targetCars = Math.min(36, Math.max(14, drivableRoads.length * 2));
     for (let i = 0; i < targetCars; i++) {
       const road = drivableRoads[i % drivableRoads.length];
       const segIdx = Math.floor(rand() * (road.points.length - 1));
@@ -663,7 +755,7 @@ export function buildRealCityScene(
       const dx = x2 - x1;
       const dz = z2 - z1;
       const len = Math.max(0.01, Math.hypot(dx, dz));
-      const laneOff = dir * Math.min(0.55, road.width * 0.22);
+      const laneOff = dir * Math.min(0.62, road.width * 0.24);
       const nx = (-dz / len) * laneOff;
       const nz = (dx / len) * laneOff;
       const px = x1 + dx * t + nx;
@@ -671,13 +763,13 @@ export function buildRealCityScene(
       const yaw = Math.atan2(-dz * dir, dx * dir);
       const baseY = road.isBridge ? 0.44 : 0.26;
 
-      trafficCars.push({
+      const car: TrafficCar = {
         active: true,
         axis: 'x',
         dir,
         laneCenter: 0,
         laneOffset: laneOff,
-        speed: 4.0 + rand() * 4.2,
+        speed: 4.2 + rand() * 4.4,
         pos: new THREE.Vector3(px, baseY, pz),
         vel: new THREE.Vector3(),
         rot: new THREE.Euler(0, yaw, 0),
@@ -689,33 +781,88 @@ export function buildRealCityScene(
         roadSegIdx: segIdx,
         roadProgress: t,
         roadDir: dir,
+      };
+      const carGroup = vehicleFactory.createVehicleMesh(car, i);
+      cityGroup.add(carGroup);
+      trafficCars.push(car);
+    }
+  }
+
+  // 10. Articulated Pedestrians walking along Real-World Walkways & Road Sidewalks (인도)
+  const skinTones = [0xf5d0b5, 0xedc4a3, 0xe0ac8b, 0xc68b67, 0xfbe2cc];
+  const hairTones = [0x111827, 0x1f2937, 0x3b2417, 0x5c3a21, 0x92400e, 0xd97706];
+  const topTones = [0xf8fafc, 0x1e293b, 0x2563eb, 0xdc2626, 0x059669, 0xd97706, 0x7c3aed, 0x475569, 0xfbbf24, 0xdb2777];
+  const pantsTones = [0x1e293b, 0x334155, 0x0f172a, 0x475569, 0x78716c, 0x1d4ed8];
+  const pedestrianAgents: PedestrianAgent[] = [];
+
+  const pedWalkPaths = geoData.roads.filter(
+    (r) =>
+      r.points.length >= 2 &&
+      !['rail', 'transit'].includes(r.kind) &&
+      r.points.some(([px, pz]) => Math.abs(px) < 76 && Math.abs(pz) < 76)
+  );
+
+  if (pedWalkPaths.length > 0) {
+    const walkwayList = pedWalkPaths.filter((r) => ['pedestrian', 'path', 'footway'].includes(r.kind));
+    const targetPeds = Math.min(135, Math.max(40, pedWalkPaths.length * 3));
+    for (let i = 0; i < targetPeds; i++) {
+      // Prioritize dedicated walkways when available, else use concrete sidewalk curbs along vehicle roads
+      const useWalkway = walkwayList.length > 0 && i % 3 === 0;
+      const road = useWalkway
+        ? walkwayList[i % walkwayList.length]
+        : pedWalkPaths[i % pedWalkPaths.length];
+      const isWalkwayOnly = ['pedestrian', 'path', 'footway'].includes(road.kind);
+      const segIdx = Math.floor(rand() * (road.points.length - 1));
+      const t = rand();
+      const [x1, z1] = road.points[segIdx];
+      const [x2, z2] = road.points[segIdx + 1];
+      const dir: 1 | -1 = rand() < 0.5 ? 1 : -1;
+      const sideSign = rand() < 0.5 ? 1 : -1;
+      const sidewalkOff = isWalkwayOnly
+        ? (rand() - 0.5) * Math.max(0.25, road.width * 0.55)
+        : sideSign * (road.width * 0.5 + (road.isBridge ? 0.17 : 0.14));
+
+      const dx = x2 - x1;
+      const dz = z2 - z1;
+      const len = Math.max(0.01, Math.hypot(dx, dz));
+      const nx = (-dz / len) * sidewalkOff;
+      const nz = (dx / len) * sidewalkOff;
+      const px = x1 + dx * t + nx;
+      const pz = z1 + dz * t + nz;
+      const yaw = Math.atan2(dx * dir, dz * dir);
+      const baseY = road.isBridge ? 0.37 : 0.075;
+
+      pedestrianAgents.push({
+        active: true,
+        axis: 'x',
+        dir,
+        roadCenter: 0,
+        sidewalkOffset: sidewalkOff,
+        baseY,
+        speed: 1.0 + rand() * 0.72,
+        scale: 0.58 + rand() * 0.11,
+        phase: rand() * Math.PI * 2,
+        pos: new THREE.Vector3(px, baseY, pz),
+        vel: new THREE.Vector3(),
+        yaw,
+        flung: false,
+        rotVel: new THREE.Vector3(),
+        rotEuler: new THREE.Euler(0, yaw, 0),
+        respawnTimer: 0,
+        roadPath: road.points,
+        roadSegIdx: segIdx,
+        roadProgress: t,
+        roadDir: dir,
+        skinColor: skinTones[Math.floor(rand() * skinTones.length)],
+        hairColor: hairTones[Math.floor(rand() * hairTones.length)],
+        topColor: topTones[Math.floor(rand() * topTones.length)],
+        pantsColor: pantsTones[Math.floor(rand() * pantsTones.length)],
       });
     }
   }
 
-  const trafficMesh = new THREE.InstancedMesh(carGeo, carMat, Math.max(1, trafficCars.length));
-  trafficMesh.frustumCulled = false;
-  trafficMesh.castShadow = !isSoftwareGl;
-  const cDummy = new THREE.Object3D();
-  const cColor = new THREE.Color();
-
-  if (trafficCars.length === 0) {
-    cDummy.position.set(0, -100, 0);
-    cDummy.scale.setScalar(0);
-    cDummy.updateMatrix();
-    trafficMesh.setMatrixAt(0, cDummy.matrix);
-  } else {
-    trafficCars.forEach((car, i) => {
-      cDummy.position.copy(car.pos);
-      cDummy.rotation.copy(car.rot);
-      cDummy.updateMatrix();
-      trafficMesh.setMatrixAt(i, cDummy.matrix);
-      trafficMesh.setColorAt(i, cColor.setHex(car.color));
-    });
-  }
-  trafficMesh.instanceMatrix.needsUpdate = true;
-  if (trafficMesh.instanceColor) trafficMesh.instanceColor.needsUpdate = true;
-  cityGroup.add(trafficMesh);
+  const pedestrianSystem = createPedestrianCrowd(pedestrianAgents, isSoftwareGl, trackGeo, trackMat);
+  cityGroup.add(pedestrianSystem.group);
 
   return {
     cityGroup,
@@ -723,7 +870,7 @@ export function buildRealCityScene(
     buildings,
     segments,
     trafficCars,
-    trafficMesh,
+    pedestrianSystem,
     disposables: { geometries, materials },
   };
 }
