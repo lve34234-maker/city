@@ -41,7 +41,8 @@ export type LandmarkType =
   | 'foreign_castle'
   | 'real_place_tower';
 
-export type CreatureId = 'godzilla' | 'dialga' | 'pikachu';
+export type CreatureId = 'godzilla' | 'dialga' | 'pikachu' | 'eternatus';
+export type EternatusForm = 'normal' | 'eternamax';
 
 export interface CityLandmarkSpec {
   type: LandmarkType;

@@ -1,7 +1,8 @@
 import * as THREE from 'three';
-import { CreatureId } from '../../types/city';
+import { CreatureId, EternatusForm } from '../../types/city';
 import { BuiltCityResult } from '../cityBuilder';
 import { createDialgaRig, DialgaRig } from './dialga';
+import { createEternatusRig, EternatusRig } from './eternatus';
 import { CreatureVfxContext, createGodzillaRig, GodzillaRig } from './godzilla';
 import { createPikachuRig, PikachuRig } from './pikachu';
 
@@ -10,17 +11,20 @@ export class CityCreatureManager {
   public readonly godzilla: GodzillaRig;
   public readonly dialga: DialgaRig;
   public readonly pikachu: PikachuRig;
+  public readonly eternatus: EternatusRig;
   private elapsed = 0;
   private activeMap: Record<CreatureId, boolean> = {
     godzilla: false,
     dialga: false,
     pikachu: false,
+    eternatus: false,
   };
 
   constructor(builtCity: BuiltCityResult, isSoftwareGl: boolean) {
     this.godzilla = createGodzillaRig(isSoftwareGl);
     this.dialga = createDialgaRig(isSoftwareGl);
     this.pikachu = createPikachuRig(isSoftwareGl);
+    this.eternatus = createEternatusRig(isSoftwareGl);
 
     // Find clear starting plazas avoiding tall landmark/building overlap when possible
     const findClearSpot = (prefX: number, prefZ: number, minClear: number): [number, number] => {
@@ -61,7 +65,21 @@ export class CityCreatureManager {
     this.pikachu.root.rotation.y = Math.atan2(-px, -pz);
     this.pikachu.root.visible = false;
 
-    this.group.add(this.godzilla.root, this.dialga.root, this.pikachu.root);
+    const [ex, ez] = findClearSpot(-20, -20, 5.0);
+    this.eternatus.root.position.set(ex, 0, ez);
+    this.eternatus.root.rotation.y = Math.atan2(-ex, -ez);
+    this.eternatus.root.visible = false;
+
+    this.group.add(
+      this.godzilla.root,
+      this.dialga.root,
+      this.pikachu.root,
+      this.eternatus.root
+    );
+  }
+
+  public setEternatusForm(form: EternatusForm) {
+    this.eternatus.setForm(form);
   }
 
   public setSummoned(id: CreatureId, summoned: boolean) {
@@ -72,14 +90,18 @@ export class CityCreatureManager {
     } else if (id === 'dialga') {
       this.dialga.root.visible = summoned;
       if (summoned) this.dialga.triggerAction('roar_of_time');
-    } else {
+    } else if (id === 'pikachu') {
       this.pikachu.root.visible = summoned;
       if (summoned) this.pikachu.triggerAction('thunderbolt');
+    } else {
+      this.eternatus.root.visible = summoned;
+      if (summoned) this.eternatus.triggerAction();
     }
   }
 
-  public syncSummonedState(state: Record<CreatureId, boolean>) {
-    (['godzilla', 'dialga', 'pikachu'] as const).forEach((id) => {
+  public syncSummonedState(state: Record<CreatureId, boolean>, eternatusForm: EternatusForm) {
+    this.eternatus.setForm(eternatusForm);
+    (['godzilla', 'dialga', 'pikachu', 'eternatus'] as const).forEach((id) => {
       this.setSummoned(id, Boolean(state[id]));
     });
   }
@@ -91,6 +113,14 @@ export class CityCreatureManager {
     if (id === 'dialga') {
       return { pos: this.dialga.root.position, height: 7.5, viewDist: 23 };
     }
+    if (id === 'eternatus') {
+      const isEmax = this.eternatus.form === 'eternamax';
+      return {
+        pos: this.eternatus.root.position,
+        height: isEmax ? 16.0 : 8.5,
+        viewDist: isEmax ? 54 : 26,
+      };
+    }
     return { pos: this.pikachu.root.position, height: 3.2, viewDist: 12 };
   }
 
@@ -100,8 +130,10 @@ export class CityCreatureManager {
       this.godzilla.triggerAction('atomic');
     } else if (id === 'dialga') {
       this.dialga.triggerAction('roar_of_time');
-    } else {
+    } else if (id === 'pikachu') {
       this.pikachu.triggerAction('thunderbolt');
+    } else {
+      this.eternatus.triggerAction();
     }
   }
 
@@ -116,11 +148,15 @@ export class CityCreatureManager {
     if (this.activeMap.pikachu) {
       this.pikachu.update(dt, this.elapsed, ctx);
     }
+    if (this.activeMap.eternatus) {
+      this.eternatus.update(dt, this.elapsed, ctx);
+    }
   }
 
   public dispose() {
     this.godzilla.dispose();
     this.dialga.dispose();
     this.pikachu.dispose();
+    this.eternatus.dispose();
   }
 }

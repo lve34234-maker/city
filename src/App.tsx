@@ -16,6 +16,7 @@ import {
   CameraPreset,
   CityDestructionStats,
   CreatureId,
+  EternatusForm,
   InteractionMode,
   KoreaCitySpec,
   WeaponId,
@@ -107,7 +108,9 @@ export default function App() {
     godzilla: false,
     dialga: false,
     pikachu: false,
+    eternatus: false,
   });
+  const [eternatusForm, setEternatusForm] = useState<EternatusForm>('normal');
   const [mapModalOpen, setMapModalOpen] = useState(false);
   const [inventoryOpen, setInventoryOpen] = useState(false);
   const [stats, setStats] = useState<CityDestructionStats>(INITIAL_STATS);
@@ -225,6 +228,17 @@ export default function App() {
     if (typeof next === 'boolean') {
       setSummonedCreatures((prev) => ({ ...prev, [id]: next }));
     }
+  }, []);
+
+  const handleSelectEternatusForm = useCallback((form: EternatusForm) => {
+    setEternatusForm(form);
+    setSummonedCreatures((prev) => ({ ...prev, eternatus: true }));
+    engineRef.current?.summonEternatus(form);
+  }, []);
+
+  const handleDismissEternatus = useCallback(() => {
+    setSummonedCreatures((prev) => ({ ...prev, eternatus: false }));
+    engineRef.current?.dismissEternatus();
   }, []);
 
   const handleResetCity = useCallback(() => {
@@ -486,7 +500,10 @@ export default function App() {
           onChangeMode={handleChangeMode}
           onSelectCameraPreset={handleCameraPreset}
           summonedCreatures={summonedCreatures}
+          eternatusForm={eternatusForm}
           onToggleCreature={handleToggleCreature}
+          onSelectEternatusForm={handleSelectEternatusForm}
+          onDismissEternatus={handleDismissEternatus}
           onPrevCity={handlePrevCity}
           onNextCity={handleNextCity}
           cityName={currentCity.districtName ? `${currentCity.name} (${currentCity.districtName})` : currentCity.name}

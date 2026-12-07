@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronLeft,
@@ -10,7 +10,7 @@ import {
   Package,
 } from 'lucide-react';
 import { WEAPON_MAP, WEAPONS } from '../data/weapons';
-import { CameraPreset, CreatureId, InteractionMode, WeaponId } from '../types/city';
+import { CameraPreset, CreatureId, EternatusForm, InteractionMode, WeaponId } from '../types/city';
 import { WEAPON_ICON_MAP } from './WeaponInventoryModal';
 
 interface ControlDockProps {
@@ -24,7 +24,10 @@ interface ControlDockProps {
   onChangeMode: (m: InteractionMode) => void;
   onSelectCameraPreset: (p: CameraPreset) => void;
   summonedCreatures: Record<CreatureId, boolean>;
+  eternatusForm: EternatusForm;
   onToggleCreature: (id: CreatureId) => void;
+  onSelectEternatusForm: (form: EternatusForm) => void;
+  onDismissEternatus: () => void;
   onPrevCity: () => void;
   onNextCity: () => void;
   cityName: string;
@@ -41,12 +44,38 @@ export const ControlDock: React.FC<ControlDockProps> = ({
   onChangeMode,
   onSelectCameraPreset,
   summonedCreatures,
+  eternatusForm,
   onToggleCreature,
+  onSelectEternatusForm,
+  onDismissEternatus,
   onPrevCity,
   onNextCity,
   cityName,
 }) => {
+  const [eternatusMenuOpen, setEternatusMenuOpen] = useState(false);
+  const eternatusPickerRef = useRef<HTMLDivElement | null>(null);
   const currentWeaponSpec = WEAPON_MAP[activeWeapon] ?? WEAPONS[0];
+
+  useEffect(() => {
+    if (!eternatusMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (
+        eternatusPickerRef.current &&
+        !eternatusPickerRef.current.contains(e.target as Node)
+      ) {
+        setEternatusMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setEternatusMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [eternatusMenuOpen]);
 
   return (
     <div
@@ -237,6 +266,104 @@ export const ControlDock: React.FC<ControlDockProps> = ({
                   />
                   <span>피카츄</span>
                 </button>
+
+                {/* Eternatus (무한다이노) + Form Selection Choice Menu */}
+                <div className="relative" ref={eternatusPickerRef}>
+                  <button
+                    type="button"
+                    onClick={() => setEternatusMenuOpen((prev) => !prev)}
+                    aria-expanded={eternatusMenuOpen}
+                    aria-pressed={summonedCreatures.eternatus}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                      summonedCreatures.eternatus
+                        ? 'bg-pink-500/25 border-pink-400/80 text-pink-200'
+                        : eternatusMenuOpen
+                          ? 'bg-pink-500/15 border-pink-400/50 text-white'
+                          : 'bg-transparent border-transparent text-pink-300/85 hover:text-white hover:bg-pink-500/15'
+                    }`}
+                    title="무한다이노 모습 선택 및 소환"
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        summonedCreatures.eternatus ? 'bg-pink-400' : 'bg-slate-600'
+                      }`}
+                    />
+                    <span>
+                      무한다이노
+                      {summonedCreatures.eternatus
+                        ? eternatusForm === 'eternamax'
+                          ? ' · 무한다이맥스'
+                          : ' · 일반'
+                        : ''}
+                    </span>
+                  </button>
+
+                  {eternatusMenuOpen && (
+                    <div className="absolute bottom-full right-0 mb-2 w-56 bg-[#0b1221]/98 border border-pink-400/45 rounded-xl shadow-2xl p-2 flex flex-col gap-1.5 z-50">
+                      <div className="px-2 py-0.5 text-[11px] font-semibold text-pink-200/90 border-b border-white/10">
+                        무한다이노 모습 선택
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectEternatusForm('normal');
+                          setEternatusMenuOpen(false);
+                        }}
+                        className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg border text-left text-xs font-semibold transition-colors cursor-pointer ${
+                          summonedCreatures.eternatus && eternatusForm === 'normal'
+                            ? 'bg-pink-500/25 border-pink-400 text-white'
+                            : 'bg-[#121c33] border-white/10 text-slate-200 hover:bg-[#1a2847] hover:border-pink-400/60'
+                        }`}
+                      >
+                        <div>
+                          <div>일반 모습</div>
+                          <div className="text-[10px] font-normal text-slate-400">
+                            날카로운 5뿔 두상 · 다이맥스포
+                          </div>
+                        </div>
+                        {summonedCreatures.eternatus && eternatusForm === 'normal' && (
+                          <span className="text-[10px] text-pink-300">소환 중</span>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectEternatusForm('eternamax');
+                          setEternatusMenuOpen(false);
+                        }}
+                        className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg border text-left text-xs font-semibold transition-colors cursor-pointer ${
+                          summonedCreatures.eternatus && eternatusForm === 'eternamax'
+                            ? 'bg-rose-500/30 border-rose-400 text-white'
+                            : 'bg-[#121c33] border-white/10 text-slate-200 hover:bg-[#1a2847] hover:border-rose-400/60'
+                        }`}
+                      >
+                        <div>
+                          <div>무한다이맥스 모습</div>
+                          <div className="text-[10px] font-normal text-slate-400">
+                            초거대 손바닥 코어 · 무한다이빔
+                          </div>
+                        </div>
+                        {summonedCreatures.eternatus && eternatusForm === 'eternamax' && (
+                          <span className="text-[10px] text-rose-300">소환 중</span>
+                        )}
+                      </button>
+
+                      {summonedCreatures.eternatus && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onDismissEternatus();
+                            setEternatusMenuOpen(false);
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-800/80 hover:bg-red-500/25 border border-white/10 hover:border-red-400/50 text-[11px] font-semibold text-slate-300 hover:text-red-200 transition-colors cursor-pointer"
+                        >
+                          무한다이노 소환 취소
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Quick Prev / Next City */}

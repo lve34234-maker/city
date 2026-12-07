@@ -9,6 +9,7 @@ import {
   CameraPreset,
   CityDestructionStats,
   CreatureId,
+  EternatusForm,
   InteractionMode,
   KoreaCitySpec,
   WeaponId,
@@ -177,7 +178,9 @@ export class CityDestructionEngine {
     godzilla: false,
     dialga: false,
     pikachu: false,
+    eternatus: false,
   };
+  private eternatusForm: EternatusForm = 'normal';
   private currentCity: KoreaCitySpec | null = null;
   private currentRealGeo: RealWorldGeoData | null = null;
   private loadAbortController: AbortController | null = null;
@@ -620,15 +623,37 @@ export class CityDestructionEngine {
 
     this.scene.add(this.builtCity.cityGroup);
 
-    // Register Godzilla, Dialga, and Pikachu (initially unsummoned until player toggles summon)
+    // Register Godzilla, Dialga, Pikachu, and Eternatus (initially unsummoned until player toggles summon)
     this.creatureManager = new CityCreatureManager(this.builtCity, this.isSoftwareGl);
-    this.creatureManager.syncSummonedState(this.summonedCreatures);
+    this.creatureManager.syncSummonedState(this.summonedCreatures, this.eternatusForm);
     this.scene.add(this.creatureManager.group);
 
     if (resetCamera) {
       this.setCameraPreset('aerial');
     }
     this.emitStats(true);
+  }
+
+  public summonEternatus(form: EternatusForm) {
+    this.eternatusForm = form;
+    this.summonedCreatures.eternatus = true;
+    if (this.creatureManager) {
+      this.creatureManager.setEternatusForm(form);
+      this.creatureManager.setSummoned('eternatus', true);
+      const pose = this.creatureManager.getCreaturePose('eternatus');
+      this.spawnShockwave(
+        new THREE.Vector3(pose.pos.x, 0.25, pose.pos.z),
+        form === 'eternamax' ? 22 : 12,
+        '#f43f7e',
+        0.78
+      );
+      this.setCameraPreset('eternatus');
+    }
+  }
+
+  public dismissEternatus() {
+    this.summonedCreatures.eternatus = false;
+    this.creatureManager?.setSummoned('eternatus', false);
   }
 
   public toggleCreatureSummon(id: CreatureId): boolean {
@@ -639,10 +664,16 @@ export class CityDestructionEngine {
     if (next && this.creatureManager) {
       const pose = this.creatureManager.getCreaturePose(id);
       const waveColor =
-        id === 'godzilla' ? '#38bdf8' : id === 'dialga' ? '#60a5fa' : '#facc15';
+        id === 'godzilla'
+          ? '#38bdf8'
+          : id === 'dialga'
+            ? '#60a5fa'
+            : id === 'eternatus'
+              ? '#f43f7e'
+              : '#facc15';
       this.spawnShockwave(
         new THREE.Vector3(pose.pos.x, 0.2, pose.pos.z),
-        id === 'godzilla' ? 14 : id === 'dialga' ? 10 : 6,
+        id === 'godzilla' ? 14 : id === 'eternatus' ? 16 : id === 'dialga' ? 10 : 6,
         waveColor,
         0.7
       );
@@ -752,7 +783,12 @@ export class CityDestructionEngine {
     } else if (preset === 'low') {
       this.camTargetPos.set(34, 14, 40);
       this.camTargetLook.set(0, 6, -4);
-    } else if (preset === 'godzilla' || preset === 'dialga' || preset === 'pikachu') {
+    } else if (
+      preset === 'godzilla' ||
+      preset === 'dialga' ||
+      preset === 'pikachu' ||
+      preset === 'eternatus'
+    ) {
       if (this.creatureManager) {
         const pose = this.creatureManager.getCreaturePose(preset);
         this.creatureManager.triggerCreature(preset);
