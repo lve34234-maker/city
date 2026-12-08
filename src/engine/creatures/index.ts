@@ -1,10 +1,62 @@
 import * as THREE from 'three';
-import { CreatureId, EternatusForm } from '../../types/city';
+import {
+  CreatureBattleHudState,
+  CreatureFighterHud,
+  CreatureId,
+  EternatusForm,
+} from '../../types/city';
 import { BuiltCityResult } from '../cityBuilder';
 import { createDialgaRig, DialgaRig } from './dialga';
 import { createEternatusRig, EternatusRig } from './eternatus';
 import { CreatureVfxContext, createGodzillaRig, GodzillaRig } from './godzilla';
 import { createPikachuRig, PikachuRig } from './pikachu';
+
+const CREATURE_ORDER: readonly CreatureId[] = ['godzilla', 'dialga', 'pikachu', 'eternatus'];
+
+interface FighterState {
+  id: CreatureId;
+  maxHp: number;
+  hp: number;
+  alive: boolean;
+  koTimer: number;
+  knockbackVel: THREE.Vector3;
+  meleeCooldown: number;
+  hitFlash: number;
+}
+
+const CREATURE_COMBAT_META: Record<
+  CreatureId,
+  { name: string; maxHp: number; accentHex: string; hitRadius: number; torsoHeight: number }
+> = {
+  godzilla: {
+    name: '고질라',
+    maxHp: 2200,
+    accentHex: '#38bdf8',
+    hitRadius: 4.4,
+    torsoHeight: 7.5,
+  },
+  dialga: {
+    name: '디아루가',
+    maxHp: 1850,
+    accentHex: '#60a5fa',
+    hitRadius: 3.3,
+    torsoHeight: 4.5,
+  },
+  pikachu: {
+    name: '피카츄',
+    maxHp: 1350,
+    accentHex: '#facc15',
+    hitRadius: 2.3,
+    torsoHeight: 2.0,
+  },
+  eternatus: {
+    name: '무한다이노',
+    maxHp: 2100,
+    accentHex: '#f43f7e',
+    hitRadius: 4.2,
+    torsoHeight: 6.5,
+  },
+};
 
 export class CityCreatureManager {
   public readonly group = new THREE.Group();
@@ -20,11 +72,22 @@ export class CityCreatureManager {
     eternatus: false,
   };
 
+  public battleActive = false;
+  public winnerId: CreatureId | null = null;
+  private fighters: Record<CreatureId, FighterState>;
+
   constructor(builtCity: BuiltCityResult, isSoftwareGl: boolean) {
     this.godzilla = createGodzillaRig(isSoftwareGl);
     this.dialga = createDialgaRig(isSoftwareGl);
     this.pikachu = createPikachuRig(isSoftwareGl);
     this.eternatus = createEternatusRig(isSoftwareGl);
+
+    this.fighters = {
+      godzilla: this.makeFighterState('godzilla'),
+      dialga: this.makeFighterState('dialga'),
+      pikachu: this.makeFighterState('pikachu'),
+      eternatus: this.makeFighterState('eternatus'),
+    };
 
     // Find clear starting plazas avoiding tall landmark/building overlap when possible
     const findClearSpot = (prefX: number, prefZ: number, minClear: number): [number, number] => {
@@ -78,32 +141,183 @@ export class CityCreatureManager {
     );
   }
 
+  private makeFighterState(id: CreatureId): FighterState {
+    const maxHp = this.getMaxHpFor(id);
+    return {
+      id,
+      maxHp,
+      hp: maxHp,
+      alive: true,
+      koTimer: 0,
+      knockbackVel: new THREE.Vector3(),
+      meleeCooldown: 0.4 + Math.random() * 0.5,
+      hitFlash: 0,
+    };
+  }
+
+  private getMaxHpFor(id: CreatureId): number {
+    if (id === 'eternatus' && this.eternatus?.form === 'eternamax') {
+      return 2750;
+    }
+    return CREATURE_COMBAT_META[id].maxHp;
+  }
+
+  private getDisplayNameFor(id: CreatureId): string {
+    if (id === 'eternatus' && this.eternatus.form === 'eternamax') {
+      return '무한다이맥스 무한다이노';
+    }
+    return CREATURE_COMBAT_META[id].name;
+  }
+
+  private getHitRadiusFor(id: CreatureId): number {
+    if (id === 'eternatus' && this.eternatus.form === 'eternamax') {
+      return 5.6;
+    }
+    return CREATURE_COMBAT_META[id].hitRadius;
+  }
+
+  private getRoot(id: CreatureId): THREE.Group {
+    if (id === 'godzilla') return this.godzilla.root;
+    if (id === 'dialga') return this.dialga.root;
+    if (id === 'pikachu') return this.pikachu.root;
+    return this.eternatus.root;
+  }
+
+  private updateRig(id: CreatureId, dt: number, ctx: CreatureVfxContext) {
+    if (id === 'godzilla') this.godzilla.update(dt, this.elapsed, ctx);
+    else if (id === 'dialga') this.dialga.update(dt, this.elapsed, ctx);
+    else if (id === 'pikachu') this.pikachu.update(dt, this.elapsed, ctx);
+    else this.eternatus.update(dt, this.elapsed, ctx);
+  }
+
   public setEternatusForm(form: EternatusForm) {
     this.eternatus.setForm(form);
+    const f = this.fighters.eternatus;
+    const nextMax = this.getMaxHpFor('eternatus');
+    const ratio = f.maxHp > 0 ? f.hp / f.maxHp : 1;
+    f.maxHp = nextMax;
+    f.hp = f.alive ? Math.round(nextMax * ratio) : 0;
   }
 
   public setSummoned(id: CreatureId, summoned: boolean) {
     this.activeMap[id] = summoned;
-    if (id === 'godzilla') {
-      this.godzilla.root.visible = summoned;
-      if (summoned) this.godzilla.triggerAction('atomic');
-    } else if (id === 'dialga') {
-      this.dialga.root.visible = summoned;
-      if (summoned) this.dialga.triggerAction('roar_of_time');
-    } else if (id === 'pikachu') {
-      this.pikachu.root.visible = summoned;
-      if (summoned) this.pikachu.triggerAction('thunderbolt');
-    } else {
-      this.eternatus.root.visible = summoned;
-      if (summoned) this.eternatus.triggerAction();
+    const root = this.getRoot(id);
+    root.visible = summoned;
+    root.position.y = 0;
+    root.rotation.x = 0;
+    root.rotation.z = 0;
+    root.scale.setScalar(1);
+
+    const maxHp = this.getMaxHpFor(id);
+    const f = this.fighters[id];
+    f.maxHp = maxHp;
+    f.hp = maxHp;
+    f.alive = true;
+    f.koTimer = 0;
+    f.knockbackVel.set(0, 0, 0);
+    f.hitFlash = 0;
+
+    if (summoned) {
+      this.triggerCreature(id);
+    }
+
+    if (this.battleActive && this.getActiveSummonedCount() < 2) {
+      this.resetBattle();
     }
   }
 
   public syncSummonedState(state: Record<CreatureId, boolean>, eternatusForm: EternatusForm) {
     this.eternatus.setForm(eternatusForm);
-    (['godzilla', 'dialga', 'pikachu', 'eternatus'] as const).forEach((id) => {
+    CREATURE_ORDER.forEach((id) => {
       this.setSummoned(id, Boolean(state[id]));
     });
+  }
+
+  public getActiveSummonedCount(): number {
+    let count = 0;
+    for (const id of CREATURE_ORDER) {
+      if (this.activeMap[id]) count += 1;
+    }
+    return count;
+  }
+
+  public setBattleMode(enabled: boolean) {
+    if (!enabled) {
+      this.resetBattle();
+      return;
+    }
+    if (this.getActiveSummonedCount() < 2) return;
+    if (this.battleActive) return;
+
+    this.battleActive = true;
+    this.winnerId = null;
+
+    for (const id of CREATURE_ORDER) {
+      const f = this.fighters[id];
+      const maxHp = this.getMaxHpFor(id);
+      f.maxHp = maxHp;
+      f.hp = maxHp;
+      f.alive = true;
+      f.koTimer = 0;
+      f.knockbackVel.set(0, 0, 0);
+      f.meleeCooldown = 0.25 + Math.random() * 0.45;
+      f.hitFlash = 0;
+
+      const root = this.getRoot(id);
+      root.position.y = 0;
+      root.rotation.x = 0;
+      root.rotation.z = 0;
+      root.scale.setScalar(1);
+      root.visible = this.activeMap[id];
+
+      if (this.activeMap[id]) {
+        this.triggerCreature(id);
+      }
+    }
+  }
+
+  public resetBattle() {
+    this.battleActive = false;
+    this.winnerId = null;
+    for (const id of CREATURE_ORDER) {
+      const f = this.fighters[id];
+      const maxHp = this.getMaxHpFor(id);
+      f.maxHp = maxHp;
+      f.hp = maxHp;
+      f.alive = true;
+      f.koTimer = 0;
+      f.knockbackVel.set(0, 0, 0);
+      f.hitFlash = 0;
+
+      const root = this.getRoot(id);
+      root.position.y = 0;
+      root.rotation.x = 0;
+      root.rotation.z = 0;
+      root.scale.setScalar(1);
+      root.visible = this.activeMap[id];
+    }
+  }
+
+  public getBattleHudState(): CreatureBattleHudState {
+    const fighters: CreatureFighterHud[] = [];
+    for (const id of CREATURE_ORDER) {
+      if (!this.activeMap[id]) continue;
+      const f = this.fighters[id];
+      fighters.push({
+        id,
+        name: this.getDisplayNameFor(id),
+        hp: Math.max(0, Math.round(f.hp)),
+        maxHp: f.maxHp,
+        alive: f.alive,
+        accentHex: CREATURE_COMBAT_META[id].accentHex,
+      });
+    }
+    return {
+      active: this.battleActive && fighters.length >= 2,
+      fighters,
+      winnerId: this.winnerId,
+      winnerName: this.winnerId ? this.getDisplayNameFor(this.winnerId) : null,
+    };
   }
 
   public getCreaturePose(id: CreatureId): { pos: THREE.Vector3; height: number; viewDist: number } {
@@ -137,19 +351,164 @@ export class CityCreatureManager {
     }
   }
 
+  private dealCreatureDamage(
+    attackerId: CreatureId,
+    defenderId: CreatureId,
+    damage: number,
+    epicenter: THREE.Vector3,
+    impulse: number,
+    ctx: CreatureVfxContext
+  ) {
+    const def = this.fighters[defenderId];
+    if (!this.activeMap[defenderId] || !def.alive) return;
+
+    const atkName = attackerId;
+    void atkName;
+    def.hp = Math.max(0, def.hp - damage);
+    def.hitFlash = 0.28;
+
+    const defRoot = this.getRoot(defenderId);
+    const kbX = defRoot.position.x - epicenter.x;
+    const kbZ = defRoot.position.z - epicenter.z;
+    const kbLen = Math.hypot(kbX, kbZ);
+    const push = Math.min(18, Math.max(4, impulse * 0.42));
+    if (kbLen > 0.05) {
+      def.knockbackVel.x += (kbX / kbLen) * push;
+      def.knockbackVel.z += (kbZ / kbLen) * push;
+    }
+
+    if (def.hp <= 0) {
+      def.alive = false;
+      def.koTimer = 0;
+      const koPos = defRoot.position.clone();
+      koPos.y += 3.5;
+      ctx.onAreaDamage?.(koPos, 11, 0, 30, CREATURE_COMBAT_META[defenderId].accentHex);
+      ctx.onStepShake?.(1.7);
+    }
+  }
+
   public update(dt: number, ctx: CreatureVfxContext) {
     this.elapsed += dt;
-    if (this.activeMap.godzilla) {
-      this.godzilla.update(dt, this.elapsed, ctx);
+
+    if (!this.battleActive) {
+      for (const id of CREATURE_ORDER) {
+        if (!this.activeMap[id]) continue;
+        this.updateRig(id, dt, ctx);
+      }
+      return;
     }
-    if (this.activeMap.dialga) {
-      this.dialga.update(dt, this.elapsed, ctx);
+
+    // Active Battle Royale! Find surviving contenders
+    const aliveIds = CREATURE_ORDER.filter((id) => this.activeMap[id] && this.fighters[id].alive);
+    if (aliveIds.length <= 1) {
+      this.winnerId = aliveIds.length === 1 ? aliveIds[0] : null;
     }
-    if (this.activeMap.pikachu) {
-      this.pikachu.update(dt, this.elapsed, ctx);
-    }
-    if (this.activeMap.eternatus) {
-      this.eternatus.update(dt, this.elapsed, ctx);
+
+    for (const id of CREATURE_ORDER) {
+      if (!this.activeMap[id]) continue;
+      const f = this.fighters[id];
+      const root = this.getRoot(id);
+
+      // Animate KO collapse cleanly
+      if (!f.alive) {
+        f.koTimer += dt;
+        const collapseT = Math.min(1, f.koTimer / 1.15);
+        root.rotation.z = THREE.MathUtils.lerp(0, Math.PI * 0.47, collapseT);
+        root.position.y = THREE.MathUtils.lerp(0, -1.1, collapseT);
+        const shrink = f.koTimer > 1.8 ? Math.max(0.02, 1 - (f.koTimer - 1.8) / 0.7) : 1;
+        root.scale.setScalar(shrink);
+        root.visible = f.koTimer < 2.5;
+        continue;
+      }
+
+      // Apply knockback decay & hit shake
+      if (f.knockbackVel.lengthSq() > 0.01) {
+        root.position.x = THREE.MathUtils.clamp(root.position.x + f.knockbackVel.x * dt, -46, 46);
+        root.position.z = THREE.MathUtils.clamp(root.position.z + f.knockbackVel.z * dt, -46, 46);
+        f.knockbackVel.multiplyScalar(Math.exp(-5.8 * dt));
+      }
+      if (f.hitFlash > 0) {
+        f.hitFlash = Math.max(0, f.hitFlash - dt);
+        const tilt = Math.sin(f.hitFlash * 42) * 0.14 * (f.hitFlash / 0.28);
+        root.rotation.x = tilt;
+      } else {
+        root.rotation.x = THREE.MathUtils.damp(root.rotation.x, 0, 10, dt);
+      }
+
+      // Find nearest living rival
+      let targetId: CreatureId | null = null;
+      let targetDistSq = Infinity;
+      for (const otherId of aliveIds) {
+        if (otherId === id) continue;
+        const otherRoot = this.getRoot(otherId);
+        const dx = otherRoot.position.x - root.position.x;
+        const dz = otherRoot.position.z - root.position.z;
+        const dSq = dx * dx + dz * dz;
+        if (dSq < targetDistSq) {
+          targetDistSq = dSq;
+          targetId = otherId;
+        }
+      }
+
+      const targetRoot = targetId ? this.getRoot(targetId) : null;
+      const battleTarget = targetRoot
+        ? new THREE.Vector3(
+            targetRoot.position.x,
+            CREATURE_COMBAT_META[targetId!].torsoHeight,
+            targetRoot.position.z
+          )
+        : null;
+
+      // Wrap area damage so hits aimed by attacker injure any enemy monster caught in blast radius
+      const combatCtx: CreatureVfxContext = {
+        isSoftwareGl: ctx.isSoftwareGl,
+        battleTarget,
+        onStepShake: ctx.onStepShake,
+        onAreaDamage: (center, radius, damage, impulse, colorHex) => {
+          ctx.onAreaDamage?.(center, radius, damage, impulse, colorHex);
+          if (damage <= 0) return;
+          for (const otherId of aliveIds) {
+            if (otherId === id || !this.fighters[otherId].alive) continue;
+            const otherRoot = this.getRoot(otherId);
+            const torsoY = CREATURE_COMBAT_META[otherId].torsoHeight;
+            const horizDist = Math.hypot(center.x - otherRoot.position.x, center.z - otherRoot.position.z);
+            const vertDist = Math.abs(center.y - torsoY) * 0.45;
+            const hitReach = radius + this.getHitRadiusFor(otherId);
+            if (Math.hypot(horizDist, vertDist) <= hitReach) {
+              const dealt = Math.max(70, Math.min(260, damage * 0.72));
+              this.dealCreatureDamage(id, otherId, dealt, center, impulse, ctx);
+            }
+          }
+        },
+      };
+
+      this.updateRig(id, dt, combatCtx);
+
+      // Direct melee clash when two beasts close into grappling range
+      if (targetId && targetRoot) {
+        f.meleeCooldown -= dt;
+        const dist = Math.sqrt(targetDistSq);
+        const meleeReach = this.getHitRadiusFor(id) + this.getHitRadiusFor(targetId) + 2.4;
+        if (dist <= meleeReach && f.meleeCooldown <= 0) {
+          f.meleeCooldown = 1.25;
+          const midPt = new THREE.Vector3(
+            (root.position.x + targetRoot.position.x) * 0.5,
+            Math.min(CREATURE_COMBAT_META[id].torsoHeight, CREATURE_COMBAT_META[targetId].torsoHeight) * 0.65,
+            (root.position.z + targetRoot.position.z) * 0.5
+          );
+          const meleeDmg = id === 'godzilla' ? 145 : id === 'eternatus' ? 135 : id === 'dialga' ? 125 : 105;
+          this.dealCreatureDamage(
+            id,
+            targetId,
+            meleeDmg,
+            root.position,
+            24,
+            ctx
+          );
+          ctx.onAreaDamage?.(midPt, 4.5, 0, 14, CREATURE_COMBAT_META[id].accentHex);
+          ctx.onStepShake?.(0.65);
+        }
+      }
     }
   }
 

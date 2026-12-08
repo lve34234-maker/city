@@ -560,16 +560,17 @@ export function createPikachuRig(isSoftwareGl: boolean): PikachuRig {
   rig.update = (dt, elapsed, ctx) => {
     stateTimer += dt;
     cycleTimer -= dt;
+    const bt = ctx.battleTarget ?? null;
 
     if (rig.state === 'walk' && cycleTimer <= 0) {
-      rig.state = Math.random() < 0.45 ? 'jump' : 'thunderbolt';
+      rig.state = !bt && Math.random() < 0.45 ? 'jump' : 'thunderbolt';
       stateTimer = 0;
       shockTriggered = false;
-      cycleTimer = 7.5;
+      cycleTimer = bt ? 3.2 : 7.5;
     } else if (rig.state === 'jump' && stateTimer > 1.2) {
       rig.state = 'walk';
       stateTimer = 0;
-    } else if (rig.state === 'thunderbolt' && stateTimer > 2.2) {
+    } else if (rig.state === 'thunderbolt' && stateTimer > (bt ? 1.7 : 2.2)) {
       rig.state = 'walk';
       stateTimer = 0;
     } else if (rig.state === 'idle' && stateTimer > 2.0) {
@@ -577,7 +578,22 @@ export function createPikachuRig(isSoftwareGl: boolean): PikachuRig {
       stateTimer = 0;
     }
 
-    if (rig.state === 'walk') {
+    if (bt) {
+      const dx = bt.x - root.position.x;
+      const dz = bt.z - root.position.z;
+      const dist = Math.hypot(dx, dz);
+      const targetYaw = Math.atan2(dx, dz);
+      roamAngle = targetYaw;
+      root.rotation.y = THREE.MathUtils.damp(root.rotation.y, targetYaw, 8, dt);
+
+      if (rig.state === 'walk' && dist > 6.8) {
+        const speed = 6.8;
+        root.position.x = THREE.MathUtils.clamp(root.position.x + (dx / dist) * speed * dt, -52, 52);
+        root.position.z = THREE.MathUtils.clamp(root.position.z + (dz / dist) * speed * dt, -52, 52);
+      } else if (rig.state === 'walk' && dist <= 9.5 && cycleTimer > 0.8) {
+        cycleTimer = Math.min(cycleTimer, 0.55);
+      }
+    } else if (rig.state === 'walk') {
       const speed = 3.6;
       roamAngle += Math.sin(elapsed * 0.55) * 0.7 * dt;
       const nx = root.position.x + Math.sin(roamAngle) * speed * dt;
@@ -655,10 +671,14 @@ export function createPikachuRig(isSoftwareGl: boolean): PikachuRig {
       elecRingMat.opacity = Math.max(0.25, strikePulse * 0.92);
       elecRing.scale.setScalar(1 + strikePulse * 2.8);
 
-      if (!shockTriggered && p > 0.42) {
+      if (!shockTriggered && p > 0.36) {
         shockTriggered = true;
-        _pikaDamagePos.copy(root.position);
-        ctx.onAreaDamage?.(_pikaDamagePos, 8.5, 65, 16, '#facc15');
+        if (bt) {
+          _pikaDamagePos.set(bt.x, 1.5, bt.z);
+        } else {
+          _pikaDamagePos.copy(root.position);
+        }
+        ctx.onAreaDamage?.(_pikaDamagePos, 10.5, 85, 18, '#facc15');
         ctx.onStepShake?.(0.28);
       }
     } else {

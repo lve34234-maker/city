@@ -1,0 +1,123 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated player profile and visual/audio settings.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nickname": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["dark", "light"]
+        },
+        "graphicsQuality": {
+          "type": "string",
+          "enum": ["low", "medium", "high"]
+        },
+        "reflectionIntensity": {
+          "type": "number"
+        },
+        "soundVolume": {
+          "type": "number"
+        },
+        "soundMuted": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "nickname", "createdAt", "updatedAt"]
+    },
+    "DestroyedCityRecord": {
+      "title": "DestroyedCityRecord",
+      "description": "Per-user record of a destroyed city and its destruction stats.",
+      "type": "object",
+      "properties": {
+        "cityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cityName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "districtName": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "province": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "destructionPercent": {
+          "type": "number"
+        },
+        "destroyedBuildings": {
+          "type": "integer"
+        },
+        "totalBuildings": {
+          "type": "integer"
+        },
+        "shotsFired": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "cityId",
+        "ownerId",
+        "cityName",
+        "province",
+        "destructionPercent",
+        "destroyedBuildings",
+        "totalBuildings",
+        "shotsFired",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and preferences owned strictly by userId."
+    },
+    "/users/{userId}/destroyedCities/{cityId}": {
+      "schema": { "$ref": "#/entities/DestroyedCityRecord" },
+      "description": "Subcollection storing city destruction history owned by userId."
+    }
+  }
+}

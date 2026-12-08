@@ -5,6 +5,7 @@ import { buildKoreaLandmark } from './landmarks';
 import { DestructibleBuilding, DestructibleSegment, PedestrianAgent, TrafficCar } from './types';
 import { createVehicleRigFactory } from './vehicles';
 import { createPedestrianCrowd, PedestrianCrowdSystem } from './pedestrians';
+import { buildPerimeterMountainRange } from './mountains';
 
 function createSeededRandom(seedStr: string) {
   let h = 2166136261 >>> 0;
@@ -89,14 +90,14 @@ export function buildCityScene(
   groundCollider.receiveShadow = true;
   cityGroup.add(groundCollider);
 
-  // 2. Water bodies + embankments
+  // 2. Water bodies + embankments (calibrated roughness to prevent blinding sunlight glare)
   const waterMat = trackMat(
     new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color(isNight ? '#0a2138' : '#135b87'),
-      roughness: 0.12,
-      metalness: 0.36,
-      clearcoat: 0.94,
-      clearcoatRoughness: 0.08,
+      color: new THREE.Color(isNight ? '#0a2138' : '#155e8a'),
+      roughness: 0.32,
+      metalness: 0.24,
+      clearcoat: 0.36,
+      clearcoatRoughness: 0.28,
     })
   );
 
@@ -166,35 +167,20 @@ export function buildCityScene(
     cityGroup.add(sea);
   }
 
-  // 3. Natural perimeter Korean mountain ring
-  const mountainMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: new THREE.Color(isNight ? '#16202a' : '#2e4638'),
-      roughness: 0.94,
-      metalness: 0.02,
-      flatShading: true,
-    })
-  );
-  const mountainCount = city.terrain === 'island' ? 12 : 24;
-  for (let i = 0; i < mountainCount; i++) {
-    const angle = (i / mountainCount) * Math.PI * 2 + rand() * 0.18;
-    const dist = 82 + rand() * 34;
-    const mx = Math.cos(angle) * dist;
-    const mz = Math.sin(angle) * dist;
-    if (city.terrain === 'coastal' && city.waterDirection === 'south' && mz > 40) continue;
-    if (city.terrain === 'coastal' && city.waterDirection === 'east' && mx > 40) continue;
-    if (city.terrain === 'coastal' && city.waterDirection === 'west' && mx < -40) continue;
-    if (city.terrain === 'island' && mz > 30) continue;
-
-    const mRadius = 15 + rand() * 14;
-    const mHeight = 15 + rand() * (city.terrain === 'basin' ? 22 : 14);
-    const mGeo = trackGeo(new THREE.ConeGeometry(mRadius, mHeight, 7));
-    const mMesh = new THREE.Mesh(mGeo, mountainMat);
-    mMesh.position.set(mx, mHeight / 2 - 0.5, mz);
-    mMesh.rotation.y = rand() * Math.PI;
-    mMesh.receiveShadow = true;
-    cityGroup.add(mMesh);
-  }
+  // 3. Sculpted Multi-Ridge Korean Granite Mountain Range
+  const mountainRange = buildPerimeterMountainRange({
+    terrain: city.terrain,
+    waterDirection: city.waterDirection,
+    innerDist: 70,
+    outerDist: 175,
+    maxHeight: city.terrain === 'basin' ? 38 : 29,
+    isNight,
+    isSoftwareGl,
+    rand,
+    trackGeo,
+    trackMat,
+  });
+  cityGroup.add(mountainRange);
 
   // 4. Signature Landmarks
   const landmarkClearZones: Array<{ x: number; z: number; rx: number; rz: number }> = [];
@@ -468,88 +454,134 @@ export function buildCityScene(
     }
   }
 
-  // 6. InstancedMesh Park & Boulevard Trees
+  // 6. Multi-Lobe Lush InstancedMesh Park & Boulevard Trees
   if (treePositions.length > 0) {
-    const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.14, 0.2, 0.9, 6));
-    const trunkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x5c4033, roughness: 0.9 }));
-    const crownGeo = trackGeo(new THREE.DodecahedronGeometry(0.78, 0));
-    const crownMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82 }));
+    const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.11, 0.19, 1.05, 7));
+    const trunkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x5c3d2e, roughness: 0.9 }));
+    const crownGeo = trackGeo(new THREE.IcosahedronGeometry(0.72, 1));
+    const crownTopGeo = trackGeo(new THREE.IcosahedronGeometry(0.52, 1));
+    const crownMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.84, metalness: 0.02 }));
 
     const trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, treePositions.length);
     const crownMesh = new THREE.InstancedMesh(crownGeo, crownMat, treePositions.length);
+    const crownTopMesh = new THREE.InstancedMesh(crownTopGeo, crownMat, treePositions.length);
     crownMesh.castShadow = !isSoftwareGl;
+    crownTopMesh.castShadow = !isSoftwareGl;
 
     const dummy = new THREE.Object3D();
     const color = new THREE.Color();
 
     treePositions.forEach((tp, idx) => {
-      dummy.position.set(tp.x, 0.45 * tp.scale, tp.z);
+      const yaw = rand() * Math.PI * 2;
+      dummy.position.set(tp.x, 0.52 * tp.scale, tp.z);
       dummy.scale.setScalar(tp.scale);
-      dummy.rotation.set(0, rand() * Math.PI, 0);
+      dummy.rotation.set(0, yaw, 0);
       dummy.updateMatrix();
       trunkMesh.setMatrixAt(idx, dummy.matrix);
 
       dummy.position.set(tp.x, 1.25 * tp.scale, tp.z);
-      dummy.scale.set(tp.scale, tp.scale * 1.15, tp.scale);
+      dummy.scale.set(tp.scale * 1.05, tp.scale * 0.92, tp.scale * 1.05);
+      dummy.rotation.set(0, yaw, 0);
       dummy.updateMatrix();
       crownMesh.setMatrixAt(idx, dummy.matrix);
 
-      const greenTone = 0.28 + rand() * 0.22;
-      color.setRGB(0.14 + rand() * 0.08, greenTone + 0.16, 0.14 + rand() * 0.06);
+      dummy.position.set(
+        tp.x + Math.cos(yaw) * 0.18 * tp.scale,
+        1.78 * tp.scale,
+        tp.z + Math.sin(yaw) * 0.18 * tp.scale
+      );
+      dummy.scale.set(tp.scale * 0.95, tp.scale * 1.05, tp.scale * 0.95);
+      dummy.updateMatrix();
+      crownTopMesh.setMatrixAt(idx, dummy.matrix);
+
+      const shade = isNight ? 0.45 : 0.92;
+      const greenTone = 0.3 + rand() * 0.2;
+      color.setRGB((0.13 + rand() * 0.07) * shade, (greenTone + 0.16) * shade, (0.12 + rand() * 0.06) * shade);
       crownMesh.setColorAt(idx, color);
+      crownTopMesh.setColorAt(idx, color.clone().multiplyScalar(1.12));
     });
 
     trunkMesh.instanceMatrix.needsUpdate = true;
     crownMesh.instanceMatrix.needsUpdate = true;
+    crownTopMesh.instanceMatrix.needsUpdate = true;
     if (crownMesh.instanceColor) crownMesh.instanceColor.needsUpdate = true;
+    if (crownTopMesh.instanceColor) crownTopMesh.instanceColor.needsUpdate = true;
     trunkMesh.computeBoundingSphere();
     crownMesh.computeBoundingSphere();
+    crownTopMesh.computeBoundingSphere();
 
-    cityGroup.add(trunkMesh);
-    cityGroup.add(crownMesh);
+    cityGroup.add(trunkMesh, crownMesh, crownTopMesh);
   }
 
-  // 7. Streetlights aligned strictly to exact sidewalk curbs along every avenue!
-  const lampPositions: Array<[number, number]> = [];
+  // 7. Sleek L-Arm Korean Urban Streetlamps aligned to sidewalk curbs!
+  const lampSpecs: Array<{ x: number; z: number; rotY: number }> = [];
   for (const rc of ROAD_CENTERS) {
     for (let pos = -54; pos <= 54; pos += 12) {
       if (Math.abs(pos % 24) < 3.5) continue; // skip intersections
-      if (!isPointInWater(pos, rc + 2.45)) lampPositions.push([pos, rc + 2.45]);
-      if (!isPointInWater(pos, rc - 2.45)) lampPositions.push([pos, rc - 2.45]);
+      if (!isPointInWater(pos, rc + 2.45)) lampSpecs.push({ x: pos, z: rc + 2.45, rotY: Math.PI }); // face road (-Z)
+      if (!isPointInWater(pos, rc - 2.45)) lampSpecs.push({ x: pos, z: rc - 2.45, rotY: 0 }); // face road (+Z)
       if (rc !== 0 || city.terrain !== 'river') {
-        if (!isPointInWater(rc + 2.45, pos)) lampPositions.push([rc + 2.45, pos]);
-        if (!isPointInWater(rc - 2.45, pos)) lampPositions.push([rc - 2.45, pos]);
+        if (!isPointInWater(rc + 2.45, pos)) lampSpecs.push({ x: rc + 2.45, z: pos, rotY: -Math.PI / 2 });
+        if (!isPointInWater(rc - 2.45, pos)) lampSpecs.push({ x: rc - 2.45, z: pos, rotY: Math.PI / 2 });
       }
     }
   }
 
-  if (lampPositions.length > 0) {
-    const poleGeo = trackGeo(new THREE.CylinderGeometry(0.06, 0.08, 1.65, 5));
-    const poleMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.72, roughness: 0.3 }));
-    const bulbGeo = trackGeo(new THREE.SphereGeometry(0.16, 6, 6));
-    const bulbMat = trackMat(
+  if (lampSpecs.length > 0) {
+    const baseGeo = trackGeo(new THREE.CylinderGeometry(0.09, 0.12, 0.24, 6));
+    const poleGeo = trackGeo(new THREE.CylinderGeometry(0.045, 0.07, 1.85, 6));
+    const armGeo = trackGeo(new THREE.BoxGeometry(0.055, 0.05, 0.56));
+    const headGeo = trackGeo(new THREE.BoxGeometry(0.16, 0.06, 0.28));
+    const glowGeo = trackGeo(new THREE.PlaneGeometry(0.13, 0.22));
+    glowGeo.rotateX(Math.PI / 2);
+
+    const poleMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.55, roughness: 0.42 }));
+    const glowMat = trackMat(
       new THREE.MeshBasicMaterial({
-        color: isNight ? '#fde68a' : '#cbd5e1',
+        color: isNight ? '#fef08a' : '#e2e8f0',
       })
     );
-    const poleMesh = new THREE.InstancedMesh(poleGeo, poleMat, lampPositions.length);
-    const bulbMesh = new THREE.InstancedMesh(bulbGeo, bulbMat, lampPositions.length);
+
+    const baseMesh = new THREE.InstancedMesh(baseGeo, poleMat, lampSpecs.length);
+    const poleMesh = new THREE.InstancedMesh(poleGeo, poleMat, lampSpecs.length);
+    const armMesh = new THREE.InstancedMesh(armGeo, poleMat, lampSpecs.length);
+    const headMesh = new THREE.InstancedMesh(headGeo, poleMat, lampSpecs.length);
+    const glowMesh = new THREE.InstancedMesh(glowGeo, glowMat, lampSpecs.length);
     const dummy = new THREE.Object3D();
-    lampPositions.forEach(([lx, lz], idx) => {
-      dummy.position.set(lx, 0.82, lz);
+
+    lampSpecs.forEach(({ x, z, rotY }, idx) => {
+      const fx = Math.sin(rotY);
+      const fz = Math.cos(rotY);
+
+      dummy.rotation.set(0, rotY, 0);
       dummy.scale.setScalar(1);
+
+      dummy.position.set(x, 0.12, z);
+      dummy.updateMatrix();
+      baseMesh.setMatrixAt(idx, dummy.matrix);
+
+      dummy.position.set(x, 1.05, z);
       dummy.updateMatrix();
       poleMesh.setMatrixAt(idx, dummy.matrix);
 
-      dummy.position.set(lx, 1.7, lz);
+      dummy.position.set(x + fx * 0.24, 1.94, z + fz * 0.24);
       dummy.updateMatrix();
-      bulbMesh.setMatrixAt(idx, dummy.matrix);
+      armMesh.setMatrixAt(idx, dummy.matrix);
+
+      dummy.position.set(x + fx * 0.5, 1.93, z + fz * 0.5);
+      dummy.updateMatrix();
+      headMesh.setMatrixAt(idx, dummy.matrix);
+
+      dummy.position.set(x + fx * 0.5, 1.895, z + fz * 0.5);
+      dummy.updateMatrix();
+      glowMesh.setMatrixAt(idx, dummy.matrix);
     });
-    poleMesh.instanceMatrix.needsUpdate = true;
-    bulbMesh.instanceMatrix.needsUpdate = true;
-    poleMesh.computeBoundingSphere();
-    bulbMesh.computeBoundingSphere();
-    cityGroup.add(poleMesh, bulbMesh);
+
+    [baseMesh, poleMesh, armMesh, headMesh, glowMesh].forEach((m) => {
+      m.instanceMatrix.needsUpdate = true;
+      m.computeBoundingSphere();
+    });
+    cityGroup.add(baseMesh, poleMesh, armMesh, headMesh, glowMesh);
   }
 
   // 8. Detailed Multi-Part PBR City Traffic Cars driving on dry road corridors

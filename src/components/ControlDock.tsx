@@ -30,6 +30,7 @@ interface ControlDockProps {
   onDismissEternatus: () => void;
   onPrevCity: () => void;
   onNextCity: () => void;
+  onEnterFpsMode: () => void;
   cityName: string;
 }
 
@@ -50,6 +51,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
   onDismissEternatus,
   onPrevCity,
   onNextCity,
+  onEnterFpsMode,
   cityName,
 }) => {
   const [eternatusMenuOpen, setEternatusMenuOpen] = useState(false);
@@ -184,30 +186,40 @@ export const ControlDock: React.FC<ControlDockProps> = ({
                 </button>
               </div>
 
-              {/* Camera Presets */}
-              <div className="hidden sm:flex items-center p-0.5 bg-[#080d18] rounded-lg border border-white/10">
-                <Eye className="w-3.5 h-3.5 text-slate-500 mx-1.5" />
+              {/* Camera Presets + 1st-Person GTA Eye Button */}
+              <div className="flex items-center p-0.5 bg-[#080d18] rounded-lg border border-white/10">
                 <button
                   type="button"
-                  onClick={() => onSelectCameraPreset('aerial')}
-                  className="px-2 py-1 text-slate-300 hover:text-white rounded-md hover:bg-white/5 whitespace-nowrap cursor-pointer"
+                  onClick={onEnterFpsMode}
+                  className="flex items-center gap-1 px-2 py-1 rounded-md text-amber-300 hover:text-white hover:bg-amber-500/20 font-semibold whitespace-nowrap transition-colors cursor-pointer"
+                  title="도시 속 사람 1인칭(GTA 모드)으로 들어가기"
                 >
-                  항공뷰
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>1인칭</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => onSelectCameraPreset('low')}
-                  className="px-2 py-1 text-slate-300 hover:text-white rounded-md hover:bg-white/5 whitespace-nowrap cursor-pointer"
-                >
-                  저공뷰
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSelectCameraPreset('landmark')}
-                  className="px-2 py-1 text-slate-300 hover:text-white rounded-md hover:bg-white/5 whitespace-nowrap cursor-pointer"
-                >
-                  랜드마크
-                </button>
+                <div className="hidden sm:flex items-center border-l border-white/10 pl-0.5 ml-0.5">
+                  <button
+                    type="button"
+                    onClick={() => onSelectCameraPreset('aerial')}
+                    className="px-2 py-1 text-slate-300 hover:text-white rounded-md hover:bg-white/5 whitespace-nowrap cursor-pointer"
+                  >
+                    항공뷰
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSelectCameraPreset('low')}
+                    className="px-2 py-1 text-slate-300 hover:text-white rounded-md hover:bg-white/5 whitespace-nowrap cursor-pointer"
+                  >
+                    저공뷰
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSelectCameraPreset('landmark')}
+                    className="px-2 py-1 text-slate-300 hover:text-white rounded-md hover:bg-white/5 whitespace-nowrap cursor-pointer"
+                  >
+                    랜드마크
+                  </button>
+                </div>
               </div>
 
               {/* Character Summon / Cancel Toggle Buttons */}

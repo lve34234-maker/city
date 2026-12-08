@@ -476,10 +476,10 @@ export function createCityMaterialLibrary(
   const glassTowerDay = new THREE.MeshPhysicalMaterial({
     map: glassDay.map,
     roughnessMap: glassDay.roughnessMap,
-    roughness: 0.4,
-    metalness: 0.76,
-    clearcoat: 0.92,
-    clearcoatRoughness: 0.08,
+    roughness: 0.52,
+    metalness: 0.44,
+    clearcoat: 0.34,
+    clearcoatRoughness: 0.26,
   });
 
   const glassTowerNight = new THREE.MeshPhysicalMaterial({
@@ -487,22 +487,23 @@ export function createCityMaterialLibrary(
     roughnessMap: glassNight.roughnessMap,
     emissiveMap: glassNight.map,
     emissive: new THREE.Color('#ffd89b'),
-    emissiveIntensity: 0.95,
-    roughness: 0.38,
-    metalness: 0.78,
-    clearcoat: 0.9,
+    emissiveIntensity: 0.68,
+    roughness: 0.48,
+    metalness: 0.46,
+    clearcoat: 0.32,
+    clearcoatRoughness: 0.28,
   });
 
   const apartmentConcrete = new THREE.MeshStandardMaterial({
     map: aptTex,
-    roughness: 0.76,
-    metalness: 0.08,
+    roughness: 0.82,
+    metalness: 0.06,
   });
 
   const commercialStone = new THREE.MeshStandardMaterial({
     map: commTex,
-    roughness: 0.58,
-    metalness: 0.22,
+    roughness: 0.66,
+    metalness: 0.16,
   });
 
   const hanokWall = new THREE.MeshStandardMaterial({
@@ -513,32 +514,32 @@ export function createCityMaterialLibrary(
 
   const hanokRoof = new THREE.MeshStandardMaterial({
     map: hanokRoofTex,
-    roughness: 0.65,
-    metalness: 0.14,
+    roughness: 0.68,
+    metalness: 0.12,
   });
 
   const steelTruss = new THREE.MeshStandardMaterial({
-    color: new THREE.Color('#dbe4ee'),
-    roughness: 0.26,
-    metalness: 0.86,
+    color: new THREE.Color('#cbd5e1'),
+    roughness: 0.44,
+    metalness: 0.56,
   });
 
   const industrialTank = new THREE.MeshStandardMaterial({
     color: new THREE.Color('#cbd5e1'),
-    roughness: 0.34,
-    metalness: 0.72,
+    roughness: 0.48,
+    metalness: 0.48,
   });
 
   const craneAccent = new THREE.MeshStandardMaterial({
     color: new THREE.Color('#f97316'),
-    roughness: 0.38,
-    metalness: 0.48,
+    roughness: 0.46,
+    metalness: 0.35,
   });
 
   const bridgeDeck = new THREE.MeshStandardMaterial({
     color: new THREE.Color('#3b4454'),
-    roughness: 0.68,
-    metalness: 0.24,
+    roughness: 0.72,
+    metalness: 0.2,
   });
 
   const stoneMasonryTex = createKoreanCastleStoneTexture(maxAniso);
@@ -546,34 +547,34 @@ export function createCityMaterialLibrary(
     map: stoneMasonryTex,
     color: new THREE.Color('#c4cbd4'),
     roughness: 0.88,
-    metalness: 0.06,
+    metalness: 0.05,
   });
 
   const brickCathedral = new THREE.MeshStandardMaterial({
     color: new THREE.Color('#9e4739'),
-    roughness: 0.8,
-    metalness: 0.05,
+    roughness: 0.82,
+    metalness: 0.04,
   });
 
   const basaltStone = new THREE.MeshStandardMaterial({
     color: new THREE.Color('#3c434f'),
     roughness: 0.92,
-    metalness: 0.08,
+    metalness: 0.06,
   });
 
   const beaconRed = new THREE.MeshStandardMaterial({
     color: new THREE.Color('#ff3b30'),
     emissive: new THREE.Color('#ff3b30'),
-    emissiveIntensity: 2.2,
-    roughness: 0.18,
+    emissiveIntensity: 1.35,
+    roughness: 0.28,
   });
 
   const goldOrnament = new THREE.MeshStandardMaterial({
-    color: new THREE.Color('#fbbf24'),
-    emissive: new THREE.Color('#d97706'),
-    emissiveIntensity: 0.32,
-    roughness: 0.28,
-    metalness: 0.82,
+    color: new THREE.Color('#eab308'),
+    emissive: new THREE.Color('#b45309'),
+    emissiveIntensity: 0.18,
+    roughness: 0.38,
+    metalness: 0.54,
   });
 
   const parkGrass = new THREE.MeshStandardMaterial({

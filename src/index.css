@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   html,
@@ -10,8 +11,6 @@
     padding: 0;
     overflow: hidden;
     font-family: "Plus Jakarta Sans", "Noto Sans KR", -apple-system, BlinkMacSystemFont, sans-serif;
-    background-color: #090d16;
-    color: #f1f5f9;
   }
 }
 

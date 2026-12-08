@@ -8,22 +8,30 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
   CameraPreset,
   CityDestructionStats,
+  CreatureBattleHudState,
   CreatureId,
   EternatusForm,
+  FpsWeaponId,
+  GraphicsQuality,
+  GtaBackroomsHudState,
   InteractionMode,
   KoreaCitySpec,
+  PlayMode,
   WeaponId,
   WeaponSpec,
 } from '../types/city';
 import { WEAPON_MAP, WEAPONS } from '../data/weapons';
+import { DEFAULT_FPS_HOTBAR_IDS } from '../data/fpsWeapons';
 import { createCityMaterialLibrary, CityMaterialLibrary } from './materials';
 import { buildCityScene, BuiltCityResult } from './cityBuilder';
 import { buildRealCityScene } from './realCityBuilder';
 import { loadRealWorldCityGeo, RealWorldGeoData } from './realWorldLoader';
 import { soundEngine } from './sound';
-import { DestructibleBuilding, DestructibleSegment } from './types';
+import { DestructibleBuilding, DestructibleSegment, TrafficCar } from './types';
 import { CityCreatureManager } from './creatures';
 import { updateVehicleVisuals } from './vehicles';
+import { BackroomsSession, createBackroomsSession } from './backrooms';
+import { buildFpsWeaponModels } from './fpsWeaponModels';
 
 // Reusable scratch math helpers (zero GC inside animation loop)
 const _v1 = new THREE.Vector3();
@@ -57,7 +65,7 @@ interface ParticleItem {
 }
 
 interface ProjectileEntity {
-  kind: 'missile' | 'meteor' | 'nuke_bomb' | 'carpet' | 'lava' | 'submunition';
+  kind: 'missile' | 'meteor' | 'nuke_bomb' | 'carpet' | 'lava' | 'submunition' | 'rpg_rocket' | 'grenade_40mm';
   mesh: THREE.Group;
   pos: THREE.Vector3;
   target: THREE.Vector3;
@@ -147,11 +155,50 @@ interface DelayedStrikeEntity {
   color: string;
 }
 
+interface TsunamiWaveEntity {
+  group: THREE.Group;
+  pos: THREE.Vector3;
+  dir: THREE.Vector3;
+  age: number;
+  duration: number;
+  damageTimer: number;
+}
+
+interface AcidCloudEntity {
+  group: THREE.Group;
+  pos: THREE.Vector3;
+  radius: number;
+  age: number;
+  duration: number;
+  tickTimer: number;
+}
+
+interface HyperDrillEntity {
+  group: THREE.Group;
+  cone: THREE.Mesh;
+  pos: THREE.Vector3;
+  age: number;
+  duration: number;
+  hitDone: boolean;
+}
+
+interface NapalmPoolEntity {
+  mesh: THREE.Mesh;
+  pos: THREE.Vector3;
+  radius: number;
+  age: number;
+  duration: number;
+  burnTimer: number;
+}
+
 export interface EngineCallbacks {
   onStatsChange: (stats: CityDestructionStats) => void;
   onLandmarkDestroyed: (landmarkName: string) => void;
   onWebGLContextError?: (msg: string) => void;
   onRealWorldStatus?: (status: { loading: boolean; message: string | null }) => void;
+  onPlayModeChange?: (state: GtaBackroomsHudState) => void;
+  onCreatureBattleChange?: (battle: CreatureBattleHudState) => void;
+  onWeaponFired?: (weapon: WeaponId, x: number, y: number, z: number) => void;
 }
 
 export class CityDestructionEngine {
@@ -170,6 +217,10 @@ export class CityDestructionEngine {
   private hemiLight!: THREE.HemisphereLight;
   private rimLight!: THREE.DirectionalLight;
   private flashLight!: THREE.PointLight;
+  private skyDome!: THREE.Mesh;
+  private skyDomeMat!: THREE.MeshBasicMaterial;
+  private daySkyTex!: THREE.CanvasTexture;
+  private nightSkyTex!: THREE.CanvasTexture;
 
   private matLib: CityMaterialLibrary | null = null;
   private builtCity: BuiltCityResult | null = null;
@@ -186,6 +237,9 @@ export class CityDestructionEngine {
   private loadAbortController: AbortController | null = null;
   private loadSeq = 0;
   private isNight = false;
+  private reflectionIntensity = 0.75;
+  private graphicsQuality: GraphicsQuality = 'high';
+  private bloomEnabled = true;
 
   private interactionMode: InteractionMode = 'attack';
   private activeWeapon: WeaponId = 'missile';
@@ -240,6 +294,10 @@ export class CityDestructionEngine {
   private tornadoes: TornadoEntity[] = [];
   private blackholes: BlackHoleEntity[] = [];
   private antigravities: AntiGravityEntity[] = [];
+  private tsunamis: TsunamiWaveEntity[] = [];
+  private acidClouds: AcidCloudEntity[] = [];
+  private hyperDrills: HyperDrillEntity[] = [];
+  private napalmPools: NapalmPoolEntity[] = [];
   private transientFx: TransientFxEntity[] = [];
   private delayedStrikes: DelayedStrikeEntity[] = [];
   private craters: THREE.Mesh[] = [];
@@ -250,6 +308,70 @@ export class CityDestructionEngine {
   private disposed = false;
   private statsDirty = false;
   private lastStatsEmit = 0;
+
+  // 1st-Person GTA & Backrooms Survival state
+  private playMode: PlayMode = 'destruction';
+  private fpsPos = new THREE.Vector3(2.4, 0, 12);
+  private fpsVelY = 0;
+  private fpsOnGround = true;
+  private fpsYaw = 0;
+  private fpsPitch = 0;
+  private fpsStamina = 100;
+  private fpsWalkClock = 0;
+  private fpsGraceTimer = 0;
+  private fpsKeys: Record<string, boolean> = {};
+  private joystickVec = new THREE.Vector2(0, 0);
+  private virtualSprint = false;
+  private fpsDragLooking = false;
+  private fpsDragButton = -1;
+  private fpsLastPointer = new THREE.Vector2();
+  private gtaHits = 0;
+  private lastGunShotMs = 0;
+  private gunRecoilTimer = 0;
+  private muzzleFlashTimer = 0;
+  private punchAnimTimer = 0;
+  private fpsIdleClock = 0;
+  private fpsStrafeTilt = 0;
+  private fpsCurrentFov = 68;
+  private fpsAiming = false;
+  private fpsScopeZoom: 4 | 8 = 4;
+  private fpsAimBlend = 0;
+  private fpsRangeMeters: number | null = null;
+  private fpsRangeClock = 0;
+
+  private fpsViewModelGroup!: THREE.Group;
+  private fpsGunPivot!: THREE.Group;
+  private fpsSlideMesh!: THREE.Mesh;
+  private fpsWeapon: FpsWeaponId = 'pistol';
+  private fpsHotbarWeapons: FpsWeaponId[] = [...DEFAULT_FPS_HOTBAR_IDS];
+  private fpsInventoryOpen = false;
+  private fpsWeaponMeshes!: Record<FpsWeaponId, THREE.Group>;
+  private fpsMinigunBarrels!: THREE.Group;
+  private fpsMinigunSpin = 0;
+  private fpsMinigunSpeed = 0;
+  private fpsShotgunPump!: THREE.Mesh;
+  private fpsShotgunPumpAnim = 0;
+  private fpsRpgWarhead!: THREE.Group;
+  private fpsGrenadeDrum!: THREE.Group;
+  private fpsGrenadeDrumAngle = 0;
+  private fpsFlamePilot!: THREE.Mesh;
+  private fpsWeaponDispose: (() => void) | null = null;
+  private fpsFistPivot!: THREE.Group;
+  private fpsMuzzleFlash!: THREE.Group;
+  private fpsMuzzleLight!: THREE.PointLight;
+  private cityWipedOut = false;
+  private lastBattleEmitMs = 0;
+  private lastBattleActive = false;
+  private lastBattleWinner: CreatureId | null = null;
+
+  private backroomsSession: BackroomsSession | null = null;
+  private backroomsFlashlight!: THREE.SpotLight;
+  private backroomsFlashTarget!: THREE.Object3D;
+  private backroomsSurvivedSec = 0;
+  private backroomsMonsterDist = 99;
+  private backroomsDeathTimer = 0;
+  private crashFlashTimer = 0;
+  private lastHudEmitMs = 0;
 
   constructor(container: HTMLElement, callbacks: EngineCallbacks) {
     this.container = container;
@@ -279,7 +401,7 @@ export class CityDestructionEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.14;
+    this.renderer.toneMappingExposure = 0.94;
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(width, height);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
@@ -292,16 +414,18 @@ export class CityDestructionEngine {
     container.appendChild(canvas);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#7ca3c7');
-    this.scene.fog = new THREE.FogExp2('#7ca3c7', 0.004);
+    this.scene.background = new THREE.Color('#9fc3e4');
+    this.scene.fog = new THREE.FogExp2('#9fc3e4', 0.0022);
+    this.scene.environmentIntensity = 0.44;
 
-    // Mandatory studio environment map via RoomEnvironment
+    // Mandatory studio environment map via RoomEnvironment (scaled down to prevent harsh specular glare)
     const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
     pmremGenerator.dispose();
 
-    this.camera = new THREE.PerspectiveCamera(48, width / height, 0.5, 480);
+    this.camera = new THREE.PerspectiveCamera(48, width / height, 0.5, 520);
     this.camera.position.set(56, 44, 64);
+    this.scene.add(this.camera);
 
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = !this.isSoftwareGl;
@@ -316,7 +440,9 @@ export class CityDestructionEngine {
     });
 
     this.setupLighting();
+    this.setupSkyDome();
     this.setupPools();
+    this.setupFpsViewModel();
 
     // Reticle & Laser Beam visuals
     this.reticleMesh = this.createReticle();
@@ -327,15 +453,15 @@ export class CityDestructionEngine {
     this.scene.add(this.laserBeamGroup, this.laserRing);
     this.scene.add(this.fxGroup);
 
-    // GPU Post-Processing Bloom pipeline (skipped on software GL to avoid latency)
+    // GPU Post-Processing Bloom pipeline (subtly calibrated to eliminate eye strain / blinding glare)
     if (!this.isSoftwareGl) {
       this.composer = new EffectComposer(this.renderer);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
       this.bloomPass = new UnrealBloomPass(
         new THREE.Vector2(width, height),
-        0.38,
-        0.52,
-        0.88
+        0.16,
+        0.34,
+        0.95
       );
       this.composer.addPass(this.bloomPass);
       this.composer.addPass(new OutputPass());
@@ -351,8 +477,139 @@ export class CityDestructionEngine {
     this.tick();
   }
 
+  private setupFpsViewModel() {
+    this.fpsViewModelGroup = new THREE.Group();
+    this.fpsViewModelGroup.visible = false;
+    this.camera.add(this.fpsViewModelGroup);
+
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0xe3b193, roughness: 0.68, metalness: 0.04 });
+    const gloveMat = new THREE.MeshStandardMaterial({ color: 0x181c24, roughness: 0.85, metalness: 0.08 });
+    const sleeveMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.82, metalness: 0.08 });
+    const cuffMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.9, metalness: 0.05 });
+    const watchMetalMat = new THREE.MeshStandardMaterial({ color: 0xd4d4d8, roughness: 0.24, metalness: 0.88 });
+    const gripMat = new THREE.MeshStandardMaterial({ color: 0x0b0f19, roughness: 0.88, metalness: 0.12 });
+
+    // Dedicated close-range viewmodel fill/rim light so brushed gunmetal bevels catch crisp reflections
+    const vmKeyLight = new THREE.PointLight(0xe2e8f0, 1.15, 1.6, 1.8);
+    vmKeyLight.position.set(0.32, 0.22, -0.15);
+    this.fpsViewModelGroup.add(vmKeyLight);
+
+    // Right-hand tactical weapon pivot holding 12 high-craft FPS firearms
+    this.fpsGunPivot = new THREE.Group();
+    this.fpsGunPivot.position.set(0.21, -0.17, -0.34);
+    this.fpsViewModelGroup.add(this.fpsGunPivot);
+
+    const rForearm = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.044, 0.22, 10), sleeveMat);
+    rForearm.rotation.set(Math.PI * 0.5 + 0.22, 0, 0.06);
+    rForearm.position.set(0.025, -0.055, 0.145);
+    this.fpsGunPivot.add(rForearm);
+
+    const rCuff = new THREE.Mesh(new THREE.CylinderGeometry(0.038, 0.038, 0.032, 10), cuffMat);
+    rCuff.rotation.set(Math.PI * 0.5 + 0.22, 0, 0.06);
+    rCuff.position.set(0.012, -0.042, 0.058);
+    this.fpsGunPivot.add(rCuff);
+
+    const rPalm = new THREE.Mesh(new THREE.BoxGeometry(0.054, 0.058, 0.066), gloveMat);
+    rPalm.position.set(0, -0.032, 0.016);
+    this.fpsGunPivot.add(rPalm);
+
+    const rThumb = new THREE.Mesh(new THREE.CapsuleGeometry(0.011, 0.032, 4, 6), gloveMat);
+    rThumb.rotation.set(Math.PI * 0.42, 0, 0.35);
+    rThumb.position.set(-0.022, -0.002, 0.002);
+    this.fpsGunPivot.add(rThumb);
+
+    const weaponRig = buildFpsWeaponModels();
+    this.fpsWeaponMeshes = weaponRig.meshes;
+    this.fpsSlideMesh = weaponRig.slideMesh;
+    this.fpsMinigunBarrels = weaponRig.minigunBarrels;
+    this.fpsShotgunPump = weaponRig.shotgunPump;
+    this.fpsRpgWarhead = weaponRig.rpgWarhead;
+    this.fpsGrenadeDrum = weaponRig.grenadeDrum;
+    this.fpsFlamePilot = weaponRig.flamePilot;
+    this.fpsWeaponDispose = weaponRig.dispose;
+
+    (Object.values(this.fpsWeaponMeshes) as THREE.Group[]).forEach((meshGroup) => {
+      this.fpsGunPivot.add(meshGroup);
+    });
+
+    // Multi-fin 3D star muzzle flash + momentary barrel light
+    this.fpsMuzzleFlash = new THREE.Group();
+    this.fpsMuzzleFlash.position.set(0, 0.042, -0.175);
+    const flashCoreMat = new THREE.MeshBasicMaterial({ color: 0xfffbeb, transparent: true, opacity: 0.96 });
+    const flashFinMat = new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.88,
+      side: THREE.DoubleSide,
+    });
+    const flashCore = new THREE.Mesh(new THREE.OctahedronGeometry(0.036, 0), flashCoreMat);
+    this.fpsMuzzleFlash.add(flashCore);
+    for (let f = 0; f < 4; f++) {
+      const fin = new THREE.Mesh(new THREE.ConeGeometry(0.022, 0.095, 4), flashFinMat);
+      fin.rotation.z = (f * Math.PI) / 2 + Math.PI / 4;
+      fin.position.set(Math.cos(fin.rotation.z) * 0.024, Math.sin(fin.rotation.z) * 0.024, -0.01);
+      this.fpsMuzzleFlash.add(fin);
+    }
+    this.fpsMuzzleFlash.visible = false;
+    this.fpsGunPivot.add(this.fpsMuzzleFlash);
+
+    this.fpsMuzzleLight = new THREE.PointLight(0xffcf6e, 0, 12, 1.8);
+    this.fpsMuzzleLight.position.set(0, 0.05, -0.22);
+    this.fpsGunPivot.add(this.fpsMuzzleLight);
+
+    // Left-hand sculpted fist rig (sleeve + wristwatch + knuckles + thumb)
+    this.fpsFistPivot = new THREE.Group();
+    this.fpsFistPivot.position.set(-0.22, -0.22, -0.29);
+    this.fpsViewModelGroup.add(this.fpsFistPivot);
+
+    const lForearm = new THREE.Mesh(new THREE.CylinderGeometry(0.038, 0.046, 0.22, 10), sleeveMat);
+    lForearm.rotation.set(Math.PI * 0.5 + 0.26, 0, -0.12);
+    lForearm.position.set(-0.022, -0.052, 0.13);
+    this.fpsFistPivot.add(lForearm);
+
+    const lCuff = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.03, 10), cuffMat);
+    lCuff.rotation.set(Math.PI * 0.5 + 0.26, 0, -0.12);
+    lCuff.position.set(-0.01, -0.032, 0.048);
+    this.fpsFistPivot.add(lCuff);
+
+    const watchBand = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.036, 0.016, 12), gripMat);
+    watchBand.rotation.set(Math.PI * 0.5 + 0.26, 0, -0.12);
+    watchBand.position.set(-0.005, -0.022, 0.034);
+    this.fpsFistPivot.add(watchBand);
+
+    const watchFace = new THREE.Mesh(new THREE.CylinderGeometry(0.017, 0.017, 0.008, 12), watchMetalMat);
+    watchFace.position.set(-0.006, 0.008, 0.036);
+    this.fpsFistPivot.add(watchFace);
+
+    const lPalm = new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.064, 0.076), skinMat);
+    lPalm.position.set(0, -0.004, -0.008);
+    this.fpsFistPivot.add(lPalm);
+
+    // 4 sculpted knuckles across the fist front
+    const knuckleGeo = new THREE.SphereGeometry(0.013, 8, 6);
+    [-0.025, -0.008, 0.009, 0.025].forEach((kx, idx) => {
+      const knuckle = new THREE.Mesh(knuckleGeo, skinMat);
+      knuckle.position.set(kx, 0.016 - Math.abs(idx - 1.5) * 0.003, -0.044);
+      this.fpsFistPivot.add(knuckle);
+    });
+
+    const lThumb = new THREE.Mesh(new THREE.CapsuleGeometry(0.012, 0.032, 4, 6), skinMat);
+    lThumb.rotation.set(0.2, 0, Math.PI * 0.42);
+    lThumb.position.set(0.018, -0.014, -0.04);
+    this.fpsFistPivot.add(lThumb);
+
+    // Backrooms tactical flashlight mounted on camera
+    this.backroomsFlashlight = new THREE.SpotLight(0xfff7cc, 0, 32, Math.PI * 0.23, 0.55, 1.25);
+    this.backroomsFlashlight.position.set(0.13, -0.06, -0.08);
+    this.backroomsFlashTarget = new THREE.Object3D();
+    this.backroomsFlashTarget.position.set(0, -0.02, -8);
+    this.camera.add(this.backroomsFlashlight, this.backroomsFlashTarget);
+    this.backroomsFlashlight.target = this.backroomsFlashTarget;
+    this.backroomsFlashlight.visible = false;
+  }
+
   private setupLighting() {
-    this.keyLight = new THREE.DirectionalLight('#fff2dc', 2.2);
+    this.keyLight = new THREE.DirectionalLight('#fff4e4', 1.55);
     this.keyLight.position.set(56, 82, 48);
     this.keyLight.castShadow = !this.isSoftwareGl;
     this.keyLight.shadow.mapSize.width = 2048;
@@ -368,15 +625,111 @@ export class CityDestructionEngine {
     this.keyLight.shadow.normalBias = 0.02;
     this.scene.add(this.keyLight);
 
-    this.hemiLight = new THREE.HemisphereLight('#b5d8ff', '#3a342e', 0.95);
+    this.hemiLight = new THREE.HemisphereLight('#b5d8ff', '#3a342e', 0.78);
     this.scene.add(this.hemiLight);
 
-    this.rimLight = new THREE.DirectionalLight('#7dd3fc', 0.78);
+    this.rimLight = new THREE.DirectionalLight('#93c5fd', 0.42);
     this.rimLight.position.set(-60, 38, -54);
     this.scene.add(this.rimLight);
 
-    this.flashLight = new THREE.PointLight('#ff9d42', 0, 125, 1.45);
+    this.flashLight = new THREE.PointLight('#ff9d42', 0, 115, 1.6);
     this.scene.add(this.flashLight);
+  }
+
+  private setupSkyDome() {
+    const buildSkyTex = (night: boolean): THREE.CanvasTexture => {
+      const c = document.createElement('canvas');
+      c.width = 1024;
+      c.height = 512;
+      const ctx = c.getContext('2d')!;
+      const g = ctx.createLinearGradient(0, 0, 0, 512);
+      if (night) {
+        g.addColorStop(0.0, '#040916');
+        g.addColorStop(0.32, '#0a162b');
+        g.addColorStop(0.52, '#132642');
+        g.addColorStop(0.65, '#0b1424');
+        g.addColorStop(1.0, '#060a14');
+      } else {
+        g.addColorStop(0.0, '#2c66a8');
+        g.addColorStop(0.28, '#5390cd');
+        g.addColorStop(0.49, '#9fc3e4');
+        g.addColorStop(0.6, '#b7d2eb');
+        g.addColorStop(1.0, '#6a87a3');
+      }
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 1024, 512);
+
+      if (night) {
+        // Twinkling starry field across upper sky
+        let s = 4219;
+        const rnd = () => {
+          s = (s * 16807) % 2147483647;
+          return (s - 1) / 2147483646;
+        };
+        for (let i = 0; i < 420; i++) {
+          const sx = rnd() * 1024;
+          const sy = rnd() * 245;
+          const r = rnd() > 0.9 ? 1.5 : rnd() > 0.6 ? 1.0 : 0.65;
+          const alpha = 0.35 + rnd() * 0.65;
+          ctx.fillStyle = rnd() > 0.85 ? `rgba(191,219,254,${alpha})` : `rgba(255,255,255,${alpha})`;
+          ctx.beginPath();
+          ctx.arc(sx, sy, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        // Subtle glowing crescent/full moon disc
+        const mx = 740;
+        const my = 128;
+        const moonGlow = ctx.createRadialGradient(mx, my, 4, mx, my, 52);
+        moonGlow.addColorStop(0, 'rgba(254, 249, 195, 0.95)');
+        moonGlow.addColorStop(0.22, 'rgba(254, 243, 199, 0.65)');
+        moonGlow.addColorStop(0.55, 'rgba(147, 197, 253, 0.16)');
+        moonGlow.addColorStop(1, 'rgba(15, 23, 42, 0)');
+        ctx.fillStyle = moonGlow;
+        ctx.beginPath();
+        ctx.arc(mx, my, 52, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // Soft painterly daytime cirrus clouds
+        let s = 8911;
+        const rnd = () => {
+          s = (s * 16807) % 2147483647;
+          return (s - 1) / 2147483646;
+        };
+        for (let i = 0; i < 55; i++) {
+          const cx = rnd() * 1024;
+          const cy = 75 + rnd() * 155;
+          const rx = 38 + rnd() * 95;
+          const ry = 8 + rnd() * 16;
+          const cg = ctx.createRadialGradient(cx, cy, 2, cx, cy, rx);
+          cg.addColorStop(0, 'rgba(255, 255, 255, 0.24)');
+          cg.addColorStop(0.6, 'rgba(241, 245, 249, 0.1)');
+          cg.addColorStop(1, 'rgba(255, 255, 255, 0)');
+          ctx.save();
+          ctx.translate(cx, cy);
+          ctx.scale(1, ry / rx);
+          ctx.fillStyle = cg;
+          ctx.beginPath();
+          ctx.arc(0, 0, rx, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    };
+
+    this.daySkyTex = buildSkyTex(false);
+    this.nightSkyTex = buildSkyTex(true);
+    this.skyDomeMat = new THREE.MeshBasicMaterial({
+      map: this.daySkyTex,
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+    });
+    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(360, 32, 20), this.skyDomeMat);
+    this.scene.add(this.skyDome);
   }
 
   private setupPools() {
@@ -627,6 +980,10 @@ export class CityDestructionEngine {
     this.creatureManager = new CityCreatureManager(this.builtCity, this.isSoftwareGl);
     this.creatureManager.syncSummonedState(this.summonedCreatures, this.eternatusForm);
     this.scene.add(this.creatureManager.group);
+    this.cityWipedOut = false;
+    this.lastBattleActive = false;
+    this.lastBattleWinner = null;
+    this.callbacks.onCreatureBattleChange?.(this.creatureManager.getBattleHudState());
 
     if (resetCamera) {
       this.setCameraPreset('aerial');
@@ -640,6 +997,10 @@ export class CityDestructionEngine {
     if (this.creatureManager) {
       this.creatureManager.setEternatusForm(form);
       this.creatureManager.setSummoned('eternatus', true);
+      if (this.cityWipedOut && this.creatureManager.getActiveSummonedCount() >= 2) {
+        this.creatureManager.setBattleMode(true);
+      }
+      this.emitBattleState(true);
       const pose = this.creatureManager.getCreaturePose('eternatus');
       this.spawnShockwave(
         new THREE.Vector3(pose.pos.x, 0.25, pose.pos.z),
@@ -654,12 +1015,19 @@ export class CityDestructionEngine {
   public dismissEternatus() {
     this.summonedCreatures.eternatus = false;
     this.creatureManager?.setSummoned('eternatus', false);
+    this.emitBattleState(true);
   }
 
   public toggleCreatureSummon(id: CreatureId): boolean {
     const next = !this.summonedCreatures[id];
     this.summonedCreatures[id] = next;
     this.creatureManager?.setSummoned(id, next);
+    if (this.creatureManager) {
+      if (this.cityWipedOut && this.creatureManager.getActiveSummonedCount() >= 2) {
+        this.creatureManager.setBattleMode(true);
+      }
+      this.emitBattleState(true);
+    }
 
     if (next && this.creatureManager) {
       const pose = this.creatureManager.getCreaturePose(id);
@@ -697,29 +1065,87 @@ export class CityDestructionEngine {
     }
   }
 
-  private applyAtmosphere() {
-    const bgHex = this.isNight ? '#080e1a' : '#7ba2c7';
-    this.scene.background = new THREE.Color(bgHex);
-    this.scene.fog = new THREE.FogExp2(bgHex, this.isNight ? 0.0036 : 0.0025);
+  public applyVisualSettings(settings: {
+    reflectionIntensity: number;
+    graphicsQuality: GraphicsQuality;
+  }) {
+    this.reflectionIntensity = Math.max(0, Math.min(1.5, settings.reflectionIntensity));
+    this.graphicsQuality = settings.graphicsQuality;
+    this.bloomEnabled = settings.graphicsQuality !== 'low';
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl && settings.graphicsQuality !== 'low';
+    const maxRatio =
+      settings.graphicsQuality === 'high'
+        ? 2
+        : settings.graphicsQuality === 'medium'
+          ? 1.25
+          : 0.85;
+    this.renderer.setPixelRatio(
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, maxRatio)
+    );
+    this.onResize();
+    this.applyAtmosphere();
+  }
 
+  public applyRemoteCreature(
+    id: CreatureId,
+    summoned: boolean,
+    eternatusForm?: EternatusForm
+  ) {
+    if (id === 'eternatus' && eternatusForm) {
+      this.eternatusForm = eternatusForm;
+      this.creatureManager?.setEternatusForm(eternatusForm);
+    }
+    this.summonedCreatures[id] = summoned;
+    this.creatureManager?.setSummoned(id, summoned);
+    if (this.creatureManager) {
+      if (this.cityWipedOut && this.creatureManager.getActiveSummonedCount() >= 2) {
+        this.creatureManager.setBattleMode(true);
+      }
+      this.emitBattleState(true);
+    }
+  }
+
+  public fireWeaponRemote(weapon: WeaponId, x: number, y: number, z: number) {
+    if (this.playMode === 'backrooms' || this.playMode === 'backrooms_dead') return;
+    this.fireWeaponAt(new THREE.Vector3(x, y, z), weapon, true);
+  }
+
+  private applyAtmosphere() {
+    if (this.playMode === 'backrooms' || this.playMode === 'backrooms_dead') return;
+    const bgHex = this.isNight ? '#0a1426' : '#9fc3e4';
+    this.scene.background = new THREE.Color(bgHex);
+    this.scene.fog = new THREE.FogExp2(bgHex, this.isNight ? 0.0028 : 0.0021);
+    if (this.skyDomeMat) {
+      this.skyDomeMat.map = this.isNight ? this.nightSkyTex : this.daySkyTex;
+      this.skyDomeMat.needsUpdate = true;
+    }
+    if (this.skyDome) {
+      this.skyDome.visible = this.playMode === 'destruction' || this.playMode === 'fps';
+    }
+
+    const refl = this.reflectionIntensity;
     if (this.isNight) {
       this.keyLight.color.set('#b8d4ff');
-      this.keyLight.intensity = 1.05;
-      this.hemiLight.color.set('#274066');
+      this.keyLight.intensity = 0.88 + refl * 0.14;
+      this.hemiLight.color.set('#2c4770');
       this.hemiLight.groundColor.set('#0f141e');
-      this.hemiLight.intensity = 0.65;
-      this.rimLight.color.set('#38bdf8');
-      this.rimLight.intensity = 0.9;
-      if (this.bloomPass) this.bloomPass.strength = 0.52;
+      this.hemiLight.intensity = 0.56;
+      this.rimLight.color.set('#60a5fa');
+      this.rimLight.intensity = 0.42 + refl * 0.22;
+      this.scene.environmentIntensity = 0.42 * refl;
+      this.renderer.toneMappingExposure = 0.9 + refl * 0.08;
+      if (this.bloomPass) this.bloomPass.strength = 0.28 * refl;
     } else {
-      this.keyLight.color.set('#fff2dc');
-      this.keyLight.intensity = 2.2;
+      this.keyLight.color.set('#fff4e4');
+      this.keyLight.intensity = 1.42 + refl * 0.24;
       this.hemiLight.color.set('#bce0ff');
       this.hemiLight.groundColor.set('#3f3932');
-      this.hemiLight.intensity = 0.95;
+      this.hemiLight.intensity = 0.78;
       this.rimLight.color.set('#93c5fd');
-      this.rimLight.intensity = 0.76;
-      if (this.bloomPass) this.bloomPass.strength = 0.36;
+      this.rimLight.intensity = 0.34 + refl * 0.18;
+      this.scene.environmentIntensity = 0.52 * refl;
+      this.renderer.toneMappingExposure = 0.9 + refl * 0.08;
+      if (this.bloomPass) this.bloomPass.strength = 0.2 * refl;
     }
   }
 
@@ -868,6 +1294,18 @@ export class CityDestructionEngine {
     this.blackholes = [];
     this.antigravities.forEach((a) => this.fxGroup.remove(a.ring));
     this.antigravities = [];
+    this.tsunamis.forEach((t) => this.fxGroup.remove(t.group));
+    this.tsunamis = [];
+    this.acidClouds.forEach((c) => this.fxGroup.remove(c.group));
+    this.acidClouds = [];
+    this.hyperDrills.forEach((d) => this.fxGroup.remove(d.group));
+    this.hyperDrills = [];
+    this.napalmPools.forEach((p) => {
+      this.fxGroup.remove(p.mesh);
+      p.mesh.geometry.dispose();
+      (p.mesh.material as THREE.Material).dispose();
+    });
+    this.napalmPools = [];
     this.transientFx.forEach((fx) => this.fxGroup.remove(fx.obj));
     this.transientFx = [];
     this.delayedStrikes = [];
@@ -918,17 +1356,93 @@ export class CityDestructionEngine {
 
   private bindEvents() {
     const canvas = this.renderer.domElement;
-    canvas.addEventListener('pointermove', this.onPointerMove);
+    window.addEventListener('pointermove', this.onPointerMove);
     canvas.addEventListener('pointerdown', this.onPointerDown);
     window.addEventListener('pointerup', this.onPointerUp);
     window.addEventListener('blur', this.onPointerUp);
+    canvas.addEventListener('wheel', this.onCanvasWheel, { passive: false });
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('resize', this.onResize);
     canvas.addEventListener('webglcontextlost', this.onContextLost);
-    canvas.addEventListener('contextmenu', this.onContextMenu);
+    window.addEventListener('contextmenu', this.onContextMenu);
   }
 
-  private onContextMenu = (e: MouseEvent) => {
+  private onKeyDown = (e: KeyboardEvent) => {
+    this.fpsKeys[e.code] = true;
+    if (this.playMode === 'fps') {
+      if (this.fpsInventoryOpen) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        this.fpsJump();
+      } else if (e.code === 'KeyE' || e.code === 'KeyF' || e.code === 'KeyV') {
+        this.fpsPunch();
+      } else if (e.code === 'KeyQ' || e.code === 'KeyC') {
+        this.fpsToggleAim();
+      } else if (e.code === 'KeyZ') {
+        this.fpsCycleScopeZoom();
+      } else if (e.code === 'KeyG' || e.code === 'Enter') {
+        this.fpsFireGun();
+      } else if (
+        e.code === 'Digit1' ||
+        e.code === 'Digit2' ||
+        e.code === 'Digit3' ||
+        e.code === 'Digit4' ||
+        e.code === 'Digit5' ||
+        e.code === 'Digit6'
+      ) {
+        const slotIdx = Number(e.code.replace('Digit', '')) - 1;
+        const weapon = this.fpsHotbarWeapons[slotIdx];
+        if (weapon) this.fpsSelectWeapon(weapon);
+      } else if (e.code === 'Escape') {
+        this.exitFpsMode();
+      }
+    } else if (this.playMode === 'backrooms') {
+      if (e.code === 'Space') {
+        e.preventDefault();
+        this.fpsJump();
+      }
+    }
+  };
+
+  private onKeyUp = (e: KeyboardEvent) => {
+    this.fpsKeys[e.code] = false;
+  };
+
+  private onCanvasWheel = (e: WheelEvent) => {
+    if (this.playMode !== 'fps' || this.fpsInventoryOpen || !this.isSniperClassWeapon()) {
+      return;
+    }
     e.preventDefault();
+    if (e.deltaY < 0) {
+      if (!this.fpsAiming) {
+        this.fpsAiming = true;
+        this.fpsScopeZoom = 4;
+        soundEngine.playGtaScopeToggle(true);
+        this.emitHudState(true);
+      } else if (this.fpsScopeZoom === 4) {
+        this.fpsScopeZoom = 8;
+        soundEngine.playGtaScopeToggle(true);
+        this.emitHudState(true);
+      }
+    } else if (e.deltaY > 0 && this.fpsAiming) {
+      if (this.fpsScopeZoom === 8) {
+        this.fpsScopeZoom = 4;
+        soundEngine.playGtaScopeToggle(false);
+        this.emitHudState(true);
+      } else {
+        this.fpsAiming = false;
+        this.fpsRangeMeters = null;
+        soundEngine.playGtaScopeToggle(false);
+        this.emitHudState(true);
+      }
+    }
+  };
+
+  private onContextMenu = (e: MouseEvent) => {
+    if (this.playMode !== 'destruction' || e.target === this.renderer.domElement) {
+      e.preventDefault();
+    }
   };
 
   private onContextLost = (e: Event) => {
@@ -965,7 +1479,39 @@ export class CityDestructionEngine {
   }
 
   private onPointerMove = (e: PointerEvent) => {
-    if (this.interactionMode !== 'attack') return;
+    if (this.playMode === 'fps' || this.playMode === 'backrooms') {
+      const zoomSensScale =
+        this.playMode === 'fps'
+          ? THREE.MathUtils.clamp(this.fpsCurrentFov / 68, 0.14, 1.0)
+          : 1.0;
+      if (document.pointerLockElement === this.renderer.domElement) {
+        this.fpsYaw -= e.movementX * 0.0028 * zoomSensScale;
+        this.fpsPitch = THREE.MathUtils.clamp(
+          this.fpsPitch - e.movementY * 0.0024 * zoomSensScale,
+          -Math.PI * 0.44,
+          Math.PI * 0.44
+        );
+      } else if (this.fpsDragLooking) {
+        const dx = e.clientX - this.fpsLastPointer.x;
+        const dy = e.clientY - this.fpsLastPointer.y;
+        this.fpsLastPointer.set(e.clientX, e.clientY);
+        const sens = (this.fpsDragButton === 2 ? 0.0058 : 0.0052) * zoomSensScale;
+        this.fpsYaw -= dx * sens;
+        this.fpsPitch = THREE.MathUtils.clamp(
+          this.fpsPitch - dy * (sens * 0.85),
+          -Math.PI * 0.44,
+          Math.PI * 0.44
+        );
+      }
+      return;
+    }
+
+    if (this.playMode !== 'destruction' || this.interactionMode !== 'attack') return;
+    if (e.target !== this.renderer.domElement) {
+      this.hasHoverPoint = false;
+      this.reticleMesh.visible = false;
+      return;
+    }
     const pt = this.updateRayFromEvent(e.clientX, e.clientY);
     if (pt) {
       this.hoverPoint.copy(pt);
@@ -979,7 +1525,20 @@ export class CityDestructionEngine {
   };
 
   private onPointerDown = (e: PointerEvent) => {
-    if (this.interactionMode !== 'attack' || e.button !== 0) return;
+    if (this.playMode === 'fps' || this.playMode === 'backrooms') {
+      // Support right-click (2), left-click (0), or touch drag for camera look
+      if (e.button === 2 || e.button === 0 || e.pointerType !== 'mouse') {
+        this.fpsDragLooking = true;
+        this.fpsDragButton = e.button;
+        this.fpsLastPointer.set(e.clientX, e.clientY);
+        this.pointerDownPos.set(e.clientX, e.clientY);
+        if (e.button === 2) {
+          this.renderer.domElement.style.cursor = 'grabbing';
+        }
+      }
+      return;
+    }
+    if (this.playMode !== 'destruction' || this.interactionMode !== 'attack' || e.button !== 0) return;
     this.isPointerDown = true;
     this.pointerDownPos.set(e.clientX, e.clientY);
 
@@ -1000,7 +1559,32 @@ export class CityDestructionEngine {
     }
   };
 
-  private onPointerUp = () => {
+  private onPointerUp = (e?: PointerEvent | FocusEvent) => {
+    if (
+      this.fpsDragLooking &&
+      this.playMode === 'fps' &&
+      !this.fpsInventoryOpen &&
+      e &&
+      'clientX' in e &&
+      e.target === this.renderer.domElement
+    ) {
+      const movedDist = Math.hypot(
+        e.clientX - this.pointerDownPos.x,
+        e.clientY - this.pointerDownPos.y
+      );
+      if (movedDist < 6) {
+        if (this.fpsDragButton === 0 && e.button === 0) {
+          this.fpsFireGun();
+        } else if (this.fpsDragButton === 2 && e.button === 2) {
+          this.fpsToggleAim();
+        }
+      }
+    }
+    if (this.fpsDragLooking && (this.playMode === 'fps' || this.playMode === 'backrooms')) {
+      this.renderer.domElement.style.cursor = 'crosshair';
+    }
+    this.fpsDragLooking = false;
+    this.fpsDragButton = -1;
     this.isPointerDown = false;
     this.isLaserFiring = false;
     this.laserBeamGroup.visible = false;
@@ -1015,14 +1599,17 @@ export class CityDestructionEngine {
       : Math.max(260, Math.min(spec.cooldownMs, 850));
   }
 
-  public fireWeaponAt(target: THREE.Vector3) {
-    const spec = WEAPON_MAP[this.activeWeapon];
+  public fireWeaponAt(target: THREE.Vector3, overrideWeapon?: WeaponId, isRemote = false) {
+    const spec = WEAPON_MAP[overrideWeapon ?? this.activeWeapon];
     if (!spec) return;
 
     const now = performance.now();
-    const effectiveCooldownMs = this.getEffectiveCooldownMs(spec);
-    if (effectiveCooldownMs > 0 && now - this.lastShotTime < effectiveCooldownMs) return;
-    this.lastShotTime = now;
+    if (!isRemote) {
+      const effectiveCooldownMs = this.getEffectiveCooldownMs(spec);
+      if (effectiveCooldownMs > 0 && now - this.lastShotTime < effectiveCooldownMs) return;
+      this.lastShotTime = now;
+      this.callbacks.onWeaponFired?.(spec.id, target.x, target.y, target.z);
+    }
     this.shotsFired += 1;
     this.statsDirty = true;
 
@@ -1091,6 +1678,18 @@ export class CityDestructionEngine {
       this.fireSolarFlare(target, spec.blastRadius, spec.damage, spec.impulse);
     } else if (spec.id === 'emp_storm') {
       this.fireEmpStorm(target, spec.blastRadius, spec.damage, spec.impulse);
+    } else if (spec.id === 'orbital_cannon') {
+      this.fireOrbitalCannon(target, spec.blastRadius, spec.damage, spec.impulse);
+    } else if (spec.id === 'tsunami') {
+      this.spawnTsunami(target);
+    } else if (spec.id === 'acid_rain') {
+      this.spawnAcidRain(target, spec.blastRadius);
+    } else if (spec.id === 'hyper_drill') {
+      this.spawnHyperDrill(target, spec.blastRadius, spec.damage, spec.impulse);
+    } else if (spec.id === 'plasma_nova') {
+      this.firePlasmaNova(target, spec.blastRadius, spec.damage, spec.impulse);
+    } else if (spec.id === 'napalm_strike') {
+      this.fireNapalmStrike(target, spec.damage, spec.impulse);
     }
   }
 
@@ -1103,7 +1702,36 @@ export class CityDestructionEngine {
     gravity = 0
   ) {
     const group = new THREE.Group();
-    if (kind === 'missile' || kind === 'carpet' || kind === 'submunition') {
+    if (kind === 'grenade_40mm') {
+      const gShell = new THREE.Mesh(
+        new THREE.SphereGeometry(0.18, 10, 10),
+        new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.32, metalness: 0.72 })
+      );
+      const gGlow = new THREE.Mesh(
+        new THREE.SphereGeometry(0.24, 8, 8),
+        new THREE.MeshBasicMaterial({ color: 0xf97316, transparent: true, opacity: 0.45 })
+      );
+      group.add(gShell, gGlow);
+    } else if (kind === 'rpg_rocket') {
+      const rBody = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.11, 0.13, 0.9, 8),
+        new THREE.MeshStandardMaterial({ color: 0x3f5236, roughness: 0.55, metalness: 0.45 })
+      );
+      rBody.rotation.x = Math.PI / 2;
+      const rTip = new THREE.Mesh(
+        new THREE.ConeGeometry(0.16, 0.42, 10),
+        new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.35, metalness: 0.6 })
+      );
+      rTip.rotation.x = Math.PI / 2;
+      rTip.position.z = 0.62;
+      const rFlame = new THREE.Mesh(
+        new THREE.ConeGeometry(0.15, 0.65, 8),
+        new THREE.MeshBasicMaterial({ color: '#fde047', transparent: true, opacity: 0.92 })
+      );
+      rFlame.rotation.x = -Math.PI / 2;
+      rFlame.position.z = -0.68;
+      group.add(rBody, rTip, rFlame);
+    } else if (kind === 'missile' || kind === 'carpet' || kind === 'submunition') {
       const col = kind === 'submunition' ? '#fb7185' : '#f97316';
       const body = new THREE.Mesh(
         new THREE.CylinderGeometry(0.22, 0.26, kind === 'submunition' ? 1.4 : 2.2, 8),
@@ -1157,7 +1785,7 @@ export class CityDestructionEngine {
 
     const vel = customVel ? customVel.clone() : target.clone().sub(start).normalize().multiplyScalar(speed);
     const weapon: WeaponId =
-      kind === 'missile'
+      kind === 'missile' || kind === 'rpg_rocket'
         ? 'missile'
         : kind === 'meteor'
           ? 'meteor'
@@ -1193,7 +1821,7 @@ export class CityDestructionEngine {
     const mat = new THREE.MeshBasicMaterial({
       color: colorHex,
       transparent: true,
-      opacity: 0.98,
+      opacity: 0.72,
       depthWrite: false,
     });
     const mesh = new THREE.Mesh(geo, mat);
@@ -1419,6 +2047,15 @@ export class CityDestructionEngine {
     this.flashLight.color.set('#4ade80');
     this.flashLight.intensity = 18;
     this.shakeIntensity = Math.max(this.shakeIntensity, 0.55);
+
+    // Infect nearby sidewalk pedestrians into shambling green zombies!
+    const newlyInfected = this.builtCity.pedestrianSystem?.infectNear(center, radius * 1.28, (pos) => {
+      this.spawnParticles(pos, 5, 0x4ade80, 4.5, 0.9);
+    }) ?? 0;
+    if (newlyInfected > 0) {
+      soundEngine.playZombieInfect();
+      this.emitHudState(true);
+    }
 
     const radiusSq = radius * radius;
     for (const b of this.builtCity.buildings) {
@@ -1771,6 +2408,232 @@ export class CityDestructionEngine {
     this.shakeIntensity = Math.max(this.shakeIntensity, 1.5);
   }
 
+  private fireOrbitalCannon(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
+    const group = new THREE.Group();
+    const core = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.4, 2.2, 110, 16),
+      new THREE.MeshBasicMaterial({ color: '#e0f2fe', transparent: true, opacity: 0.88, depthWrite: false })
+    );
+    core.position.y = 55;
+    const outer = new THREE.Mesh(
+      new THREE.CylinderGeometry(3.6, 5.2, 110, 18),
+      new THREE.MeshBasicMaterial({ color: '#0284c7', transparent: true, opacity: 0.42, depthWrite: false })
+    );
+    outer.position.y = 55;
+    const haloRing = new THREE.Mesh(
+      new THREE.TorusGeometry(6.5, 0.45, 8, 28),
+      new THREE.MeshBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.78 })
+    );
+    haloRing.rotation.x = Math.PI / 2;
+    haloRing.position.y = 14;
+    group.add(core, outer, haloRing);
+    group.position.set(target.x, 0, target.z);
+    this.fxGroup.add(group);
+    this.transientFx.push({ obj: group, age: 0, duration: 0.85, kind: 'pillar' });
+
+    this.spawnFlashCore(target, 8.8, '#bae6fd', 0.28);
+    this.spawnShockwave(target, radius * 1.25, '#38bdf8', 0.72);
+    this.spawnShockwave(new THREE.Vector3(target.x, 0.35, target.z), radius * 0.7, '#e0f2fe', 0.5);
+    this.spawnParticles(target, 32, 0x38bdf8, 20, 2.4);
+    this.addScorchCrater(new THREE.Vector3(target.x, 0, target.z), 12);
+    this.applyExplosionDamage(target, radius, damage, impulse, '#38bdf8', true);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 2.5);
+  }
+
+  private spawnTsunami(target: THREE.Vector3) {
+    const group = new THREE.Group();
+    const camFwd = _v2.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
+    camFwd.y = 0;
+    if (camFwd.lengthSq() < 0.01) camFwd.set(0, 0, -1);
+    camFwd.normalize();
+
+    const startPos = new THREE.Vector3(
+      THREE.MathUtils.clamp(target.x - camFwd.x * 24, -56, 56),
+      0,
+      THREE.MathUtils.clamp(target.z - camFwd.z * 24, -56, 56)
+    );
+
+    const wallMat = new THREE.MeshStandardMaterial({
+      color: '#0284c7',
+      emissive: '#0369a1',
+      emissiveIntensity: 0.25,
+      roughness: 0.35,
+      transparent: true,
+      opacity: 0.82,
+    });
+    const crestMat = new THREE.MeshBasicMaterial({
+      color: '#e0f2fe',
+      transparent: true,
+      opacity: 0.85,
+    });
+
+    const waveBody = new THREE.Mesh(new THREE.BoxGeometry(34, 13, 6.2), wallMat);
+    waveBody.position.y = 6.2;
+    const waveSlope = new THREE.Mesh(new THREE.CylinderGeometry(3.8, 6.5, 34, 12, 1, false, 0, Math.PI), wallMat);
+    waveSlope.rotation.z = Math.PI / 2;
+    waveSlope.position.set(0, 11.2, 2.2);
+    const foam = new THREE.Mesh(new THREE.CylinderGeometry(1.9, 2.6, 34.4, 10), crestMat);
+    foam.rotation.z = Math.PI / 2;
+    foam.position.set(0, 14.2, 3.6);
+    group.add(waveBody, waveSlope, foam);
+
+    group.position.copy(startPos);
+    group.lookAt(startPos.x + camFwd.x * 10, 0, startPos.z + camFwd.z * 10);
+    this.fxGroup.add(group);
+
+    this.tsunamis.push({
+      group,
+      pos: startPos,
+      dir: camFwd.clone(),
+      age: 0,
+      duration: 4.2,
+      damageTimer: 0,
+    });
+    this.shakeIntensity = Math.max(this.shakeIntensity, 1.4);
+  }
+
+  private spawnAcidRain(target: THREE.Vector3, radius: number) {
+    const group = new THREE.Group();
+    const cloudMat = new THREE.MeshStandardMaterial({
+      color: '#365314',
+      emissive: '#4d7c0f',
+      emissiveIntensity: 0.55,
+      roughness: 0.92,
+      transparent: true,
+      opacity: 0.84,
+    });
+    for (let i = 0; i < 6; i++) {
+      const ang = (i / 6) * Math.PI * 2;
+      const puff = new THREE.Mesh(
+        new THREE.DodecahedronGeometry(radius * (i === 0 ? 0.42 : 0.34), 1),
+        cloudMat
+      );
+      puff.scale.set(1.25, 0.48, 1.25);
+      puff.position.set(
+        i === 0 ? 0 : Math.cos(ang) * radius * 0.42,
+        i === 0 ? 1.5 : 0.4,
+        i === 0 ? 0 : Math.sin(ang) * radius * 0.42
+      );
+      group.add(puff);
+    }
+    group.position.set(target.x, 38, target.z);
+    this.fxGroup.add(group);
+
+    this.acidClouds.push({
+      group,
+      pos: new THREE.Vector3(target.x, 0, target.z),
+      radius,
+      age: 0,
+      duration: 4.5,
+      tickTimer: 0,
+    });
+  }
+
+  private spawnHyperDrill(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
+    const group = new THREE.Group();
+    const metalMat = new THREE.MeshStandardMaterial({
+      color: '#475569',
+      metalness: 0.62,
+      roughness: 0.38,
+    });
+    const glowMat = new THREE.MeshStandardMaterial({
+      color: '#f59e0b',
+      emissive: '#d97706',
+      emissiveIntensity: 1.2,
+      roughness: 0.3,
+    });
+    const cone = new THREE.Mesh(new THREE.ConeGeometry(4.4, 24, 10), metalMat);
+    cone.position.y = 12;
+    const spiral = new THREE.Mesh(new THREE.TorusGeometry(3.2, 0.45, 6, 18), glowMat);
+    spiral.rotation.x = Math.PI / 2;
+    spiral.position.y = 7;
+    const spiral2 = new THREE.Mesh(new THREE.TorusGeometry(2.1, 0.38, 6, 16), glowMat);
+    spiral2.rotation.x = Math.PI / 2;
+    spiral2.position.y = 14;
+    group.add(cone, spiral, spiral2);
+    group.position.set(target.x, -22, target.z);
+    this.fxGroup.add(group);
+
+    this.hyperDrills.push({
+      group,
+      cone,
+      pos: new THREE.Vector3(target.x, 0, target.z),
+      age: 0,
+      duration: 2.1,
+      hitDone: false,
+    });
+    this.spawnShockwave(new THREE.Vector3(target.x, 0.25, target.z), radius * 1.1, '#f59e0b', 0.65);
+    this.applyExplosionDamage(new THREE.Vector3(target.x, 2, target.z), radius * 0.75, damage * 0.55, impulse * 0.7, '#f59e0b', false);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 2.2);
+  }
+
+  private firePlasmaNova(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
+    const orbGroup = new THREE.Group();
+    const inner = new THREE.Mesh(
+      new THREE.SphereGeometry(2.4, 18, 14),
+      new THREE.MeshBasicMaterial({ color: '#fbcfe8', transparent: true, opacity: 0.86 })
+    );
+    const outer = new THREE.Mesh(
+      new THREE.IcosahedronGeometry(5.5, 1),
+      new THREE.MeshBasicMaterial({ color: '#ec4899', wireframe: true, transparent: true, opacity: 0.72 })
+    );
+    orbGroup.add(inner, outer);
+    orbGroup.position.set(target.x, Math.max(3.5, target.y + 3), target.z);
+    this.fxGroup.add(orbGroup);
+    this.transientFx.push({ obj: orbGroup, age: 0, duration: 0.7, kind: 'dome' });
+
+    this.spawnFlashCore(orbGroup.position, 10.5, '#f9a8d4', 0.32);
+    this.spawnShockwave(target, radius * 1.15, '#ec4899', 0.75);
+    this.spawnShockwave(new THREE.Vector3(target.x, target.y + 4, target.z), radius * 0.8, '#a855f7', 0.6);
+    this.spawnParticles(orbGroup.position, 36, 0xec4899, 22, 2.5);
+    this.addScorchCrater(new THREE.Vector3(target.x, 0, target.z), 13);
+    this.applyExplosionDamage(target, radius, damage, impulse, '#ec4899', true);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 2.6);
+  }
+
+  private fireNapalmStrike(target: THREE.Vector3, damage: number, impulse: number) {
+    const camFwd = _v2.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
+    camFwd.y = 0;
+    if (camFwd.lengthSq() < 0.01) camFwd.set(0, 0, -1);
+    camFwd.normalize();
+
+    for (let i = 0; i < 6; i++) {
+      const along = (i - 2.5) * 6.0;
+      const side = (Math.random() - 0.5) * 4.5;
+      const pt = new THREE.Vector3(
+        target.x + camFwd.x * along - camFwd.z * side,
+        0.14,
+        target.z + camFwd.z * along + camFwd.x * side
+      );
+      const startPt = new THREE.Vector3(pt.x - camFwd.x * 16, 46 + i * 2, pt.z - camFwd.z * 16);
+      this.spawnProjectile('carpet', startPt, pt, 62);
+      this.addScorchCrater(pt, 6.2);
+
+      const poolGeo = new THREE.CircleGeometry(5.2, 20);
+      poolGeo.rotateX(-Math.PI / 2);
+      const poolMesh = new THREE.Mesh(
+        poolGeo,
+        new THREE.MeshBasicMaterial({
+          color: '#ea580c',
+          transparent: true,
+          opacity: 0.62,
+          depthWrite: false,
+        })
+      );
+      poolMesh.position.set(pt.x, 0.12, pt.z);
+      this.fxGroup.add(poolMesh);
+      this.napalmPools.push({
+        mesh: poolMesh,
+        pos: pt,
+        radius: 6.5,
+        age: 0,
+        duration: 4.5,
+        burnTimer: 0.25,
+      });
+    }
+    this.applyExplosionDamage(target, 11, damage * 0.5, impulse * 0.6, '#dc2626', true);
+  }
+
   private addScorchCrater(pos: THREE.Vector3, radius: number) {
     if (!this.matLib) return;
     if (this.craters.length > 56) {
@@ -1850,6 +2713,27 @@ export class CityDestructionEngine {
     }
   }
 
+  private spawnSingleDebris(
+    pos: THREE.Vector3,
+    vel: THREE.Vector3,
+    scale: THREE.Vector3,
+    colorHex: number,
+    maxLife: number
+  ) {
+    const item = this.debrisPool[this.debrisCursor];
+    this.debrisCursor = (this.debrisCursor + 1) % this.MAX_DEBRIS;
+
+    item.active = true;
+    item.pos.copy(pos);
+    item.vel.copy(vel);
+    item.rot.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
+    item.angVel.set((Math.random() - 0.5) * 28, (Math.random() - 0.5) * 28, (Math.random() - 0.5) * 28);
+    item.scale.copy(scale);
+    item.color = colorHex;
+    item.life = 0;
+    item.maxLife = maxLife;
+  }
+
   private spawnParticles(origin: THREE.Vector3, count: number, colorHex: number, speed: number, baseScale = 1.4) {
     for (let i = 0; i < count; i++) {
       const p = this.particlePool[this.particleCursor];
@@ -1891,7 +2775,7 @@ export class CityDestructionEngine {
       this.spawnShockwave(center, radius * 1.12, shockwaveColor, 0.55);
       this.flashLight.position.set(center.x, Math.max(4, center.y + 4), center.z);
       this.flashLight.color.set(shockwaveColor);
-      this.flashLight.intensity = 22;
+      this.flashLight.intensity = 12.5;
     }
 
     let anyCollapsed = false;
@@ -2063,6 +2947,19 @@ export class CityDestructionEngine {
     }
   }
 
+  private emitBattleState(force = false) {
+    if (!this.callbacks.onCreatureBattleChange || !this.creatureManager) return;
+    const now = performance.now();
+    const state = this.creatureManager.getBattleHudState();
+    const changed =
+      state.active !== this.lastBattleActive || state.winnerId !== this.lastBattleWinner;
+    if (!force && !changed && (!state.active || now - this.lastBattleEmitMs < 130)) return;
+    this.lastBattleEmitMs = now;
+    this.lastBattleActive = state.active;
+    this.lastBattleWinner = state.winnerId;
+    this.callbacks.onCreatureBattleChange(state);
+  }
+
   private emitStats(force = false) {
     if (!this.builtCity || !this.currentCity) return;
     const now = performance.now();
@@ -2085,6 +2982,18 @@ export class CityDestructionEngine {
     const destructionPercent = totalSegments > 0 ? (destroyedSegments / totalSegments) * 100 : 0;
     const estimatedLossTrillionKRW =
       (destructionPercent / 100) * this.currentCity.estimatedValueTrillionKRW;
+
+    this.cityWipedOut =
+      totalBuildings > 0 && (destroyedBuildings >= totalBuildings || destructionPercent >= 99.5);
+    if (
+      this.cityWipedOut &&
+      this.creatureManager &&
+      this.creatureManager.getActiveSummonedCount() >= 2 &&
+      !this.creatureManager.battleActive
+    ) {
+      this.creatureManager.setBattleMode(true);
+      this.emitBattleState(true);
+    }
 
     this.callbacks.onStatsChange({
       totalSegments,
@@ -2125,34 +3034,59 @@ export class CityDestructionEngine {
 
     const dt = Math.min(this.clock.getDelta(), 0.05);
 
-    this.updateCamera(dt);
-    this.updateProjectiles(dt);
-    this.updateLaser(dt);
-    this.updateShockwaves(dt);
-    this.updateFlashCores(dt);
-    this.updateMushroomClouds(dt);
-    this.updateEarthquakes(dt);
-    this.updateTornadoes(dt);
-    this.updateBlackHoles(dt);
-    this.updateAntiGravities(dt);
-    this.updateTransientFx(dt);
-    this.updateDelayedStrikes(dt);
-    this.updateInfectedSegments(dt);
-    this.updateFallingSegmentsAndSmoke(dt);
-    this.updateTraffic(dt);
-    this.builtCity?.pedestrianSystem?.update(dt, this.currentCity?.terrain === 'river');
-    this.creatureManager?.update(dt, {
-      isSoftwareGl: this.isSoftwareGl,
-      onAreaDamage: (center, radius, damage, impulse, colorHex) => {
-        this.applyExplosionDamage(center, radius, damage, impulse, colorHex, true);
-        this.spawnParticles(center, 10, new THREE.Color(colorHex).getHex(), 11, 1.5);
-      },
-      onStepShake: (intensity) => {
-        this.shakeIntensity = Math.max(this.shakeIntensity, intensity);
-      },
-    });
-    this.updateDebris(dt);
-    this.updateParticles(dt);
+    if (this.crashFlashTimer > 0) {
+      this.crashFlashTimer = Math.max(0, this.crashFlashTimer - dt);
+    }
+
+    if (this.playMode === 'backrooms' || this.playMode === 'backrooms_dead') {
+      this.updateBackroomsMode(dt);
+    } else {
+      if (this.playMode === 'fps') {
+        this.updateFpsMode(dt);
+      } else {
+        this.updateCamera(dt);
+      }
+      this.updateProjectiles(dt);
+      this.updateLaser(dt);
+      this.updateShockwaves(dt);
+      this.updateFlashCores(dt);
+      this.updateMushroomClouds(dt);
+      this.updateEarthquakes(dt);
+      this.updateTornadoes(dt);
+      this.updateBlackHoles(dt);
+      this.updateAntiGravities(dt);
+      this.updateTsunamis(dt);
+      this.updateAcidClouds(dt);
+      this.updateHyperDrills(dt);
+      this.updateNapalmPools(dt);
+      this.updateTransientFx(dt);
+      this.updateDelayedStrikes(dt);
+      this.updateInfectedSegments(dt);
+      this.updateFallingSegmentsAndSmoke(dt);
+      this.updateTraffic(dt);
+      this.builtCity?.pedestrianSystem?.update(
+        dt,
+        this.currentCity?.terrain === 'river',
+        this.playMode === 'fps' ? this.fpsPos : null,
+        (pos) => {
+          this.spawnParticles(pos, 5, 0x4ade80, 4.2, 0.85);
+          soundEngine.playZombieInfect();
+        }
+      );
+      this.creatureManager?.update(dt, {
+        isSoftwareGl: this.isSoftwareGl,
+        onAreaDamage: (center, radius, damage, impulse, colorHex) => {
+          this.applyExplosionDamage(center, radius, damage, impulse, colorHex, true);
+          this.spawnParticles(center, 10, new THREE.Color(colorHex).getHex(), 11, 1.5);
+        },
+        onStepShake: (intensity) => {
+          this.shakeIntensity = Math.max(this.shakeIntensity, intensity);
+        },
+      });
+      this.emitBattleState(false);
+      this.updateDebris(dt);
+      this.updateParticles(dt);
+    }
 
     if (this.flashLight.intensity > 0.05) {
       this.flashLight.intensity = THREE.MathUtils.damp(this.flashLight.intensity, 0, 8, dt);
@@ -2161,8 +3095,9 @@ export class CityDestructionEngine {
     }
 
     this.emitStats(false);
+    this.emitHudState(false);
 
-    if (!this.isSoftwareGl && this.composer) {
+    if (!this.isSoftwareGl && this.composer && this.bloomEnabled && this.reflectionIntensity > 0.04) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
@@ -2190,6 +3125,1102 @@ export class CityDestructionEngine {
       }
     };
     this.frameId = window.setTimeout(poll, 5);
+  }
+
+  public enterFpsMode(): boolean {
+    if (this.playMode !== 'destruction' || !this.builtCity) return false;
+    this.playMode = 'fps';
+    this.isPointerDown = false;
+    this.isLaserFiring = false;
+    this.laserBeamGroup.visible = false;
+    this.laserRing.visible = false;
+    this.reticleMesh.visible = false;
+    soundEngine.stopLaserBeamSound();
+    this.controls.enabled = false;
+    this.camPresetActive = false;
+
+    // Human-scale near clipping plane & wider immersive FOV
+    this.camera.near = 0.05;
+    this.camera.fov = 68;
+    this.camera.updateProjectionMatrix();
+
+    // Find a clean sidewalk spot near an active pedestrian or safe road margin
+    const safePed = this.builtCity.pedestrianSystem?.agents.find(
+      (a) => a.active && !a.flung && Math.abs(a.pos.x) < 42 && Math.abs(a.pos.z) < 42
+    );
+    if (safePed) {
+      this.fpsPos.set(safePed.pos.x, safePed.baseY, safePed.pos.z);
+    } else {
+      this.fpsPos.set(2.5, 0, 14);
+    }
+    this.resolveCityBuildingCollisions(this.fpsPos, 0.35);
+
+    this.fpsVelY = 0;
+    this.fpsOnGround = true;
+    this.fpsYaw = 0;
+    this.fpsPitch = 0;
+    this.fpsStamina = 100;
+    this.fpsGraceTimer = 1.25;
+    this.fpsCurrentFov = 68;
+    this.fpsStrafeTilt = 0;
+    this.fpsAiming = false;
+    this.fpsAimBlend = 0;
+    this.fpsScopeZoom = 4;
+    this.fpsRangeMeters = null;
+    this.fpsMuzzleLight.intensity = 0;
+    this.gtaHits = 0;
+    this.fpsViewModelGroup.visible = true;
+    this.renderer.domElement.style.cursor = 'crosshair';
+    this.emitHudState(true);
+    return true;
+  }
+
+  public exitFpsMode(): boolean {
+    // Strictly LOCKED while inside Backrooms until killed by the monster!
+    if (this.playMode === 'backrooms' || this.playMode === 'backrooms_dead') {
+      return false;
+    }
+    if (this.playMode !== 'fps') return false;
+
+    this.playMode = 'destruction';
+    this.fpsViewModelGroup.visible = false;
+    this.fpsDragLooking = false;
+    this.fpsDragButton = -1;
+    this.fpsMuzzleLight.intensity = 0;
+    this.fpsCurrentFov = 68;
+    this.fpsStrafeTilt = 0;
+    this.fpsAiming = false;
+    this.fpsAimBlend = 0;
+    this.fpsRangeMeters = null;
+    this.joystickVec.set(0, 0);
+    if (document.pointerLockElement === this.renderer.domElement) {
+      document.exitPointerLock?.();
+    }
+
+    this.camera.near = 0.5;
+    this.camera.fov = 48;
+    this.camera.updateProjectionMatrix();
+    this.controls.enabled = true;
+    this.setInteractionMode(this.interactionMode);
+
+    this.camPresetActive = true;
+    this.camTargetPos.set(this.fpsPos.x + 26, 22, this.fpsPos.z + 28);
+    this.camTargetLook.set(this.fpsPos.x, 4, this.fpsPos.z);
+    this.emitHudState(true);
+    return true;
+  }
+
+  public setVirtualJoystick(x: number, y: number) {
+    this.joystickVec.set(THREE.MathUtils.clamp(x, -1, 1), THREE.MathUtils.clamp(y, -1, 1));
+  }
+
+  public setVirtualSprint(sprinting: boolean) {
+    this.virtualSprint = sprinting;
+  }
+
+  public fpsJump() {
+    if (this.playMode !== 'fps' && this.playMode !== 'backrooms') return;
+    if (this.fpsOnGround) {
+      this.fpsVelY = this.playMode === 'backrooms' ? 5.2 : 3.8;
+      this.fpsOnGround = false;
+    }
+  }
+
+  public setFpsHotbar(weapons: FpsWeaponId[]) {
+    this.fpsHotbarWeapons = [...weapons];
+  }
+
+  public setFpsInventoryOpen(open: boolean) {
+    this.fpsInventoryOpen = open;
+    if (open) {
+      this.fpsDragLooking = false;
+      this.fpsDragButton = -1;
+      if (this.fpsAiming) {
+        this.fpsAiming = false;
+        this.fpsRangeMeters = null;
+        this.emitHudState(true);
+      }
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+    }
+  }
+
+  private isSniperClassWeapon(weapon: FpsWeaponId = this.fpsWeapon): boolean {
+    return weapon === 'sniper' || weapon === 'railgun_fps';
+  }
+
+  public fpsToggleAim(forceState?: boolean) {
+    if (this.playMode !== 'fps' || this.fpsInventoryOpen) return;
+    const next = typeof forceState === 'boolean' ? forceState : !this.fpsAiming;
+    if (next === this.fpsAiming) return;
+    this.fpsAiming = next;
+    if (!next) {
+      this.fpsRangeMeters = null;
+      if (this.playMode === 'fps') {
+        this.fpsViewModelGroup.visible = true;
+      }
+    }
+    soundEngine.playGtaScopeToggle(next);
+    this.emitHudState(true);
+  }
+
+  public fpsCycleScopeZoom() {
+    if (this.playMode !== 'fps' || this.fpsInventoryOpen || !this.isSniperClassWeapon()) return;
+    if (!this.fpsAiming) {
+      this.fpsAiming = true;
+      this.fpsScopeZoom = 4;
+      soundEngine.playGtaScopeToggle(true);
+    } else {
+      this.fpsScopeZoom = this.fpsScopeZoom === 4 ? 8 : 4;
+      soundEngine.playGtaScopeToggle(this.fpsScopeZoom === 8);
+    }
+    this.emitHudState(true);
+  }
+
+  public fpsSelectWeapon(weapon: FpsWeaponId) {
+    if (this.fpsWeapon === weapon) return;
+    this.fpsWeapon = weapon;
+    this.fpsAiming = false;
+    this.fpsRangeMeters = null;
+    this.fpsViewModelGroup.visible = this.playMode === 'fps';
+    (Object.keys(this.fpsWeaponMeshes) as FpsWeaponId[]).forEach((w) => {
+      if (this.fpsWeaponMeshes[w]) {
+        this.fpsWeaponMeshes[w].visible = w === weapon;
+      }
+    });
+    if (this.fpsRpgWarhead) {
+      this.fpsRpgWarhead.visible = true;
+    }
+    this.fpsMuzzleFlash.position.set(
+      0,
+      weapon === 'rpg' ? 0.058 : weapon === 'minigun' ? 0.008 : 0.036,
+      weapon === 'pistol' || weapon === 'plasma_pistol'
+        ? -0.22
+        : weapon === 'sniper'
+          ? -0.56
+          : weapon === 'rpg'
+            ? -0.52
+            : -0.46
+    );
+    soundEngine.playGtaWeaponSwap();
+    this.emitHudState(true);
+  }
+
+  private intersectTrafficCarRay(
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+    maxDist: number
+  ): { car: TrafficCar; dist: number; point: THREE.Vector3 } | null {
+    if (!this.builtCity) return null;
+    let bestCar: TrafficCar | null = null;
+    let bestDist = maxDist;
+    const hx = 0.78;
+    const hy = 0.36;
+    const hz = 0.38;
+
+    for (const car of this.builtCity.trafficCars) {
+      if (!car.active || car.flung) continue;
+      const cos = Math.cos(-car.rot.y);
+      const sin = Math.sin(-car.rot.y);
+      const dx = origin.x - car.pos.x;
+      const dy = origin.y - (car.pos.y + 0.14);
+      const dz = origin.z - car.pos.z;
+
+      const ox = dx * cos - dz * sin;
+      const oz = dx * sin + dz * cos;
+      const rx = dir.x * cos - dir.z * sin;
+      const rz = dir.x * sin + dir.z * cos;
+
+      let tMin = 0.08;
+      let tMax = bestDist;
+
+      // X slab
+      if (Math.abs(rx) < 1e-6) {
+        if (ox < -hx || ox > hx) continue;
+      } else {
+        const inv = 1 / rx;
+        let t1 = (-hx - ox) * inv;
+        let t2 = (hx - ox) * inv;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+        }
+        tMin = Math.max(tMin, t1);
+        tMax = Math.min(tMax, t2);
+        if (tMin > tMax) continue;
+      }
+
+      // Y slab
+      if (Math.abs(dir.y) < 1e-6) {
+        if (dy < -hy || dy > hy) continue;
+      } else {
+        const inv = 1 / dir.y;
+        let t1 = (-hy - dy) * inv;
+        let t2 = (hy - dy) * inv;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+        }
+        tMin = Math.max(tMin, t1);
+        tMax = Math.min(tMax, t2);
+        if (tMin > tMax) continue;
+      }
+
+      // Z slab
+      if (Math.abs(rz) < 1e-6) {
+        if (oz < -hz || oz > hz) continue;
+      } else {
+        const inv = 1 / rz;
+        let t1 = (-hz - oz) * inv;
+        let t2 = (hz - oz) * inv;
+        if (t1 > t2) {
+          const tmp = t1;
+          t1 = t2;
+          t2 = tmp;
+        }
+        tMin = Math.max(tMin, t1);
+        tMax = Math.min(tMax, t2);
+        if (tMin > tMax) continue;
+      }
+
+      if (tMin < bestDist && tMax >= 0.08) {
+        bestDist = tMin;
+        bestCar = car;
+      }
+    }
+
+    if (!bestCar) return null;
+    return {
+      car: bestCar,
+      dist: bestDist,
+      point: origin.clone().addScaledVector(dir, bestDist),
+    };
+  }
+
+  private fireSingleBulletRay(
+    camPos: THREE.Vector3,
+    rayDir: THREE.Vector3,
+    muzzleWorld: THREE.Vector3,
+    damage: number,
+    pedDamage: number,
+    tracerColor: number,
+    maxRange = 54,
+    tracerRadius = 0.017,
+    pedRadiusScale = 1.0
+  ) {
+    if (!this.builtCity) return { hitPt: camPos.clone().addScaledVector(rayDir, maxRange), hitDist: maxRange };
+    let hitDist = maxRange;
+    let impactPt = camPos.clone().addScaledVector(rayDir, maxRange);
+
+    // 1. Raycast environment (buildings & ground) first to establish true occlusion depth
+    this.raycaster.set(camPos, rayDir);
+    const targets: THREE.Object3D[] = [this.builtCity.groundCollider];
+    for (const seg of this.builtCity.segments) {
+      if (!seg.destroyed) targets.push(seg.mesh);
+    }
+    const envHits = this.raycaster.intersectObjects(targets, false);
+    const envHit = envHits.length > 0 && envHits[0].distance < maxRange ? envHits[0] : null;
+    const envDist = envHit ? envHit.distance : maxRange;
+
+    // 2. Raycast traffic cars closer than any occluding building/ground
+    const carHit = this.intersectTrafficCarRay(camPos, rayDir, envDist);
+    const carOrEnvDist = carHit ? carHit.dist : envDist;
+
+    // 3. Exact ray-capsule test on pedestrians/zombies closer than car & building
+    const pedHit = this.builtCity.pedestrianSystem?.hitByRay(
+      camPos,
+      rayDir,
+      Math.min(maxRange, carOrEnvDist),
+      pedDamage,
+      13.5,
+      pedRadiusScale
+    );
+
+    if (pedHit?.hit && pedHit.hitPos) {
+      hitDist = camPos.distanceTo(pedHit.hitPos);
+      impactPt = pedHit.hitPos.clone();
+      this.gtaHits += 1;
+      this.spawnParticles(pedHit.hitPos, 5, pedHit.wasZombie ? 0x4ade80 : 0xef4444, 5.5, 0.55);
+      soundEngine.playGtaPunch(true);
+    } else if (carHit) {
+      hitDist = carHit.dist;
+      impactPt = carHit.point;
+      this.gtaHits += 1;
+      const car = carHit.car;
+      car.flung = true;
+      car.respawnTimer = 4.5;
+      car.vel.set(rayDir.x * 11, 8.8, rayDir.z * 11);
+      car.angVel.set((Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14);
+      this.spawnParticles(impactPt, 8, 0xfbbf24, 7, 0.85);
+      this.spawnFlashCore(impactPt, 2.2, '#fde047', 0.14);
+    } else if (envHit) {
+      hitDist = envHit.distance;
+      const hitObj = envHit.object;
+      impactPt = envHit.point.clone();
+      this.spawnParticles(impactPt, 4, tracerColor, 4.8, 0.5);
+      const hitSeg = this.builtCity.segments.find((s) => s.mesh === hitObj);
+      if (hitSeg && !hitSeg.destroyed) {
+        this.damageSegment(hitSeg, damage, impactPt, 10);
+        if (hitSeg.destroyed) {
+          this.updateUnsupportedSettling(new Set([hitSeg.buildingId]));
+          soundEngine.playBuildingCollapse();
+          this.checkLandmarkStatus();
+        }
+        this.statsDirty = true;
+      }
+    }
+
+    const tracerEnd = impactPt;
+    const segLen = Math.max(0.2, muzzleWorld.distanceTo(tracerEnd));
+    const tracerGeo = new THREE.CylinderGeometry(tracerRadius, tracerRadius, segLen, 5);
+    tracerGeo.rotateX(Math.PI / 2);
+    const tracer = new THREE.Mesh(
+      tracerGeo,
+      new THREE.MeshBasicMaterial({ color: tracerColor, transparent: true, opacity: 0.92 })
+    );
+    tracer.position.copy(muzzleWorld).lerp(tracerEnd, 0.5);
+    tracer.lookAt(tracerEnd);
+    this.fxGroup.add(tracer);
+    this.transientFx.push({ obj: tracer, age: 0, duration: 0.095, kind: 'beam' });
+    return { hitPt: impactPt, hitDist };
+  }
+
+  public fpsFireGun() {
+    if (this.playMode !== 'fps' || !this.builtCity || this.fpsInventoryOpen) return;
+    const now = performance.now();
+    const cooldownMap: Record<FpsWeaponId, number> = {
+      pistol: 140,
+      smg: 62,
+      rifle: 88,
+      shotgun: 560,
+      sniper: 680,
+      grenade_launcher: 520,
+      rpg: 920,
+      minigun: 58,
+      flamethrower: 68,
+      railgun_fps: 760,
+      plasma_pistol: 175,
+      shockwave_cannon: 460,
+    };
+    if (now - this.lastGunShotMs < cooldownMap[this.fpsWeapon]) return;
+    this.lastGunShotMs = now;
+
+    this.gunRecoilTimer =
+      this.fpsWeapon === 'rpg' || this.fpsWeapon === 'sniper' || this.fpsWeapon === 'railgun_fps'
+        ? 0.34
+        : this.fpsWeapon === 'shotgun' || this.fpsWeapon === 'grenade_launcher' || this.fpsWeapon === 'shockwave_cannon'
+          ? 0.26
+          : this.fpsWeapon === 'minigun' || this.fpsWeapon === 'smg' || this.fpsWeapon === 'flamethrower'
+            ? 0.07
+            : 0.13;
+
+    if (this.fpsWeapon !== 'flamethrower' && this.fpsWeapon !== 'shockwave_cannon') {
+      this.muzzleFlashTimer = this.fpsWeapon === 'minigun' || this.fpsWeapon === 'smg' ? 0.045 : 0.068;
+      this.fpsMuzzleFlash.visible = true;
+      this.fpsMuzzleFlash.scale.setScalar(
+        this.fpsWeapon === 'shotgun' || this.fpsWeapon === 'rpg' || this.fpsWeapon === 'sniper'
+          ? 1.55
+          : this.fpsWeapon === 'minigun'
+            ? 1.25
+            : 1.0
+      );
+      this.fpsMuzzleFlash.rotation.z = Math.random() * Math.PI * 2;
+      this.fpsMuzzleLight.intensity =
+        this.fpsWeapon === 'shotgun' || this.fpsWeapon === 'rpg' || this.fpsWeapon === 'railgun_fps'
+          ? 9.5
+          : 6.2;
+    }
+
+    soundEngine.playGtaGunshot(this.fpsWeapon);
+
+    this.camera.updateMatrixWorld();
+    const camPos = this.camera.position.clone();
+    const camFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+    const camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
+    const camUp = new THREE.Vector3(0, 1, 0).applyQuaternion(this.camera.quaternion);
+
+    const muzzleFwdDist = this.fpsWeapon === 'pistol' || this.fpsWeapon === 'plasma_pistol' ? 0.52 : 0.72;
+    const muzzleWorld = camPos
+      .clone()
+      .addScaledVector(camFwd, muzzleFwdDist)
+      .addScaledVector(camRight, 0.2)
+      .add(new THREE.Vector3(0, -0.09, 0));
+
+    if (this.fpsWeapon === 'rpg') {
+      if (this.fpsRpgWarhead) this.fpsRpgWarhead.visible = false;
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.38);
+      const targetPt = camPos.clone().addScaledVector(camFwd, 68);
+      this.spawnProjectile(
+        'rpg_rocket',
+        muzzleWorld.clone().addScaledVector(camFwd, 0.25),
+        targetPt,
+        46,
+        camFwd.clone().multiplyScalar(46),
+        1.8
+      );
+      this.emitHudState(true);
+      return;
+    }
+
+    if (this.fpsWeapon === 'grenade_launcher') {
+      this.fpsGrenadeDrumAngle += Math.PI / 3;
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.26);
+      const targetPt = camPos.clone().addScaledVector(camFwd, 36);
+      const launchVel = camFwd.clone().multiplyScalar(25).add(new THREE.Vector3(0, 5.2, 0));
+      this.spawnProjectile(
+        'grenade_40mm',
+        muzzleWorld.clone().addScaledVector(camFwd, 0.2),
+        targetPt,
+        25,
+        launchVel,
+        15.5
+      );
+      this.emitHudState(true);
+      return;
+    }
+
+    if (this.fpsWeapon === 'flamethrower') {
+      for (let f = 0; f < 5; f++) {
+        const pPos = muzzleWorld
+          .clone()
+          .addScaledVector(camFwd, 0.5 + f * 1.15)
+          .addScaledVector(camRight, (Math.random() - 0.5) * 0.45)
+          .add(new THREE.Vector3(0, (Math.random() - 0.5) * 0.28, 0));
+        this.spawnParticles(pPos, 2, Math.random() > 0.35 ? 0xf97316 : 0xfef08a, 7.5, 0.95);
+      }
+      const flameCenter = camPos.clone().addScaledVector(camFwd, 6.2);
+      const pedHit = this.builtCity.pedestrianSystem?.hitInRayOrCone(camPos, camFwd, 15, 0.84, 55, 8.5);
+      if (pedHit?.hit && pedHit.hitPos) {
+        this.gtaHits += 1;
+        this.spawnParticles(pedHit.hitPos, 5, 0xf97316, 6, 0.7);
+      }
+      this.flingCarsNear(flameCenter, 5.2, 12);
+      this.applyExplosionDamage(flameCenter, 4.4, 24, 6, '#f97316', false);
+      this.emitHudState(true);
+      return;
+    }
+
+    if (this.fpsWeapon === 'shockwave_cannon') {
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.35);
+      const blastPt = camPos.clone().addScaledVector(camFwd, 8.5);
+      this.spawnShockwave(new THREE.Vector3(blastPt.x, Math.max(0.4, camPos.y - 0.3), blastPt.z), 14, '#2dd4bf', 0.42);
+      this.spawnParticles(blastPt, 14, 0x2dd4bf, 12, 1.15);
+      this.flingCarsNear(blastPt, 13, 34);
+      const pedHit = this.builtCity.pedestrianSystem?.hitInRayOrCone(camPos, camFwd, 20, 0.72, 120, 26);
+      if (pedHit?.hit) this.gtaHits += 2;
+      this.applyExplosionDamage(blastPt, 7.5, 110, 28, '#2dd4bf', false);
+      this.emitHudState(true);
+      return;
+    }
+
+    if (this.fpsWeapon === 'railgun_fps') {
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.32);
+      const railRange = this.fpsAiming ? 175 : 120;
+      const res = this.fireSingleBulletRay(camPos, camFwd, muzzleWorld, 220, 200, 0x38bdf8, railRange, 0.048, 1.0);
+      this.applyExplosionDamage(res.hitPt, 6.5, 220, 28, '#38bdf8', true);
+      this.spawnFlashCore(res.hitPt, 4.2, '#e0f2fe', 0.2);
+      this.spawnParticles(res.hitPt, 18, 0x38bdf8, 14, 1.4);
+      this.emitHudState(true);
+      return;
+    }
+
+    if (this.fpsWeapon === 'plasma_pistol') {
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.1);
+      const res = this.fireSingleBulletRay(camPos, camFwd, muzzleWorld, 88, 95, 0xc084fc, 64, 0.036);
+      this.spawnFlashCore(res.hitPt, 2.2, '#f3e8ff', 0.14);
+      this.spawnParticles(res.hitPt, 10, 0xc084fc, 9, 0.85);
+      this.emitHudState(true);
+      return;
+    }
+
+    // Eject brass shell casing for ballistic firearms
+    const casingPos = camPos
+      .clone()
+      .addScaledVector(camFwd, 0.34)
+      .addScaledVector(camRight, 0.22)
+      .add(new THREE.Vector3(0, -0.1, 0));
+    const casingVel = camRight
+      .clone()
+      .multiplyScalar(2.4 + Math.random() * 1.1)
+      .add(new THREE.Vector3(0, 1.85 + Math.random() * 0.55, 0))
+      .addScaledVector(camFwd, -0.4);
+    this.spawnSingleDebris(
+      casingPos,
+      casingVel,
+      this.fpsWeapon === 'shotgun'
+        ? new THREE.Vector3(0.018, 0.018, 0.044)
+        : new THREE.Vector3(0.012, 0.012, 0.032),
+      this.fpsWeapon === 'shotgun' ? 0xdc2626 : 0xfacc15,
+      1.2
+    );
+
+    if (this.fpsWeapon === 'shotgun') {
+      this.fpsShotgunPumpAnim = 0.36;
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.26);
+      for (let p = 0; p < 7; p++) {
+        const spreadDir = camFwd
+          .clone()
+          .addScaledVector(camRight, (Math.random() - 0.5) * 0.14)
+          .addScaledVector(camUp, (Math.random() - 0.5) * 0.1)
+          .normalize();
+        this.fireSingleBulletRay(camPos, spreadDir, muzzleWorld, 36, 48, 0xfb923c);
+      }
+    } else if (this.fpsWeapon === 'sniper') {
+      this.shakeIntensity = Math.max(this.shakeIntensity, this.fpsAiming ? 0.22 : 0.3);
+      const sniperRange = this.fpsAiming ? 185 : 130;
+      const sniperDmg = this.fpsAiming ? 290 : 230;
+      const res = this.fireSingleBulletRay(camPos, camFwd, muzzleWorld, sniperDmg, 220, 0x22d3ee, sniperRange, 0.028, 1.0);
+      this.spawnFlashCore(res.hitPt, 2.4, '#67e8f9', 0.14);
+      this.spawnParticles(res.hitPt, 14, 0x67e8f9, 11, 0.95);
+    } else if (this.fpsWeapon === 'minigun') {
+      this.fpsMinigunSpeed = 28;
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.08);
+      const spreadDir = camFwd
+        .clone()
+        .addScaledVector(camRight, (Math.random() - 0.5) * 0.045)
+        .addScaledVector(camUp, (Math.random() - 0.5) * 0.045)
+        .normalize();
+      this.fireSingleBulletRay(camPos, spreadDir, muzzleWorld, 38, 52, 0xfef08a);
+    } else if (this.fpsWeapon === 'smg') {
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.05);
+      const spreadDir = camFwd
+        .clone()
+        .addScaledVector(camRight, (Math.random() - 0.5) * 0.036)
+        .addScaledVector(camUp, (Math.random() - 0.5) * 0.036)
+        .normalize();
+      this.fireSingleBulletRay(camPos, spreadDir, muzzleWorld, 34, 48, 0xbae6fd);
+    } else if (this.fpsWeapon === 'rifle') {
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.09);
+      const spreadDir = camFwd
+        .clone()
+        .addScaledVector(camRight, (Math.random() - 0.5) * 0.022)
+        .addScaledVector(camUp, (Math.random() - 0.5) * 0.022)
+        .normalize();
+      this.fireSingleBulletRay(camPos, spreadDir, muzzleWorld, 64, 72, 0xfde047);
+    } else {
+      this.fireSingleBulletRay(camPos, camFwd, muzzleWorld, 52, 65, 0xfef08a);
+    }
+
+    this.emitHudState(true);
+  }
+
+  public fpsPunch() {
+    if (this.playMode !== 'fps' || !this.builtCity) return;
+    if (this.punchAnimTimer > 0.08) return;
+    this.punchAnimTimer = 0.24;
+
+    const camPos = _v1.copy(this.camera.position);
+    const camFwd = _v2.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+
+    const pedHit = this.builtCity.pedestrianSystem?.hitInRayOrCone(
+      camPos,
+      camFwd,
+      2.65,
+      0.42,
+      55,
+      12.5
+    );
+    if (pedHit?.hit && pedHit.hitPos) {
+      soundEngine.playGtaPunch(true);
+      this.gtaHits += 1;
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.16);
+      this.spawnParticles(pedHit.hitPos, 6, pedHit.wasZombie ? 0x4ade80 : 0xfbbf24, 5.0, 0.55);
+      this.emitHudState(true);
+      return;
+    }
+
+    // Punch nearby car
+    for (const car of this.builtCity.trafficCars) {
+      if (!car.active || car.flung) continue;
+      if (car.pos.distanceTo(this.fpsPos) < 2.2) {
+        soundEngine.playGtaPunch(true);
+        this.gtaHits += 1;
+        car.flung = true;
+        car.respawnTimer = 4.2;
+        car.vel.set(camFwd.x * 7.5, 6.2, camFwd.z * 7.5);
+        car.angVel.set((Math.random() - 0.5) * 10, (Math.random() - 0.5) * 10, (Math.random() - 0.5) * 10);
+        this.spawnParticles(car.pos, 5, 0xe2e8f0, 5.5, 0.5);
+        this.shakeIntensity = Math.max(this.shakeIntensity, 0.2);
+        this.emitHudState(true);
+        return;
+      }
+    }
+
+    soundEngine.playGtaPunch(false);
+  }
+
+  public finishBackroomsDeath(): boolean {
+    if (this.playMode !== 'backrooms_dead') return false;
+    this.cleanupBackroomsToCity();
+    return true;
+  }
+
+  private resolveCityBuildingCollisions(pos: THREE.Vector3, radius: number) {
+    if (!this.builtCity) return;
+    for (const seg of this.builtCity.segments) {
+      if (seg.destroyed) continue;
+      seg.mesh.getWorldPosition(seg.worldPos);
+      const segBottom = seg.worldPos.y - seg.halfExtents.y;
+      const segTop = seg.worldPos.y + seg.halfExtents.y;
+      if (segBottom > pos.y + 0.72 || segTop < pos.y + 0.05) continue;
+
+      const hx = seg.halfExtents.x + radius;
+      const hz = seg.halfExtents.z + radius;
+      const dx = pos.x - seg.worldPos.x;
+      const dz = pos.z - seg.worldPos.z;
+      if (Math.abs(dx) < hx && Math.abs(dz) < hz) {
+        const penX = hx - Math.abs(dx);
+        const penZ = hz - Math.abs(dz);
+        if (penX < penZ) {
+          pos.x += dx >= 0 ? penX : -penX;
+        } else {
+          pos.z += dz >= 0 ? penZ : -penZ;
+        }
+      }
+    }
+    pos.x = THREE.MathUtils.clamp(pos.x, -56, 56);
+    pos.z = THREE.MathUtils.clamp(pos.z, -56, 56);
+  }
+
+  private getMovementAxesInput(dt: number, eyeHeight: number) {
+    // ArrowLeft/ArrowRight smoothly turn yaw for 1-handed keyboard navigation
+    if (this.fpsKeys['ArrowLeft']) this.fpsYaw += 2.1 * dt;
+    if (this.fpsKeys['ArrowRight']) this.fpsYaw -= 2.1 * dt;
+
+    let fwd = (this.fpsKeys['KeyW'] || this.fpsKeys['ArrowUp'] ? 1 : 0) -
+      (this.fpsKeys['KeyS'] || this.fpsKeys['ArrowDown'] ? 1 : 0);
+    let strafe = (this.fpsKeys['KeyD'] ? 1 : 0) - (this.fpsKeys['KeyA'] ? 1 : 0);
+
+    fwd += this.joystickVec.y;
+    strafe += this.joystickVec.x;
+
+    const len = Math.hypot(fwd, strafe);
+    if (len > 1) {
+      fwd /= len;
+      strafe /= len;
+    }
+
+    const wantSprint =
+      !!(this.fpsKeys['ShiftLeft'] || this.fpsKeys['ShiftRight'] || this.virtualSprint) && len > 0.12;
+    let sprinting = false;
+    if (wantSprint && this.fpsStamina > 3) {
+      sprinting = true;
+      this.fpsStamina = Math.max(0, this.fpsStamina - 28 * dt);
+    } else {
+      this.fpsStamina = Math.min(100, this.fpsStamina + 18 * dt);
+    }
+
+    const sinY = Math.sin(this.fpsYaw);
+    const cosY = Math.cos(this.fpsYaw);
+    const dirX = -sinY * fwd + cosY * strafe;
+    const dirZ = -cosY * fwd - sinY * strafe;
+
+    return { dirX, dirZ, strafe, moving: len > 0.08, sprinting, eyeHeight };
+  }
+
+  private updateFpsMode(dt: number) {
+    if (!this.builtCity) return;
+    this.fpsGraceTimer = Math.max(0, this.fpsGraceTimer - dt);
+    this.fpsIdleClock += dt;
+
+    const { dirX, dirZ, strafe, moving, sprinting } = this.getMovementAxesInput(dt, 0.62);
+    const speed = sprinting ? 7.2 : 4.2;
+
+    this.fpsPos.x += dirX * speed * dt;
+    this.fpsPos.z += dirZ * speed * dt;
+    this.resolveCityBuildingCollisions(this.fpsPos, 0.34);
+
+    // Bridge floor elevation for river cities
+    let groundY = 0.02;
+    if (this.currentCity?.terrain === 'river' && Math.abs(this.fpsPos.x) < 3.6 && Math.abs(this.fpsPos.z) < 28) {
+      const distFromBank = Math.max(0, 27 - Math.abs(this.fpsPos.z));
+      groundY = Math.min(3.75, 0.02 + (distFromBank / 9) * 3.68);
+    }
+
+    if (!this.fpsOnGround) {
+      this.fpsVelY -= 14 * dt;
+      this.fpsPos.y += this.fpsVelY * dt;
+      if (this.fpsPos.y <= groundY) {
+        this.fpsPos.y = groundY;
+        this.fpsVelY = 0;
+        this.fpsOnGround = true;
+      }
+    } else {
+      this.fpsPos.y = THREE.MathUtils.damp(this.fpsPos.y, groundY, 16, dt);
+    }
+
+    // Check collision against live Traffic Cars -> instant crash to The Backrooms!
+    if (this.fpsGraceTimer <= 0) {
+      for (const car of this.builtCity.trafficCars) {
+        if (!car.active || car.flung) continue;
+        const carSpd = car.currentSpeed ?? car.speed;
+        if (carSpd < 0.9) continue;
+        const dx = this.fpsPos.x - car.pos.x;
+        const dz = this.fpsPos.z - car.pos.z;
+        const cos = Math.cos(-car.rot.y);
+        const sin = Math.sin(-car.rot.y);
+        const lx = dx * cos - dz * sin;
+        const lz = dx * sin + dz * cos;
+        if (Math.abs(lx) < 0.92 && Math.abs(lz) < 0.56 && Math.abs(this.fpsPos.y - car.pos.y) < 0.85) {
+          this.triggerCarCrashToBackrooms();
+          return;
+        }
+      }
+    }
+
+    // Dynamic sprint / ADS / sniper scope FOV + viewmodel visibility
+    const isSniper = this.isSniperClassWeapon();
+    const isScoped = this.fpsAiming && isSniper;
+    this.fpsViewModelGroup.visible = !isScoped;
+    this.fpsAimBlend = THREE.MathUtils.damp(this.fpsAimBlend, this.fpsAiming && !isScoped ? 1 : 0, 14, dt);
+
+    const targetFov = isScoped
+      ? this.fpsScopeZoom === 8
+        ? 8.5
+        : 17
+      : this.fpsAiming
+        ? 45
+        : sprinting
+          ? 74
+          : 68;
+    if (Math.abs(this.fpsCurrentFov - targetFov) > 0.05) {
+      this.fpsCurrentFov = THREE.MathUtils.damp(this.fpsCurrentFov, targetFov, 16, dt);
+      this.camera.fov = this.fpsCurrentFov;
+      this.camera.updateProjectionMatrix();
+    }
+    this.fpsStrafeTilt = THREE.MathUtils.damp(this.fpsStrafeTilt, isScoped ? 0 : -strafe * 0.022, 10, dt);
+
+    // Walk head-bob + subtle idle breathing sway (stabilized when aiming)
+    const swayScale = isScoped ? 0.12 : this.fpsAiming ? 0.35 : 1.0;
+    if (moving && this.fpsOnGround) {
+      this.fpsWalkClock += dt * (sprinting ? 14 : 9.5);
+    }
+    const bobY = moving && this.fpsOnGround ? Math.sin(this.fpsWalkClock) * 0.024 * swayScale : 0;
+    const bobX = moving && this.fpsOnGround ? Math.cos(this.fpsWalkClock * 0.5) * 0.015 * swayScale : 0;
+    const breathY = Math.sin(this.fpsIdleClock * 2.1) * 0.004 * swayScale;
+    const breathX = Math.cos(this.fpsIdleClock * 1.3) * 0.003 * swayScale;
+
+    this.camera.position.set(this.fpsPos.x, this.fpsPos.y + 0.62 + bobY, this.fpsPos.z);
+    this.camera.rotation.order = 'YXZ';
+    this.camera.rotation.set(this.fpsPitch, this.fpsYaw, this.fpsStrafeTilt);
+
+    if (this.shakeIntensity > 0.02) {
+      this.camera.position.x += (Math.random() - 0.5) * this.shakeIntensity * 0.3;
+      this.camera.position.y += (Math.random() - 0.5) * this.shakeIntensity * 0.25;
+      this.shakeIntensity = THREE.MathUtils.damp(this.shakeIntensity, 0, 8, dt);
+    }
+
+    // Live scope laser rangefinder raycast (matches exact bullet target under crosshair)
+    if (isScoped) {
+      this.fpsRangeClock += dt;
+      if (this.fpsRangeClock >= 0.12) {
+        this.fpsRangeClock = 0;
+        const fwd = _v1.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+        this.raycaster.set(this.camera.position, fwd);
+        const targets: THREE.Object3D[] = [this.builtCity.groundCollider];
+        for (const seg of this.builtCity.segments) {
+          if (!seg.destroyed) targets.push(seg.mesh);
+        }
+        const hits = this.raycaster.intersectObjects(targets, false);
+        let dist: number | null = hits.length > 0 && hits[0].distance <= 220 ? hits[0].distance : null;
+        const carHit = this.intersectTrafficCarRay(this.camera.position, fwd, dist ?? 220);
+        if (carHit) {
+          dist = carHit.dist;
+        }
+        const pedDist = this.builtCity.pedestrianSystem?.raycast(this.camera.position, fwd, dist ?? 220, 1.0);
+        if (pedDist !== null && pedDist !== undefined) {
+          dist = pedDist;
+        }
+        this.fpsRangeMeters = dist !== null ? Number(dist.toFixed(1)) : null;
+        this.emitHudState(false);
+      }
+    }
+
+    // Viewmodel sway, recoil, slide blowback, muzzle light & fist punch animation
+    if (this.muzzleFlashTimer > 0) {
+      this.muzzleFlashTimer -= dt;
+      if (this.muzzleFlashTimer <= 0) this.fpsMuzzleFlash.visible = false;
+    }
+    if (this.fpsMuzzleLight.intensity > 0.02) {
+      this.fpsMuzzleLight.intensity = THREE.MathUtils.damp(this.fpsMuzzleLight.intensity, 0, 28, dt);
+    } else {
+      this.fpsMuzzleLight.intensity = 0;
+    }
+
+    this.gunRecoilTimer = Math.max(0, this.gunRecoilTimer - dt);
+    const recoilDur =
+      this.fpsWeapon === 'rpg'
+        ? 0.36
+        : this.fpsWeapon === 'shotgun'
+          ? 0.28
+          : this.fpsWeapon === 'minigun'
+            ? 0.07
+            : 0.13;
+    const recoilT = this.gunRecoilTimer / recoilDur;
+    const recoilKickZ = this.fpsWeapon === 'rpg' ? 0.095 : this.fpsWeapon === 'shotgun' ? 0.08 : 0.055;
+    const recoilKickPitch = this.fpsWeapon === 'rpg' ? 0.48 : this.fpsWeapon === 'shotgun' ? 0.42 : 0.32;
+
+    const adsX = THREE.MathUtils.lerp(0.21, 0.06, this.fpsAimBlend);
+    const adsY = THREE.MathUtils.lerp(-0.17, -0.118, this.fpsAimBlend);
+    const adsZ = THREE.MathUtils.lerp(-0.34, -0.27, this.fpsAimBlend);
+
+    this.fpsGunPivot.position.set(
+      adsX + bobX * 0.45 + breathX,
+      adsY + bobY * 0.4 + breathY + recoilT * 0.026,
+      adsZ + recoilT * recoilKickZ
+    );
+    this.fpsGunPivot.rotation.set(recoilT * recoilKickPitch, 0, -strafe * 0.035 * (1 - this.fpsAimBlend * 0.6));
+    this.fpsSlideMesh.position.z = -0.048 + recoilT * 0.048;
+
+    // Minigun rotating barrels spin-up / spin-down
+    if (this.fpsMinigunBarrels) {
+      this.fpsMinigunSpin += this.fpsMinigunSpeed * dt;
+      this.fpsMinigunBarrels.rotation.z = this.fpsMinigunSpin;
+      this.fpsMinigunSpeed = THREE.MathUtils.damp(this.fpsMinigunSpeed, 0, 5.5, dt);
+    }
+
+    // Shotgun pump-rack slide animation
+    if (this.fpsShotgunPump) {
+      this.fpsShotgunPumpAnim = Math.max(0, this.fpsShotgunPumpAnim - dt);
+      const pumpPhase =
+        this.fpsShotgunPumpAnim > 0 ? Math.sin((this.fpsShotgunPumpAnim / 0.36) * Math.PI) : 0;
+      this.fpsShotgunPump.position.z = -0.24 + pumpPhase * 0.068;
+    }
+
+    // Restore RPG warhead after rocket reload completes
+    if (this.fpsRpgWarhead && !this.fpsRpgWarhead.visible && performance.now() - this.lastGunShotMs > 760) {
+      this.fpsRpgWarhead.visible = true;
+    }
+
+    // Rotate 40mm grenade drum smoothly
+    if (this.fpsGrenadeDrum) {
+      this.fpsGrenadeDrum.rotation.z = THREE.MathUtils.damp(
+        this.fpsGrenadeDrum.rotation.z,
+        this.fpsGrenadeDrumAngle,
+        14,
+        dt
+      );
+    }
+
+    // Flicker flamethrower pilot flame
+    if (this.fpsFlamePilot && this.fpsWeapon === 'flamethrower') {
+      this.fpsFlamePilot.scale.setScalar(0.85 + Math.sin(this.fpsIdleClock * 28) * 0.25);
+    }
+
+    // Continuous fire when holding G key in FPS mode for automatic weapons
+    if (
+      !this.fpsInventoryOpen &&
+      this.fpsKeys['KeyG'] &&
+      (this.fpsWeapon === 'rifle' ||
+        this.fpsWeapon === 'minigun' ||
+        this.fpsWeapon === 'smg' ||
+        this.fpsWeapon === 'flamethrower')
+    ) {
+      this.fpsFireGun();
+    }
+
+    this.punchAnimTimer = Math.max(0, this.punchAnimTimer - dt);
+    const punchPhase = this.punchAnimTimer > 0 ? Math.sin((this.punchAnimTimer / 0.24) * Math.PI) : 0;
+    this.fpsFistPivot.position.set(
+      -0.22 + punchPhase * 0.16 - bobX * 0.4 - breathX,
+      -0.22 + punchPhase * 0.09 + bobY * 0.35 + breathY,
+      -0.29 - punchPhase * 0.22
+    );
+    this.fpsFistPivot.rotation.set(punchPhase * 0.45, -punchPhase * 0.35, -punchPhase * 0.25);
+  }
+
+  private triggerCarCrashToBackrooms() {
+    this.playMode = 'backrooms';
+    this.crashFlashTimer = 0.9;
+    this.backroomsSurvivedSec = 0;
+    this.backroomsMonsterDist = 42;
+    this.fpsViewModelGroup.visible = false;
+    this.fpsAiming = false;
+    this.fpsAimBlend = 0;
+    this.fpsRangeMeters = null;
+    this.fpsDragLooking = false;
+    this.joystickVec.set(0, 0);
+
+    soundEngine.playCarCrashToBackrooms();
+    soundEngine.startBackroomsHum();
+
+    if (this.skyDome) this.skyDome.visible = false;
+    if (this.builtCity) this.builtCity.cityGroup.visible = false;
+    if (this.creatureManager) this.creatureManager.group.visible = false;
+    this.fxGroup.visible = false;
+    this.reticleMesh.visible = false;
+
+    this.backroomsSession?.dispose();
+    if (this.backroomsSession) {
+      this.scene.remove(this.backroomsSession.group);
+    }
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    this.backroomsSession = createBackroomsSession(maxAniso);
+    this.scene.add(this.backroomsSession.group);
+
+    this.scene.background = new THREE.Color('#1a170a');
+    this.scene.fog = new THREE.FogExp2('#1a170a', 0.072);
+    this.keyLight.intensity = 0.08;
+    this.hemiLight.intensity = 0.14;
+    this.rimLight.intensity = 0.05;
+    if (this.bloomPass) this.bloomPass.strength = 0.25;
+
+    this.backroomsFlashlight.visible = true;
+    this.backroomsFlashlight.intensity = 18;
+
+    this.fpsPos.copy(this.backroomsSession.playerSpawn);
+    this.fpsPos.y = 0;
+    this.fpsVelY = 0;
+    this.fpsOnGround = true;
+    this.fpsYaw = -Math.PI * 0.25;
+    this.fpsPitch = 0;
+    this.fpsStamina = 100;
+    this.emitHudState(true);
+  }
+
+  private updateBackroomsMode(dt: number) {
+    if (!this.backroomsSession) return;
+
+    if (this.playMode === 'backrooms_dead') {
+      this.backroomsDeathTimer -= dt;
+      const face = this.backroomsSession.getMonsterFaceTarget();
+      this.camera.position.lerp(
+        _v1.set(
+          face.x + Math.sin(performance.now() * 0.03) * 0.14,
+          face.y - 0.18 + Math.cos(performance.now() * 0.04) * 0.1,
+          face.z + 0.85
+        ),
+        Math.min(1, dt * 14)
+      );
+      this.camera.lookAt(face);
+      if (this.backroomsDeathTimer <= 0) {
+        this.finishBackroomsDeath();
+      }
+      return;
+    }
+
+    this.backroomsSurvivedSec += dt;
+    this.fpsIdleClock += dt;
+    const { dirX, dirZ, strafe, moving, sprinting } = this.getMovementAxesInput(dt, 1.62);
+    const speed = sprinting ? 9.1 : 6.1;
+
+    this.fpsPos.x += dirX * speed * dt;
+    this.fpsPos.z += dirZ * speed * dt;
+    this.backroomsSession.resolveWallCollision(this.fpsPos, 0.42);
+
+    if (!this.fpsOnGround) {
+      this.fpsVelY -= 16 * dt;
+      this.fpsPos.y += this.fpsVelY * dt;
+      if (this.fpsPos.y <= 0) {
+        this.fpsPos.y = 0;
+        this.fpsVelY = 0;
+        this.fpsOnGround = true;
+      }
+    }
+
+    const targetFov = sprinting ? 74.5 : 68;
+    if (Math.abs(this.fpsCurrentFov - targetFov) > 0.05) {
+      this.fpsCurrentFov = THREE.MathUtils.damp(this.fpsCurrentFov, targetFov, 10, dt);
+      this.camera.fov = this.fpsCurrentFov;
+      this.camera.updateProjectionMatrix();
+    }
+    this.fpsStrafeTilt = THREE.MathUtils.damp(this.fpsStrafeTilt, -strafe * 0.025, 10, dt);
+
+    if (moving && this.fpsOnGround) {
+      this.fpsWalkClock += dt * (sprinting ? 14 : 9.5);
+    }
+    const bobY = moving && this.fpsOnGround ? Math.sin(this.fpsWalkClock) * 0.065 : 0;
+    const bobX = moving && this.fpsOnGround ? Math.cos(this.fpsWalkClock * 0.5) * 0.045 : 0;
+
+    // Realistic handheld flashlight sway + subtle horror flicker when monster nears
+    this.backroomsFlashTarget.position.set(
+      bobX * 1.8 + Math.sin(this.fpsIdleClock * 1.9) * 0.08,
+      -0.02 + bobY * 1.4 + Math.cos(this.fpsIdleClock * 2.5) * 0.05,
+      -8
+    );
+
+    this.camera.position.set(this.fpsPos.x, 1.62 + this.fpsPos.y + bobY, this.fpsPos.z);
+    this.camera.rotation.order = 'YXZ';
+    this.camera.rotation.set(this.fpsPitch, this.fpsYaw, this.fpsStrafeTilt);
+
+    const status = this.backroomsSession.update(
+      dt,
+      this.fpsPos,
+      this.backroomsSurvivedSec,
+      (prox) => soundEngine.playMonsterFootstep(prox)
+    );
+    this.backroomsMonsterDist = status.monsterDist;
+
+    // Tense heartbeat screen shake as monster approaches
+    if (status.monsterDist < 9) {
+      const fear = (1 - status.monsterDist / 9) * 0.08;
+      this.camera.position.x += (Math.random() - 0.5) * fear;
+      this.camera.position.y += (Math.random() - 0.5) * fear;
+    }
+
+    if (status.caughtPlayer) {
+      this.playMode = 'backrooms_dead';
+      this.backroomsDeathTimer = 2.6;
+      soundEngine.playMonsterJumpscare();
+      this.emitHudState(true);
+    }
+  }
+
+  private cleanupBackroomsToCity() {
+    soundEngine.stopBackroomsHum();
+    this.backroomsFlashlight.visible = false;
+    this.backroomsFlashlight.intensity = 0;
+
+    if (this.backroomsSession) {
+      this.scene.remove(this.backroomsSession.group);
+      this.backroomsSession.dispose();
+      this.backroomsSession = null;
+    }
+
+    if (this.builtCity) this.builtCity.cityGroup.visible = true;
+    if (this.creatureManager) this.creatureManager.group.visible = true;
+    this.fxGroup.visible = true;
+    this.applyAtmosphere();
+
+    this.playMode = 'destruction';
+    this.fpsDragLooking = false;
+    this.joystickVec.set(0, 0);
+    if (document.pointerLockElement === this.renderer.domElement) {
+      document.exitPointerLock?.();
+    }
+
+    this.camera.near = 0.5;
+    this.camera.fov = 48;
+    this.camera.updateProjectionMatrix();
+    this.controls.enabled = true;
+    this.setInteractionMode(this.interactionMode);
+    this.setCameraPreset('aerial');
+    this.emitHudState(true);
+  }
+
+  private emitHudState(force = false) {
+    if (!this.callbacks.onPlayModeChange) return;
+    const now = performance.now();
+    if (!force && this.playMode === 'destruction' && now - this.lastHudEmitMs < 500) return;
+    if (!force && now - this.lastHudEmitMs < 90) return;
+    this.lastHudEmitMs = now;
+
+    this.callbacks.onPlayModeChange({
+      playMode: this.playMode,
+      fpsWeapon: this.fpsWeapon,
+      fpsAiming: this.fpsAiming,
+      fpsScopeZoom: this.fpsAiming ? (this.isSniperClassWeapon() ? this.fpsScopeZoom : 1.5) : 1,
+      fpsRangeMeters: this.fpsAiming && this.isSniperClassWeapon() ? this.fpsRangeMeters : null,
+      zombieCount: this.builtCity?.pedestrianSystem?.getZombieCount() ?? 0,
+      gtaHits: this.gtaHits,
+      stamina: Math.round(this.fpsStamina),
+      monsterDistance: Number(this.backroomsMonsterDist.toFixed(1)),
+      backroomsSurvivedSec: Number(this.backroomsSurvivedSec.toFixed(1)),
+      crashFlash: this.crashFlashTimer > 0,
+    });
   }
 
   private updateCamera(dt: number) {
@@ -2275,7 +4306,23 @@ export class CityDestructionEngine {
         this.projectiles.splice(i, 1);
         soundEngine.playImpact(p.weapon);
 
-        if (p.kind === 'missile') {
+        if (p.kind === 'grenade_40mm') {
+          soundEngine.playGtaRpgExplosion();
+          this.applyExplosionDamage(impactPoint, 8.6, 215, 28, '#f97316', true);
+          this.spawnFlashCore(impactPoint, 4.8, '#ffedd5', 0.22);
+          this.spawnParticles(impactPoint, 20, 0xf97316, 14, 1.8);
+          if (impactPoint.y < 2.2) this.addScorchCrater(impactPoint, 5.6);
+          this.shakeIntensity = Math.max(this.shakeIntensity, 1.25);
+          this.gtaHits += 1;
+        } else if (p.kind === 'rpg_rocket') {
+          soundEngine.playGtaRpgExplosion();
+          this.applyExplosionDamage(impactPoint, 11.5, 290, 34, '#f97316', true);
+          this.spawnFlashCore(impactPoint, 6.2, '#fff7ed', 0.24);
+          this.spawnParticles(impactPoint, 24, 0xfb923c, 16, 2.0);
+          if (impactPoint.y < 2.2) this.addScorchCrater(impactPoint, 7.2);
+          this.shakeIntensity = Math.max(this.shakeIntensity, 1.65);
+          this.gtaHits += 2;
+        } else if (p.kind === 'missile') {
           this.applyExplosionDamage(impactPoint, 6.2, 135, 19, '#f97316', true);
           this.spawnFlashCore(impactPoint, 4.5, '#fff7ed', 0.2);
           this.spawnParticles(impactPoint, 16, 0xfb923c, 13, 1.7);
@@ -2362,7 +4409,7 @@ export class CityDestructionEngine {
       } else {
         const scale = THREE.MathUtils.lerp(0.4, f.maxScale, 1 - Math.pow(1 - t, 2));
         f.mesh.scale.setScalar(scale);
-        (f.mesh.material as THREE.MeshBasicMaterial).opacity = Math.pow(1 - t, 1.8);
+        (f.mesh.material as THREE.MeshBasicMaterial).opacity = Math.pow(1 - t, 1.8) * 0.72;
       }
     }
   }
@@ -2578,6 +4625,119 @@ export class CityDestructionEngine {
         ag.ring.geometry.dispose();
         (ag.ring.material as THREE.Material).dispose();
         this.antigravities.splice(i, 1);
+      }
+    }
+  }
+
+  private updateTsunamis(dt: number) {
+    if (!this.builtCity) return;
+    for (let i = this.tsunamis.length - 1; i >= 0; i--) {
+      const ts = this.tsunamis[i];
+      ts.age += dt;
+      if (ts.age >= ts.duration) {
+        this.fxGroup.remove(ts.group);
+        this.tsunamis.splice(i, 1);
+        continue;
+      }
+      const speed = 22;
+      ts.pos.addScaledVector(ts.dir, speed * dt);
+      ts.group.position.copy(ts.pos);
+      const t = ts.age / ts.duration;
+      const heightFade = t > 0.75 ? 1 - (t - 0.75) / 0.25 : 1;
+      ts.group.scale.set(1, Math.max(0.1, heightFade), 1);
+
+      ts.damageTimer -= dt;
+      if (ts.damageTimer <= 0) {
+        ts.damageTimer = 0.14;
+        const hitCenter = new THREE.Vector3(ts.pos.x, 5, ts.pos.z);
+        this.applyExplosionDamage(hitCenter, 15, 130, 30, '#0ea5e9', false);
+        this.spawnParticles(hitCenter, 8, 0xbae6fd, 13, 2.2);
+      }
+    }
+  }
+
+  private updateAcidClouds(dt: number) {
+    if (!this.builtCity) return;
+    for (let i = this.acidClouds.length - 1; i >= 0; i--) {
+      const ac = this.acidClouds[i];
+      ac.age += dt;
+      if (ac.age >= ac.duration) {
+        this.fxGroup.remove(ac.group);
+        this.acidClouds.splice(i, 1);
+        continue;
+      }
+      ac.group.rotation.y += dt * 0.45;
+      ac.tickTimer -= dt;
+      if (ac.tickTimer <= 0) {
+        ac.tickTimer = 0.24;
+        for (let d = 0; d < 4; d++) {
+          const rx = ac.pos.x + (Math.random() - 0.5) * ac.radius * 1.4;
+          const rz = ac.pos.z + (Math.random() - 0.5) * ac.radius * 1.4;
+          this.spawnParticles(new THREE.Vector3(rx, 24, rz), 1, 0x84cc16, 14, 1.1);
+        }
+        const newlyInfected = this.builtCity.pedestrianSystem?.infectNear(ac.pos, ac.radius * 1.1, () => {}) ?? 0;
+        if (newlyInfected > 0) this.emitHudState(true);
+
+        for (const b of this.builtCity.buildings) {
+          if (b.destroyed) continue;
+          const dx = b.center.x - ac.pos.x;
+          const dz = b.center.z - ac.pos.z;
+          if (dx * dx + dz * dz <= ac.radius * ac.radius) {
+            for (const seg of b.segments) {
+              if (!seg.destroyed && !seg.infected) {
+                this.infectSegment(seg, 0.42 + Math.random() * 0.15);
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private updateHyperDrills(dt: number) {
+    if (!this.builtCity) return;
+    for (let i = this.hyperDrills.length - 1; i >= 0; i--) {
+      const hd = this.hyperDrills[i];
+      hd.age += dt;
+      const t = hd.age / hd.duration;
+      if (t >= 1) {
+        this.fxGroup.remove(hd.group);
+        this.hyperDrills.splice(i, 1);
+        continue;
+      }
+      hd.group.rotation.y += dt * 22;
+      const lift = t < 0.45 ? THREE.MathUtils.lerp(-22, 4, t / 0.45) : THREE.MathUtils.lerp(4, -22, (t - 0.45) / 0.55);
+      hd.group.position.y = lift;
+      if (!hd.hitDone && t >= 0.38) {
+        hd.hitDone = true;
+        this.applyExplosionDamage(new THREE.Vector3(hd.pos.x, 8, hd.pos.z), 13.5, 340, 36, '#f59e0b', true);
+        this.spawnParticles(hd.pos, 28, 0xf59e0b, 19, 2.2);
+        this.addScorchCrater(hd.pos, 8.5);
+        soundEngine.playImpact('hyper_drill');
+      }
+    }
+  }
+
+  private updateNapalmPools(dt: number) {
+    if (!this.builtCity) return;
+    for (let i = this.napalmPools.length - 1; i >= 0; i--) {
+      const np = this.napalmPools[i];
+      np.age += dt;
+      const t = np.age / np.duration;
+      if (t >= 1) {
+        this.fxGroup.remove(np.mesh);
+        np.mesh.geometry.dispose();
+        (np.mesh.material as THREE.Material).dispose();
+        this.napalmPools.splice(i, 1);
+        continue;
+      }
+      (np.mesh.material as THREE.MeshBasicMaterial).opacity = 0.62 * (1 - t);
+      np.burnTimer -= dt;
+      if (np.burnTimer <= 0) {
+        np.burnTimer = 0.28;
+        this.spawnParticles(np.pos, 2, Math.random() > 0.4 ? 0xf97316 : 0xef4444, 6.5, 1.5);
+        this.applyExplosionDamage(np.pos, np.radius, 65, 6, '#dc2626', false);
       }
     }
   }
@@ -3040,15 +5200,31 @@ export class CityDestructionEngine {
     clearTimeout(this.frameId);
 
     const canvas = this.renderer.domElement;
-    canvas.removeEventListener('pointermove', this.onPointerMove);
+    window.removeEventListener('pointermove', this.onPointerMove);
     canvas.removeEventListener('pointerdown', this.onPointerDown);
     window.removeEventListener('pointerup', this.onPointerUp);
     window.removeEventListener('blur', this.onPointerUp);
+    canvas.removeEventListener('wheel', this.onCanvasWheel);
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('resize', this.onResize);
     canvas.removeEventListener('webglcontextlost', this.onContextLost);
-    canvas.removeEventListener('contextmenu', this.onContextMenu);
+    window.removeEventListener('contextmenu', this.onContextMenu);
+
+    soundEngine.stopBackroomsHum();
+    if (this.backroomsSession) {
+      this.scene.remove(this.backroomsSession.group);
+      this.backroomsSession.dispose();
+      this.backroomsSession = null;
+    }
 
     this.clearCurrentCity();
+    this.fpsWeaponDispose?.();
+    this.fpsWeaponDispose = null;
+    this.daySkyTex?.dispose();
+    this.nightSkyTex?.dispose();
+    this.skyDome?.geometry.dispose();
+    this.skyDomeMat?.dispose();
     this.debrisInstanced.geometry.dispose();
     (this.debrisInstanced.material as THREE.Material).dispose();
     this.particleInstanced.geometry.dispose();

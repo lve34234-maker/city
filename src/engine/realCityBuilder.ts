@@ -7,6 +7,7 @@ import { isInsideKoreaLatLng, RealWorldGeoData } from './realWorldLoader';
 import { DestructibleBuilding, DestructibleSegment, PedestrianAgent, TrafficCar } from './types';
 import { createVehicleRigFactory } from './vehicles';
 import { createPedestrianCrowd } from './pedestrians';
+import { buildPerimeterMountainRange } from './mountains';
 
 function createSeededRandom(seedStr: string) {
   let h = 2166136261 >>> 0;
@@ -162,14 +163,14 @@ export function buildRealCityScene(
     cityGroup.add(parkMesh);
   }
 
-  // 3. Real Lakes, Rivers & Waterways
+  // 3. Real Lakes, Rivers & Waterways (softened reflection glare)
   const waterMat = trackMat(
     new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color(isNight ? '#0a2138' : '#135b87'),
-      roughness: 0.12,
-      metalness: 0.36,
-      clearcoat: 0.94,
-      clearcoatRoughness: 0.08,
+      color: new THREE.Color(isNight ? '#0a2138' : '#155e8a'),
+      roughness: 0.32,
+      metalness: 0.24,
+      clearcoat: 0.36,
+      clearcoatRoughness: 0.28,
     })
   );
 
@@ -325,29 +326,20 @@ export function buildRealCityScene(
     }
   }
 
-  // 5. Perimeter Distant Korean Mountain Silhouette Ring
-  const mountainMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: new THREE.Color(isNight ? '#141d26' : '#2a4134'),
-      roughness: 0.94,
-      metalness: 0.02,
-      flatShading: true,
-    })
-  );
-  for (let i = 0; i < 18; i++) {
-    const angle = (i / 18) * Math.PI * 2 + rand() * 0.22;
-    const dist = 138 + rand() * 34;
-    const mx = Math.cos(angle) * dist;
-    const mz = Math.sin(angle) * dist;
-    const mRadius = 15 + rand() * 12;
-    const mHeight = 12 + rand() * 14;
-    const mGeo = trackGeo(new THREE.ConeGeometry(mRadius, mHeight, 7));
-    const mMesh = new THREE.Mesh(mGeo, mountainMat);
-    mMesh.position.set(mx, mHeight / 2 - 0.5, mz);
-    mMesh.rotation.y = rand() * Math.PI;
-    mMesh.receiveShadow = true;
-    cityGroup.add(mMesh);
-  }
+  // 5. High-Detail Sculpted Korean Granite Mountain Range Ring
+  const mountainRange = buildPerimeterMountainRange({
+    terrain: city.terrain,
+    waterDirection: city.waterDirection,
+    innerDist: 108,
+    outerDist: 215,
+    maxHeight: city.terrain === 'basin' ? 38 : 28,
+    isNight,
+    isSoftwareGl,
+    rand,
+    trackGeo,
+    trackMat,
+  });
+  cityGroup.add(mountainRange);
 
   // 6. Real-Coordinate Hero Korean Landmarks (placed accurately if within loaded bounds)
   const landmarkClearZones: Array<{ x: number; z: number; r: number }> = [];
@@ -691,44 +683,58 @@ export function buildRealCityScene(
     bSegs.forEach((seg) => segments.push(seg));
   }
 
-  // 8. Real Trees (Park + Street Tree nodes)
+  // 8. Real Trees (Multi-Lobe Lush Park + Street Tree nodes)
   if (geoData.treePoints.length > 0) {
-    const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.14, 0.2, 0.9, 6));
-    const trunkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x5c4033, roughness: 0.9 }));
-    const crownGeo = trackGeo(new THREE.DodecahedronGeometry(0.75, 0));
-    const crownMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82 }));
+    const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.11, 0.19, 1.05, 7));
+    const trunkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x5c3d2e, roughness: 0.9 }));
+    const crownGeo = trackGeo(new THREE.IcosahedronGeometry(0.7, 1));
+    const crownTopGeo = trackGeo(new THREE.IcosahedronGeometry(0.5, 1));
+    const crownMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.84, metalness: 0.02 }));
 
     const trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, geoData.treePoints.length);
     const crownMesh = new THREE.InstancedMesh(crownGeo, crownMat, geoData.treePoints.length);
+    const crownTopMesh = new THREE.InstancedMesh(crownTopGeo, crownMat, geoData.treePoints.length);
     crownMesh.castShadow = !isSoftwareGl;
+    crownTopMesh.castShadow = !isSoftwareGl;
 
     const dummy = new THREE.Object3D();
     const color = new THREE.Color();
 
     geoData.treePoints.forEach(([tx, tz], idx) => {
       const s = 0.78 + rand() * 0.42;
-      dummy.position.set(tx, 0.45 * s, tz);
+      const yaw = rand() * Math.PI * 2;
+      dummy.position.set(tx, 0.52 * s, tz);
       dummy.scale.setScalar(s);
-      dummy.rotation.set(0, rand() * Math.PI, 0);
+      dummy.rotation.set(0, yaw, 0);
       dummy.updateMatrix();
       trunkMesh.setMatrixAt(idx, dummy.matrix);
 
-      dummy.position.set(tx, 1.22 * s, tz);
-      dummy.scale.set(s, s * 1.15, s);
+      dummy.position.set(tx, 1.24 * s, tz);
+      dummy.scale.set(s * 1.05, s * 0.94, s * 1.05);
       dummy.updateMatrix();
       crownMesh.setMatrixAt(idx, dummy.matrix);
 
+      dummy.position.set(tx + Math.cos(yaw) * 0.16 * s, 1.75 * s, tz + Math.sin(yaw) * 0.16 * s);
+      dummy.scale.set(s * 0.94, s * 1.04, s * 0.94);
+      dummy.updateMatrix();
+      crownTopMesh.setMatrixAt(idx, dummy.matrix);
+
+      const shade = isNight ? 0.45 : 0.92;
       const g = 0.3 + rand() * 0.22;
-      color.setRGB(0.14 + rand() * 0.08, g + 0.16, 0.14 + rand() * 0.06);
+      color.setRGB((0.14 + rand() * 0.07) * shade, (g + 0.16) * shade, (0.13 + rand() * 0.06) * shade);
       crownMesh.setColorAt(idx, color);
+      crownTopMesh.setColorAt(idx, color.clone().multiplyScalar(1.12));
     });
 
     trunkMesh.instanceMatrix.needsUpdate = true;
     crownMesh.instanceMatrix.needsUpdate = true;
+    crownTopMesh.instanceMatrix.needsUpdate = true;
     if (crownMesh.instanceColor) crownMesh.instanceColor.needsUpdate = true;
+    if (crownTopMesh.instanceColor) crownTopMesh.instanceColor.needsUpdate = true;
     trunkMesh.computeBoundingSphere();
     crownMesh.computeBoundingSphere();
-    cityGroup.add(trunkMesh, crownMesh);
+    crownTopMesh.computeBoundingSphere();
+    cityGroup.add(trunkMesh, crownMesh, crownTopMesh);
   }
 
   // 9. Detailed Multi-Part PBR Traffic Cars driving along Real-World Curving Streets

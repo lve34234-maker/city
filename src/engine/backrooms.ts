@@ -1,0 +1,852 @@
+import * as THREE from 'three';
+
+const GRID_SIZE = 11;
+const CELL_SIZE = 5.2;
+const WALL_HEIGHT = 3.85;
+const HALF_WORLD = GRID_SIZE * CELL_SIZE * 0.5;
+
+// 1 = Wall, 0 = Walkable Backrooms corridor / pillar hall
+const BACKROOMS_LAYOUT: number[][] = [
+  [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+  [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1],
+  [1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1],
+  [1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1],
+  [1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1],
+  [1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 1],
+  [1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1],
+  [1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1],
+  [1, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1],
+  [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1],
+  [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+];
+
+function createBackroomsWallpaperTextures(anisotropy: number): {
+  map: THREE.CanvasTexture;
+  bumpMap: THREE.CanvasTexture;
+} {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 512;
+  const ctx = canvas.getContext('2d')!;
+
+  const bumpCanvas = document.createElement('canvas');
+  bumpCanvas.width = 512;
+  bumpCanvas.height = 512;
+  const bctx = bumpCanvas.getContext('2d')!;
+
+  // Damp mustard-yellow Level 0 wallpaper
+  ctx.fillStyle = '#cfbe65';
+  ctx.fillRect(0, 0, 512, 512);
+  bctx.fillStyle = '#808080';
+  bctx.fillRect(0, 0, 512, 512);
+
+  // Classic Backrooms ribbed chevron / arrow-diamond stripe motif
+  for (let x = 0; x < 512; x += 48) {
+    ctx.fillStyle = 'rgba(148, 130, 52, 0.34)';
+    ctx.fillRect(x, 0, 14, 480);
+    bctx.fillStyle = '#9a9a9a';
+    bctx.fillRect(x, 0, 14, 480);
+
+    // Subtle wallpaper vertical seam line
+    ctx.fillStyle = 'rgba(72, 60, 22, 0.28)';
+    ctx.fillRect(x + 46, 0, 2, 480);
+    bctx.fillStyle = '#555555';
+    bctx.fillRect(x + 46, 0, 2, 480);
+
+    ctx.fillStyle = 'rgba(122, 106, 38, 0.25)';
+    ctx.strokeStyle = 'rgba(116, 99, 34, 0.22)';
+    ctx.lineWidth = 2;
+    for (let y = 24; y < 465; y += 52) {
+      // Dotted arrow diamond
+      ctx.beginPath();
+      ctx.moveTo(x + 31, y - 14);
+      ctx.lineTo(x + 40, y);
+      ctx.lineTo(x + 31, y + 14);
+      ctx.lineTo(x + 22, y);
+      ctx.closePath();
+      ctx.fill();
+
+      bctx.fillStyle = '#a8a8a8';
+      bctx.beginPath();
+      bctx.moveTo(x + 31, y - 14);
+      bctx.lineTo(x + 40, y);
+      bctx.lineTo(x + 31, y + 14);
+      bctx.lineTo(x + 22, y);
+      bctx.closePath();
+      bctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(x + 24, y + 24);
+      ctx.lineTo(x + 31, y + 17);
+      ctx.lineTo(x + 38, y + 24);
+      ctx.stroke();
+    }
+  }
+
+  // Moldy water-damage damp stains along top & bottom edges
+  for (let i = 0; i < 18; i++) {
+    const sx = (i * 73) % 512;
+    const rad = 28 + (i % 4) * 18;
+    const gTop = ctx.createRadialGradient(sx, 14, 2, sx, 14, rad);
+    gTop.addColorStop(0, 'rgba(76, 65, 25, 0.42)');
+    gTop.addColorStop(1, 'rgba(76, 65, 25, 0)');
+    ctx.fillStyle = gTop;
+    ctx.fillRect(sx - rad, 0, rad * 2, rad * 1.4);
+
+    const gBot = ctx.createRadialGradient((sx + 140) % 512, 468, 4, (sx + 140) % 512, 468, rad * 1.3);
+    gBot.addColorStop(0, 'rgba(54, 45, 16, 0.56)');
+    gBot.addColorStop(1, 'rgba(54, 45, 16, 0)');
+    ctx.fillStyle = gBot;
+    ctx.fillRect(((sx + 140) % 512) - rad * 1.3, 468 - rad * 1.3, rad * 2.6, rad * 1.6);
+  }
+
+  // Fine plaster noise
+  for (let i = 0; i < 2400; i++) {
+    const px = Math.abs((Math.sin(i * 19.31) * 43758.5) % 1) * 512;
+    const py = Math.abs((Math.sin(i * 41.73) * 19341.2) % 1) * 480;
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(0,0,0,0.035)' : 'rgba(255,255,255,0.03)';
+    ctx.fillRect(px, py, 2, 2);
+  }
+
+  // Dark walnut wooden baseboard molding
+  ctx.fillStyle = '#3f3119';
+  ctx.fillRect(0, 476, 512, 36);
+  ctx.fillStyle = '#5c4827';
+  ctx.fillRect(0, 476, 512, 5);
+  bctx.fillStyle = '#d4d4d4';
+  bctx.fillRect(0, 476, 512, 36);
+
+  const map = new THREE.CanvasTexture(canvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = THREE.RepeatWrapping;
+  map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(1.5, 1);
+  map.anisotropy = anisotropy;
+
+  const bumpMap = new THREE.CanvasTexture(bumpCanvas);
+  bumpMap.wrapS = THREE.RepeatWrapping;
+  bumpMap.wrapT = THREE.RepeatWrapping;
+  bumpMap.repeat.set(1.5, 1);
+  bumpMap.anisotropy = anisotropy;
+
+  return { map, bumpMap };
+}
+
+function createBackroomsCarpetTextures(anisotropy: number): {
+  map: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+} {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 512;
+  const ctx = canvas.getContext('2d')!;
+
+  const roughCanvas = document.createElement('canvas');
+  roughCanvas.width = 512;
+  roughCanvas.height = 512;
+  const rctx = roughCanvas.getContext('2d')!;
+
+  ctx.fillStyle = '#97844d';
+  ctx.fillRect(0, 0, 512, 512);
+  rctx.fillStyle = '#e8e8e8'; // dry matte carpet baseline
+  rctx.fillRect(0, 0, 512, 512);
+
+  // Dense industrial loop-pile fibers
+  for (let i = 0; i < 6500; i++) {
+    const x = Math.abs((Math.sin(i * 12.9898) * 43758.5453) % 1) * 512;
+    const y = Math.abs((Math.sin(i * 78.233) * 23421.631) % 1) * 512;
+    ctx.fillStyle =
+      i % 4 === 0
+        ? 'rgba(58, 48, 20, 0.34)'
+        : i % 2 === 0
+          ? 'rgba(182, 165, 102, 0.25)'
+          : 'rgba(122, 106, 56, 0.22)';
+    ctx.fillRect(x, y, 4, 2);
+  }
+
+  // Damp waterlogged patches (darker color + glossier roughness so flashlight reflects!)
+  const puddles = [
+    [130, 180, 74],
+    [360, 120, 58],
+    [280, 380, 88],
+    [430, 410, 50],
+  ];
+  puddles.forEach(([px, py, pr]) => {
+    const g = ctx.createRadialGradient(px, py, 8, px, py, pr);
+    g.addColorStop(0, 'rgba(54, 44, 18, 0.44)');
+    g.addColorStop(1, 'rgba(54, 44, 18, 0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(px, py, pr, 0, Math.PI * 2);
+    ctx.fill();
+
+    const rg = rctx.createRadialGradient(px, py, 6, px, py, pr);
+    rg.addColorStop(0, 'rgba(65, 65, 65, 0.85)');
+    rg.addColorStop(1, 'rgba(232, 232, 232, 0)');
+    rctx.fillStyle = rg;
+    rctx.beginPath();
+    rctx.arc(px, py, pr, 0, Math.PI * 2);
+    rctx.fill();
+  });
+
+  const map = new THREE.CanvasTexture(canvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = THREE.RepeatWrapping;
+  map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(14, 14);
+  map.anisotropy = anisotropy;
+
+  const roughnessMap = new THREE.CanvasTexture(roughCanvas);
+  roughnessMap.wrapS = THREE.RepeatWrapping;
+  roughnessMap.wrapT = THREE.RepeatWrapping;
+  roughnessMap.repeat.set(14, 14);
+  roughnessMap.anisotropy = anisotropy;
+
+  return { map, roughnessMap };
+}
+
+function createCeilingTileTexture(anisotropy: number): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 512;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#c8bf92';
+  ctx.fillRect(0, 0, 512, 512);
+
+  // Acoustic pinholes
+  ctx.fillStyle = 'rgba(72, 66, 42, 0.25)';
+  for (let i = 0; i < 3200; i++) {
+    const px = Math.abs((Math.sin(i * 33.17) * 9124.7) % 1) * 512;
+    const py = Math.abs((Math.sin(i * 91.53) * 4412.3) % 1) * 512;
+    ctx.fillRect(px, py, 2, 2);
+  }
+
+  // Water leak rings on random ceiling tiles
+  const g = ctx.createRadialGradient(190, 310, 12, 190, 310, 75);
+  g.addColorStop(0, 'rgba(90, 74, 34, 0.35)');
+  g.addColorStop(1, 'rgba(90, 74, 34, 0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(110, 230, 160, 160);
+
+  // Drop-ceiling metal T-bar grid
+  ctx.strokeStyle = '#7c7450';
+  ctx.lineWidth = 6;
+  for (let x = 0; x <= 512; x += 128) {
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, 512);
+    ctx.stroke();
+  }
+  for (let y = 0; y <= 512; y += 256) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(512, y);
+    ctx.stroke();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(16, 16);
+  tex.anisotropy = anisotropy;
+  return tex;
+}
+
+interface MonsterRig {
+  root: THREE.Group;
+  torso: THREE.Group;
+  head: THREE.Group;
+  armL: THREE.Group;
+  armR: THREE.Group;
+  legL: THREE.Group;
+  legR: THREE.Group;
+  tendrils: THREE.Mesh[];
+  heartCore: THREE.Mesh;
+  auraLight: THREE.PointLight;
+}
+
+function createBackroomsMonsterRig(
+  trackGeo: <T extends THREE.BufferGeometry>(g: T) => T,
+  trackMat: <T extends THREE.Material>(m: T) => T
+): MonsterRig {
+  const root = new THREE.Group();
+
+  const bodyMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x09080b,
+      roughness: 0.56,
+      metalness: 0.24,
+    })
+  );
+  const skullMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x1c1714,
+      roughness: 0.48,
+      metalness: 0.16,
+    })
+  );
+  const eyeMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xfef08a,
+    })
+  );
+  const coreMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xdc2626,
+    })
+  );
+  const mouthMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0x020202,
+    })
+  );
+
+  const torso = new THREE.Group();
+  torso.position.y = 1.56;
+  root.add(torso);
+
+  // Gaunt twisted black spine & exposed sternum + pulsing crimson heart core
+  const spine = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.115, 0.088, 1.26, 9)), bodyMat);
+  spine.position.y = 0.5;
+  torso.add(spine);
+
+  const heartCore = new THREE.Mesh(trackGeo(new THREE.OctahedronGeometry(0.12, 1)), coreMat);
+  heartCore.position.set(0, 0.64, 0.05);
+  torso.add(heartCore);
+
+  for (let r = 0; r < 5; r++) {
+    const rib = new THREE.Mesh(
+      trackGeo(new THREE.TorusGeometry(0.25 - r * 0.022, 0.032, 6, 14)),
+      bodyMat
+    );
+    rib.rotation.x = Math.PI / 2;
+    rib.scale.set(1.18, 0.72, 1);
+    rib.position.set(0, 0.24 + r * 0.18, 0.04);
+    torso.add(rib);
+  }
+
+  // Shoulder spikes / crooked scapula silhouette
+  [-1, 1].forEach((side) => {
+    const blade = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(0.08, 0.45, 5)), bodyMat);
+    blade.position.set(side * 0.28, 1.05, -0.04);
+    blade.rotation.z = -side * 0.62;
+    blade.rotation.x = -0.25;
+    torso.add(blade);
+  });
+
+  // Towering elongated skull + gaping screaming jaw + horned crown
+  const head = new THREE.Group();
+  head.position.set(0, 1.24, 0.14);
+  torso.add(head);
+
+  const cranium = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.24, 14, 10)), skullMat);
+  cranium.scale.set(0.8, 1.38, 0.96);
+  head.add(cranium);
+
+  const jaw = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.2, 0.34, 0.24)), mouthMat);
+  jaw.position.set(0, -0.2, 0.12);
+  head.add(jaw);
+
+  // Sharp jagged teeth around void maw
+  const toothGeo = trackGeo(new THREE.ConeGeometry(0.016, 0.075, 4));
+  [-0.06, -0.02, 0.02, 0.06].forEach((tx) => {
+    const tTop = new THREE.Mesh(toothGeo, skullMat);
+    tTop.position.set(tx, -0.07, 0.23);
+    tTop.rotation.x = Math.PI;
+    head.add(tTop);
+  });
+
+  // Twisted head horns
+  [-1, 1].forEach((side) => {
+    const horn = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(0.045, 0.42, 6)), bodyMat);
+    horn.position.set(side * 0.14, 0.32, -0.02);
+    horn.rotation.z = -side * 0.36;
+    horn.rotation.x = -0.22;
+    head.add(horn);
+  });
+
+  const eyeGeo = trackGeo(new THREE.SphereGeometry(0.038, 8, 8));
+  [-0.082, 0.082].forEach((ex) => {
+    const eye = new THREE.Mesh(eyeGeo, eyeMat);
+    eye.position.set(ex, 0.08, 0.2);
+    head.add(eye);
+  });
+
+  // Wire-like long reaching arms + articulated 4-claw fingers
+  const buildArm = (side: number) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(side * 0.32, 0.98, 0.03);
+    torso.add(pivot);
+
+    const upper = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.044, 0.034, 0.96, 7)), bodyMat);
+    upper.position.y = -0.46;
+    upper.rotation.z = side * 0.12;
+    pivot.add(upper);
+
+    const fore = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.034, 0.024, 1.12, 7)), bodyMat);
+    fore.position.set(side * 0.08, -1.2, 0.36);
+    fore.rotation.x = -0.82;
+    pivot.add(fore);
+
+    const clawGeo = trackGeo(new THREE.ConeGeometry(0.022, 0.36, 5));
+    for (let c = -1.5; c <= 1.5; c += 1) {
+      const claw = new THREE.Mesh(clawGeo, bodyMat);
+      claw.position.set(side * 0.08 + c * 0.042, -1.62, 0.78);
+      claw.rotation.x = Math.PI * 0.72;
+      pivot.add(claw);
+    }
+    return pivot;
+  };
+
+  const armL = buildArm(1);
+  const armR = buildArm(-1);
+
+  // Gangly reverse-jointed legs
+  const buildLeg = (side: number) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(side * 0.17, 1.5, 0);
+    root.add(pivot);
+
+    const thigh = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.058, 0.042, 0.84, 7)), bodyMat);
+    thigh.position.y = -0.4;
+    pivot.add(thigh);
+
+    const shin = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.042, 0.026, 0.82, 7)), bodyMat);
+    shin.position.y = -1.14;
+    pivot.add(shin);
+
+    return pivot;
+  };
+
+  const legL = buildLeg(1);
+  const legR = buildLeg(-1);
+
+  // Twitching back tendrils
+  const tendrils: THREE.Mesh[] = [];
+  const tendrilGeo = trackGeo(new THREE.CylinderGeometry(0.026, 0.006, 1.1, 6));
+  tendrilGeo.translate(0, 0.5, 0);
+  for (let t = 0; t < 6; t++) {
+    const tendril = new THREE.Mesh(tendrilGeo, bodyMat);
+    const side = t % 2 === 0 ? 1 : -1;
+    const tier = Math.floor(t / 2);
+    tendril.position.set(side * (0.1 + tier * 0.11), 0.65 + tier * 0.2, -0.1);
+    tendril.rotation.z = side * (0.42 + tier * 0.24);
+    tendril.rotation.x = -0.34;
+    torso.add(tendril);
+    tendrils.push(tendril);
+  }
+
+  // Eerie crimson aura light so its silhouette bleeds around corners
+  const auraLight = new THREE.PointLight(0xef4444, 3.2, 8.5, 1.6);
+  auraLight.position.set(0, 2.25, 0.3);
+  root.add(auraLight);
+
+  return { root, torso, head, armL, armR, legL, legR, tendrils, heartCore, auraLight };
+}
+
+export interface BackroomsSession {
+  group: THREE.Group;
+  playerSpawn: THREE.Vector3;
+  monsterPos: THREE.Vector3;
+  resolveWallCollision: (pos: THREE.Vector3, radius: number) => void;
+  update: (
+    dt: number,
+    playerPos: THREE.Vector3,
+    survivalTime: number,
+    onFootstep: (proximity01: number) => void
+  ) => { monsterDist: number; caughtPlayer: boolean };
+  getMonsterFaceTarget: () => THREE.Vector3;
+  dispose: () => void;
+}
+
+export function createBackroomsSession(anisotropy: number): BackroomsSession {
+  const group = new THREE.Group();
+  group.name = 'backrooms_level_0';
+
+  const geometries: THREE.BufferGeometry[] = [];
+  const materials: THREE.Material[] = [];
+  const textures: THREE.Texture[] = [];
+
+  const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
+    geometries.push(g);
+    return g;
+  };
+  const trackMat = <T extends THREE.Material>(m: T): T => {
+    materials.push(m);
+    return m;
+  };
+
+  const wallTex = createBackroomsWallpaperTextures(anisotropy);
+  const carpetTex = createBackroomsCarpetTextures(anisotropy);
+  const ceilingTex = createCeilingTileTexture(anisotropy);
+  textures.push(wallTex.map, wallTex.bumpMap, carpetTex.map, carpetTex.roughnessMap, ceilingTex);
+
+  const floorGeo = trackGeo(new THREE.PlaneGeometry(GRID_SIZE * CELL_SIZE, GRID_SIZE * CELL_SIZE));
+  const floorMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: carpetTex.map,
+      roughnessMap: carpetTex.roughnessMap,
+      roughness: 0.92,
+      metalness: 0.04,
+    })
+  );
+  const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+  floorMesh.rotation.x = -Math.PI / 2;
+  floorMesh.receiveShadow = true;
+  group.add(floorMesh);
+
+  const ceilGeo = trackGeo(new THREE.PlaneGeometry(GRID_SIZE * CELL_SIZE, GRID_SIZE * CELL_SIZE));
+  const ceilMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: ceilingTex,
+      roughness: 0.9,
+      metalness: 0.05,
+    })
+  );
+  const ceilMesh = new THREE.Mesh(ceilGeo, ceilMat);
+  ceilMesh.rotation.x = Math.PI / 2;
+  ceilMesh.position.y = WALL_HEIGHT;
+  group.add(ceilMesh);
+
+  const wallMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: wallTex.map,
+      bumpMap: wallTex.bumpMap,
+      bumpScale: 0.035,
+      roughness: 0.84,
+      metalness: 0.03,
+    })
+  );
+
+  const wallCoords: Array<{ cx: number; cz: number }> = [];
+  const openCells: Array<{ gx: number; gz: number; cx: number; cz: number }> = [];
+
+  for (let gz = 0; gz < GRID_SIZE; gz++) {
+    for (let gx = 0; gx < GRID_SIZE; gx++) {
+      const cx = (gx + 0.5) * CELL_SIZE - HALF_WORLD;
+      const cz = (gz + 0.5) * CELL_SIZE - HALF_WORLD;
+      if (BACKROOMS_LAYOUT[gz][gx] === 1) {
+        wallCoords.push({ cx, cz });
+      } else {
+        openCells.push({ gx, gz, cx, cz });
+      }
+    }
+  }
+
+  // Instanced Backrooms Maze Walls
+  const wallGeo = trackGeo(new THREE.BoxGeometry(CELL_SIZE, WALL_HEIGHT, CELL_SIZE));
+  const wallInstanced = new THREE.InstancedMesh(wallGeo, wallMat, Math.max(1, wallCoords.length));
+  const dummy = new THREE.Object3D();
+  wallCoords.forEach((w, idx) => {
+    dummy.position.set(w.cx, WALL_HEIGHT * 0.5, w.cz);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    wallInstanced.setMatrixAt(idx, dummy.matrix);
+  });
+  wallInstanced.instanceMatrix.needsUpdate = true;
+  wallInstanced.computeBoundingSphere();
+  wallInstanced.receiveShadow = true;
+  group.add(wallInstanced);
+
+  // Recessed metallic troffer housings + glowing overhead fluorescent panels
+  const panelCells = openCells.filter((_, idx) => idx % 2 === 0);
+  const trofferGeo = trackGeo(new THREE.BoxGeometry(1.88, 0.08, 1.02));
+  const trofferMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x52524a, roughness: 0.55, metalness: 0.45 })
+  );
+  const trofferInst = new THREE.InstancedMesh(trofferGeo, trofferMat, Math.max(1, panelCells.length));
+
+  const panelGeo = trackGeo(new THREE.PlaneGeometry(1.7, 0.84));
+  panelGeo.rotateX(Math.PI / 2);
+  const panelMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xfef9c3,
+    })
+  );
+  const panelInst = new THREE.InstancedMesh(panelGeo, panelMat, Math.max(1, panelCells.length));
+
+  panelCells.forEach((c, idx) => {
+    dummy.position.set(c.cx, WALL_HEIGHT - 0.015, c.cz);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    trofferInst.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(c.cx, WALL_HEIGHT - 0.06, c.cz);
+    dummy.updateMatrix();
+    panelInst.setMatrixAt(idx, dummy.matrix);
+  });
+  trofferInst.instanceMatrix.needsUpdate = true;
+  panelInst.instanceMatrix.needsUpdate = true;
+  trofferInst.computeBoundingSphere();
+  panelInst.computeBoundingSphere();
+  group.add(trofferInst, panelInst);
+
+  // Fallen broken acoustic tiles & loose floor debris in select corridors for environmental depth
+  const debrisTileGeo = trackGeo(new THREE.BoxGeometry(0.85, 0.03, 0.68));
+  const debrisTileMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0xb0a67c, roughness: 0.92, metalness: 0.04 })
+  );
+  const fallenCells = openCells.filter((_, idx) => idx % 6 === 2);
+  const fallenInst = new THREE.InstancedMesh(debrisTileGeo, debrisTileMat, Math.max(1, fallenCells.length));
+  fallenCells.forEach((c, idx) => {
+    const ox = Math.sin(idx * 3.1) * 1.1;
+    const oz = Math.cos(idx * 2.4) * 1.1;
+    dummy.position.set(c.cx + ox, 0.02, c.cz + oz);
+    dummy.rotation.set(0.03, idx * 0.9, -0.02);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    fallenInst.setMatrixAt(idx, dummy.matrix);
+  });
+  fallenInst.instanceMatrix.needsUpdate = true;
+  fallenInst.computeBoundingSphere();
+  group.add(fallenInst);
+
+  // Drifting dust / spore particles illuminated inside the dim fluorescent corridors
+  const dustCount = 420;
+  const dustPositions = new Float32Array(dustCount * 3);
+  for (let i = 0; i < dustCount; i++) {
+    dustPositions[i * 3] = (Math.random() - 0.5) * (GRID_SIZE - 2) * CELL_SIZE;
+    dustPositions[i * 3 + 1] = 0.25 + Math.random() * (WALL_HEIGHT - 0.5);
+    dustPositions[i * 3 + 2] = (Math.random() - 0.5) * (GRID_SIZE - 2) * CELL_SIZE;
+  }
+  const dustGeo = trackGeo(new THREE.BufferGeometry());
+  dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPositions, 3));
+  const dustMat = trackMat(
+    new THREE.PointsMaterial({
+      color: 0xfef08a,
+      size: 0.045,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+    })
+  );
+  const dustPoints = new THREE.Points(dustGeo, dustMat);
+  group.add(dustPoints);
+
+  // Mood lighting across Backrooms halls (overhead yellow buzz + eerie flicker)
+  const ambLight = new THREE.AmbientLight(0xd9c97b, 0.48);
+  group.add(ambLight);
+
+  const flickerLights: Array<{ light: THREE.PointLight; phase: number; base: number }> = [];
+  const lightPositions = [
+    [-13, -13],
+    [13, -13],
+    [0, 0],
+    [-13, 13],
+    [13, 13],
+  ];
+  lightPositions.forEach(([lx, lz], idx) => {
+    const ptLight = new THREE.PointLight(0xfef08a, 13.5, 23, 1.45);
+    ptLight.position.set(lx, WALL_HEIGHT - 0.35, lz);
+    group.add(ptLight);
+    flickerLights.push({ light: ptLight, phase: idx * 1.9, base: 13.5 });
+  });
+
+  // Player spawns near corner (gx=1, gz=9); Monster spawns opposite corner (gx=9, gz=1)
+  const cellCenter = (gx: number, gz: number) =>
+    new THREE.Vector3((gx + 0.5) * CELL_SIZE - HALF_WORLD, 0, (gz + 0.5) * CELL_SIZE - HALF_WORLD);
+
+  const playerSpawn = cellCenter(1, 9);
+  const monsterPos = cellCenter(9, 1);
+
+  const monsterRig = createBackroomsMonsterRig(trackGeo, trackMat);
+  monsterRig.root.position.copy(monsterPos);
+  group.add(monsterRig.root);
+
+  const resolveWallCollision = (pos: THREE.Vector3, radius: number) => {
+    const halfCell = CELL_SIZE * 0.5;
+    for (let iter = 0; iter < 2; iter++) {
+      for (const w of wallCoords) {
+        const minX = w.cx - halfCell;
+        const maxX = w.cx + halfCell;
+        const minZ = w.cz - halfCell;
+        const maxZ = w.cz + halfCell;
+
+        const closestX = THREE.MathUtils.clamp(pos.x, minX, maxX);
+        const closestZ = THREE.MathUtils.clamp(pos.z, minZ, maxZ);
+        const dx = pos.x - closestX;
+        const dz = pos.z - closestZ;
+        const distSq = dx * dx + dz * dz;
+
+        if (distSq < radius * radius) {
+          if (distSq > 0.00001) {
+            const dist = Math.sqrt(distSq);
+            const push = radius - dist;
+            pos.x += (dx / dist) * push;
+            pos.z += (dz / dist) * push;
+          } else {
+            pos.x += radius;
+          }
+        }
+      }
+    }
+    pos.x = THREE.MathUtils.clamp(pos.x, -HALF_WORLD + CELL_SIZE, HALF_WORLD - CELL_SIZE);
+    pos.z = THREE.MathUtils.clamp(pos.z, -HALF_WORLD + CELL_SIZE, HALF_WORLD - CELL_SIZE);
+  };
+
+  const toGrid = (worldVal: number) =>
+    THREE.MathUtils.clamp(Math.floor((worldVal + HALF_WORLD) / CELL_SIZE), 1, GRID_SIZE - 2);
+
+  // Shortest-path BFS on 11x11 Backrooms grid so monster navigates around corners cleanly
+  const findNextTarget = (fromPos: THREE.Vector3, toPos: THREE.Vector3): THREE.Vector3 => {
+    const sx = toGrid(fromPos.x);
+    const sz = toGrid(fromPos.z);
+    const tx = toGrid(toPos.x);
+    const tz = toGrid(toPos.z);
+
+    if (sx === tx && sz === tz) {
+      return toPos.clone();
+    }
+
+    const visited = new Uint8Array(GRID_SIZE * GRID_SIZE);
+    const parent = new Int16Array(GRID_SIZE * GRID_SIZE).fill(-1);
+    const queue: number[] = [];
+    const startIdx = sz * GRID_SIZE + sx;
+    const targetIdx = tz * GRID_SIZE + tx;
+    visited[startIdx] = 1;
+    queue.push(startIdx);
+
+    const dirs = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ];
+    let found = false;
+    for (let head = 0; head < queue.length; head++) {
+      const cur = queue[head];
+      if (cur === targetIdx) {
+        found = true;
+        break;
+      }
+      const cx = cur % GRID_SIZE;
+      const cz = Math.floor(cur / GRID_SIZE);
+      for (const [dx, dz] of dirs) {
+        const nx = cx + dx;
+        const nz = cz + dz;
+        if (nx < 0 || nx >= GRID_SIZE || nz < 0 || nz >= GRID_SIZE) continue;
+        if (BACKROOMS_LAYOUT[nz][nx] === 1) continue;
+        const nIdx = nz * GRID_SIZE + nx;
+        if (!visited[nIdx]) {
+          visited[nIdx] = 1;
+          parent[nIdx] = cur;
+          queue.push(nIdx);
+        }
+      }
+    }
+
+    if (!found) return toPos.clone();
+
+    let step = targetIdx;
+    while (parent[step] !== -1 && parent[step] !== startIdx) {
+      step = parent[step];
+    }
+    const nextX = step % GRID_SIZE;
+    const nextZ = Math.floor(step / GRID_SIZE);
+    return cellCenter(nextX, nextZ);
+  };
+
+  let stepTimer = 0;
+  let animClock = 0;
+
+  const update = (
+    dt: number,
+    playerPos: THREE.Vector3,
+    survivalTime: number,
+    onFootstep: (proximity01: number) => void
+  ) => {
+    animClock += dt;
+
+    // Gentle upward float on spore dust
+    const posAttr = dustGeo.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < dustCount; i++) {
+      let y = posAttr.getY(i) + dt * 0.14;
+      if (y > WALL_HEIGHT - 0.25) y = 0.2;
+      posAttr.setY(i, y);
+    }
+    posAttr.needsUpdate = true;
+
+    // Flicker ceiling lights ominously
+    for (let i = 0; i < flickerLights.length; i++) {
+      const fl = flickerLights[i];
+      const buzz = Math.sin(animClock * 38 + fl.phase) * 0.08;
+      const glitch = Math.sin(animClock * 3.7 + fl.phase) > 0.9 ? 0.3 : 1.0;
+      fl.light.intensity = fl.base * (0.92 + buzz) * glitch;
+    }
+
+    // Monster accelerates gradually so the chase escalates until it catches you!
+    const monsterSpeed = Math.min(9.0, 6.0 + survivalTime * 0.16);
+    const waypoint = findNextTarget(monsterPos, playerPos);
+    const dx = waypoint.x - monsterPos.x;
+    const dz = waypoint.z - monsterPos.z;
+    const len = Math.hypot(dx, dz);
+
+    if (len > 0.04) {
+      const vx = (dx / len) * monsterSpeed;
+      const vz = (dz / len) * monsterSpeed;
+      monsterPos.x += vx * dt;
+      monsterPos.z += vz * dt;
+      resolveWallCollision(monsterPos, 0.55);
+
+      const targetYaw = Math.atan2(dx, dz);
+      let diff = targetYaw - monsterRig.root.rotation.y;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      monsterRig.root.rotation.y += diff * Math.min(1, dt * 10);
+    }
+
+    monsterRig.root.position.set(monsterPos.x, 0, monsterPos.z);
+
+    // Creepy twitching stride animation + pulsing crimson heart & aura
+    const stride = animClock * monsterSpeed * 1.95;
+    monsterRig.legL.rotation.x = Math.sin(stride) * 0.74;
+    monsterRig.legR.rotation.x = -Math.sin(stride) * 0.74;
+    monsterRig.armL.rotation.x = -0.68 + Math.sin(stride * 1.1) * 0.34;
+    monsterRig.armR.rotation.x = -0.68 - Math.sin(stride * 1.1) * 0.34;
+    monsterRig.torso.rotation.z = Math.sin(animClock * 9.5) * 0.08;
+    monsterRig.head.rotation.z = Math.sin(animClock * 16) * 0.2;
+    monsterRig.head.rotation.x = 0.14 + Math.cos(animClock * 11) * 0.1;
+    monsterRig.heartCore.scale.setScalar(0.85 + Math.sin(animClock * 12) * 0.25);
+    monsterRig.auraLight.intensity = 2.6 + Math.sin(animClock * 14) * 1.1;
+    monsterRig.tendrils.forEach((t, idx) => {
+      t.rotation.x = -0.32 + Math.sin(animClock * 13 + idx * 1.7) * 0.3;
+    });
+
+    const monsterDist = Math.hypot(playerPos.x - monsterPos.x, playerPos.z - monsterPos.z);
+
+    stepTimer -= dt;
+    if (stepTimer <= 0) {
+      stepTimer = Math.max(0.22, 0.48 - monsterSpeed * 0.025);
+      const proximity01 = Math.max(0, 1 - monsterDist / 26);
+      if (proximity01 > 0.04) {
+        onFootstep(proximity01);
+      }
+    }
+
+    return {
+      monsterDist,
+      caughtPlayer: monsterDist < 1.38,
+    };
+  };
+
+  const getMonsterFaceTarget = () => new THREE.Vector3(monsterPos.x, 2.55, monsterPos.z);
+
+  const dispose = () => {
+    geometries.forEach((g) => g.dispose());
+    materials.forEach((m) => m.dispose());
+    textures.forEach((t) => t.dispose());
+  };
+
+  return {
+    group,
+    playerSpawn,
+    monsterPos,
+    resolveWallCollision,
+    update,
+    getMonsterFaceTarget,
+    dispose,
+  };
+}

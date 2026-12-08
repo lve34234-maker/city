@@ -677,24 +677,40 @@ export function createDialgaRig(isSoftwareGl: boolean): DialgaRig {
   rig.update = (dt, elapsed, ctx) => {
     stateTimer += dt;
     cycleTimer -= dt;
+    const bt = ctx.battleTarget ?? null;
 
     if (rig.state === 'walk' && cycleTimer <= 0) {
       rig.state = 'roar_of_time';
       stateTimer = 0;
       burstTriggered = false;
-      cycleTimer = 10.5;
+      cycleTimer = bt ? 3.8 : 10.5;
     } else if (rig.state === 'idle' && stateTimer > 2.2) {
       rig.state = 'walk';
       stateTimer = 0;
     } else if (rig.state === 'roar' && stateTimer > 2.2) {
       rig.state = 'walk';
       stateTimer = 0;
-    } else if (rig.state === 'roar_of_time' && stateTimer > 3.0) {
+    } else if (rig.state === 'roar_of_time' && stateTimer > (bt ? 2.3 : 3.0)) {
       rig.state = 'walk';
       stateTimer = 0;
     }
 
-    if (rig.state === 'walk') {
+    if (bt) {
+      const dx = bt.x - root.position.x;
+      const dz = bt.z - root.position.z;
+      const dist = Math.hypot(dx, dz);
+      const targetYaw = Math.atan2(dx, dz);
+      roamAngle = targetYaw;
+      root.rotation.y = THREE.MathUtils.damp(root.rotation.y, targetYaw, 6, dt);
+
+      if (rig.state === 'walk' && dist > 10.5) {
+        const speed = 5.0;
+        root.position.x = THREE.MathUtils.clamp(root.position.x + (dx / dist) * speed * dt, -52, 52);
+        root.position.z = THREE.MathUtils.clamp(root.position.z + (dz / dist) * speed * dt, -52, 52);
+      } else if (rig.state === 'walk' && dist <= 13 && cycleTimer > 1.0) {
+        cycleTimer = Math.min(cycleTimer, 0.7);
+      }
+    } else if (rig.state === 'walk') {
       const speed = 2.6;
       roamAngle += Math.cos(elapsed * 0.31) * 0.35 * dt;
       const nx = root.position.x + Math.sin(roamAngle) * speed * dt;
@@ -724,7 +740,7 @@ export function createDialgaRig(isSoftwareGl: boolean): DialgaRig {
     let headYaw = Math.sin(elapsed * 0.75) * 0.25;
 
     if (rig.state === 'roar' || rig.state === 'roar_of_time') {
-      const p = stateTimer / (rig.state === 'roar_of_time' ? 3.0 : 2.2);
+      const p = stateTimer / (rig.state === 'roar_of_time' ? (bt ? 2.3 : 3.0) : 2.2);
       const arch = Math.sin(p * Math.PI);
       bodyPitch = -0.22 * arch;
       neckPitch = -0.28 * arch;
@@ -745,11 +761,15 @@ export function createDialgaRig(isSoftwareGl: boolean): DialgaRig {
         innerRuneRing.scale.setScalar(1.15 + arch * 0.45);
         outerClockRing.scale.setScalar(1.15 + arch * 0.45);
 
-        if (!burstTriggered && stateTimer > 1.0) {
+        if (!burstTriggered && stateTimer > (bt ? 0.75 : 1.0)) {
           burstTriggered = true;
           const burstOrigin = new THREE.Vector3();
-          chestDiamond.getWorldPosition(burstOrigin);
-          ctx.onAreaDamage?.(burstOrigin, 10.5, 85, 22, '#60a5fa');
+          if (bt) {
+            burstOrigin.set(bt.x, 3.0, bt.z);
+          } else {
+            chestDiamond.getWorldPosition(burstOrigin);
+          }
+          ctx.onAreaDamage?.(burstOrigin, 11.5, 95, 22, '#60a5fa');
           ctx.onStepShake?.(0.45);
         }
       } else {

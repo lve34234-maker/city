@@ -1308,20 +1308,37 @@ export function createEternatusRig(isSoftwareGl: boolean): EternatusRig {
   rig.update = (dt, elapsed, ctx) => {
     stateTimer += dt;
     cycleTimer -= dt;
+    const bt = ctx.battleTarget ?? null;
 
     if (rig.state === 'hover' && cycleTimer <= 0) {
       rig.state = 'special';
       stateTimer = 0;
       beamDamageCooldown = 0;
-      cycleTimer = 10.5;
-    } else if (rig.state === 'special' && stateTimer > 3.6) {
+      cycleTimer = bt ? 4.0 : 10.5;
+    } else if (rig.state === 'special' && stateTimer > (bt ? 2.8 : 3.6)) {
       rig.state = 'hover';
       stateTimer = 0;
     }
 
     const isEmax = rig.form === 'eternamax';
 
-    if (rig.state === 'hover') {
+    if (bt) {
+      const dx = bt.x - root.position.x;
+      const dz = bt.z - root.position.z;
+      const dist = Math.hypot(dx, dz);
+      const targetYaw = Math.atan2(dx, dz);
+      roamAngle = targetYaw;
+      root.rotation.y = THREE.MathUtils.damp(root.rotation.y, targetYaw, 5.2, dt);
+
+      const keepDist = isEmax ? 17.5 : 11.5;
+      if (rig.state === 'hover' && dist > keepDist) {
+        const speed = isEmax ? 4.4 : 5.6;
+        root.position.x = THREE.MathUtils.clamp(root.position.x + (dx / dist) * speed * dt, -52, 52);
+        root.position.z = THREE.MathUtils.clamp(root.position.z + (dz / dist) * speed * dt, -52, 52);
+      } else if (rig.state === 'hover' && dist <= keepDist + 4 && cycleTimer > 1.0) {
+        cycleTimer = Math.min(cycleTimer, 0.7);
+      }
+    } else if (rig.state === 'hover') {
       const speed = isEmax ? 2.1 : 3.4;
       roamAngle += Math.sin(elapsed * 0.29) * 0.35 * dt;
       const nx = root.position.x + Math.sin(roamAngle) * speed * dt;
@@ -1360,9 +1377,10 @@ export function createEternatusRig(isSoftwareGl: boolean): EternatusRig {
     groundVortexMat.opacity = rig.state === 'special' ? 0.78 : 0.38;
 
     if (rig.state === 'special') {
-      const p = stateTimer / 3.6;
-      const isFiring = p >= 0.28 && p <= 0.86;
-      const chargeGlow = p < 0.28 ? p / 0.28 : 1 - (p - 0.28) / 0.72;
+      const dur = bt ? 2.8 : 3.6;
+      const p = stateTimer / dur;
+      const isFiring = p >= 0.24 && p <= 0.88;
+      const chargeGlow = p < 0.24 ? p / 0.24 : 1 - (p - 0.24) / 0.76;
       coreEnergyMat.emissiveIntensity = 2.4 + Math.max(0, chargeGlow) * 5.0;
 
       if (isFiring) {
@@ -1375,9 +1393,14 @@ export function createEternatusRig(isSoftwareGl: boolean): EternatusRig {
         }
         root.worldToLocal(_eOrigin);
 
-        const sweep = Math.sin((p - 0.28) * 9.0) * 6.5;
-        const reachDist = isEmax ? 26 : 16;
-        _eTarget.set(sweep, 0.2, reachDist);
+        if (bt) {
+          _eTmp.set(bt.x, Math.max(2.0, bt.y + 4.0), bt.z);
+          root.worldToLocal(_eTarget.copy(_eTmp));
+        } else {
+          const sweep = Math.sin((p - 0.24) * 9.0) * 6.5;
+          const reachDist = isEmax ? 26 : 16;
+          _eTarget.set(sweep, 0.2, reachDist);
+        }
 
         const len = _eOrigin.distanceTo(_eTarget);
         const beamRadiusScale = (isEmax ? 2.15 : 1.05) + Math.sin(elapsed * 28) * 0.14;
@@ -1398,7 +1421,7 @@ export function createEternatusRig(isSoftwareGl: boolean): EternatusRig {
           ctx.onAreaDamage?.(
             _eTmp,
             isEmax ? 12.5 : 8.5,
-            isEmax ? 160 : 105,
+            isEmax ? 135 : 95,
             isEmax ? 28 : 18,
             '#f43f7e'
           );

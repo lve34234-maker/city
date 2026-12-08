@@ -109,5 +109,9 @@ export interface PedestrianAgent {
   hairColor: number;
   topColor: number;
   pantsColor: number;
+  zombie?: boolean;
+  hp?: number;
+  biteCooldown?: number;
+  wanderAngle?: number;
 }
 

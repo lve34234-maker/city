@@ -1,31 +1,64 @@
-import { Component, ErrorInfo, ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { Component, ErrorInfo, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { APIProvider } from '@vis.gl/react-google-maps';
 import {
+  Check,
+  Eye,
+  Home,
   Map,
   Moon,
   RotateCcw,
+  Settings,
   Sun,
+  Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
+import { auth, googleProvider } from './firebase';
 import { ALL_CITIES, KOREA_CITIES } from './data/koreaCities';
 import { DEFAULT_HOTBAR_IDS, WEAPON_MAP } from './data/weapons';
+import { DEFAULT_FPS_HOTBAR_IDS, FPS_WEAPON_MAP } from './data/fpsWeapons';
 import { CityDestructionEngine } from './engine/CityDestructionEngine';
 import { soundEngine } from './engine/sound';
 import {
   CameraPreset,
   CityDestructionStats,
+  CreatureBattleHudState,
   CreatureId,
+  DestroyedCityEntry,
   EternatusForm,
+  FpsWeaponId,
+  GameSettings,
+  GtaBackroomsHudState,
   InteractionMode,
   KoreaCitySpec,
   WeaponId,
 } from './types/city';
+import { CoopRoomState, RemoteGameAction } from './types/multiplayer';
 import { KoreaGoogleMapModal } from './components/KoreaGoogleMapModal';
 import { ControlDock } from './components/ControlDock';
 import { WeaponInventoryModal } from './components/WeaponInventoryModal';
+import { FpsWeaponInventoryModal } from './components/FpsWeaponInventoryModal';
+import { GtaBackroomsOverlay } from './components/GtaBackroomsOverlay';
+import { LobbyScreen } from './components/LobbyScreen';
+import { SettingsModal } from './components/SettingsModal';
+import { PatchNotesModal } from './components/PatchNotesModal';
+import { MultiplayerModal } from './components/MultiplayerModal';
+import { useMultiplayer } from './hooks/useMultiplayer';
+import {
+  ensureUserProfile,
+  loadGuestDestroyedCities,
+  loadLocalSettings,
+  loadUserDestroyedCities,
+  saveGuestDestroyedCity,
+  saveLocalSettings,
+  updateUserNickname,
+  updateUserSettings,
+  upsertUserDestroyedCity,
+} from './services/userRecords';
 
 const HOTBAR_STORAGE_KEY = 'k_city_hotbar_v1';
+const FPS_HOTBAR_STORAGE_KEY = 'k_city_fps_hotbar_v1';
 
 function loadSavedHotbar(): WeaponId[] {
   try {
@@ -43,6 +76,24 @@ function loadSavedHotbar(): WeaponId[] {
   }
 }
 
+function loadSavedFpsHotbar(): FpsWeaponId[] {
+  try {
+    const raw = localStorage.getItem(FPS_HOTBAR_STORAGE_KEY);
+    if (!raw) return [...DEFAULT_FPS_HOTBAR_IDS];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length !== 6) {
+      return [...DEFAULT_FPS_HOTBAR_IDS];
+    }
+    return parsed.map((id, idx) =>
+      typeof id === 'string' && id in FPS_WEAPON_MAP
+        ? (id as FpsWeaponId)
+        : DEFAULT_FPS_HOTBAR_IDS[idx]
+    );
+  } catch {
+    return [...DEFAULT_FPS_HOTBAR_IDS];
+  }
+}
+
 const INITIAL_STATS: CityDestructionStats = {
   totalSegments: 0,
   destroyedSegments: 0,
@@ -51,6 +102,27 @@ const INITIAL_STATS: CityDestructionStats = {
   destructionPercent: 0,
   estimatedLossTrillionKRW: 0,
   shotsFired: 0,
+};
+
+const INITIAL_HUD_STATE: GtaBackroomsHudState = {
+  playMode: 'destruction',
+  fpsWeapon: 'pistol',
+  fpsAiming: false,
+  fpsScopeZoom: 1,
+  fpsRangeMeters: null,
+  zombieCount: 0,
+  gtaHits: 0,
+  stamina: 100,
+  monsterDistance: 99,
+  backroomsSurvivedSec: 0,
+  crashFlash: false,
+};
+
+const INITIAL_BATTLE_STATE: CreatureBattleHudState = {
+  active: false,
+  fighters: [],
+  winnerId: null,
+  winnerName: null,
 };
 
 const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
@@ -97,12 +169,25 @@ export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<CityDestructionEngine | null>(null);
 
+  const [showLobby, setShowLobby] = useState(true);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [patchNotesOpen, setPatchNotesOpen] = useState(false);
+  const [multiplayerOpen, setMultiplayerOpen] = useState(false);
+  const [settings, setSettings] = useState<GameSettings>(loadLocalSettings);
+
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [userNickname, setUserNickname] = useState('지휘관');
+  const [destroyedRecords, setDestroyedRecords] = useState<DestroyedCityEntry[]>(
+    loadGuestDestroyedCities
+  );
+
   const [currentCity, setCurrentCity] = useState<KoreaCitySpec>(KOREA_CITIES[0]);
   const [hotbarWeapons, setHotbarWeapons] = useState<WeaponId[]>(loadSavedHotbar);
   const [activeWeapon, setActiveWeapon] = useState<WeaponId>(() => loadSavedHotbar()[0]);
   const [interactionMode, setInteractionMode] = useState<InteractionMode>('attack');
   const [isNight, setIsNight] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [summonedCreatures, setSummonedCreatures] = useState<Record<CreatureId, boolean>>({
     godzilla: false,
@@ -113,8 +198,18 @@ export default function App() {
   const [eternatusForm, setEternatusForm] = useState<EternatusForm>('normal');
   const [mapModalOpen, setMapModalOpen] = useState(false);
   const [inventoryOpen, setInventoryOpen] = useState(false);
+  const [fpsHotbarWeapons, setFpsHotbarWeapons] = useState<FpsWeaponId[]>(loadSavedFpsHotbar);
+  const [fpsInventoryOpen, setFpsInventoryOpen] = useState(false);
   const [stats, setStats] = useState<CityDestructionStats>(INITIAL_STATS);
-  const [cityHistory, setCityHistory] = useState<Record<string, number>>({});
+  const [hudState, setHudState] = useState<GtaBackroomsHudState>(INITIAL_HUD_STATE);
+  const [battleState, setBattleState] = useState<CreatureBattleHudState>(INITIAL_BATTLE_STATE);
+  const [cityHistory, setCityHistory] = useState<Record<string, number>>(() => {
+    const initial: Record<string, number> = {};
+    for (const item of loadGuestDestroyedCities()) {
+      initial[item.cityId] = item.destructionPercent;
+    }
+    return initial;
+  });
   const [landmarkNotice, setLandmarkNotice] = useState<string | null>(null);
   const [realWorldStatus, setRealWorldStatus] = useState<{
     loading: boolean;
@@ -123,10 +218,145 @@ export default function App() {
   const [webglError, setWebglError] = useState<string | null>(null);
   const [quotaExceeded, setQuotaExceeded] = useState(false);
 
-  const currentCityIdRef = useRef(currentCity.id);
-  currentCityIdRef.current = currentCity.id;
+  const showLobbyRef = useRef(showLobby);
+  showLobbyRef.current = showLobby;
+
+  const playModeRef = useRef(hudState.playMode);
+  playModeRef.current = hudState.playMode;
+
+  const currentCityRef = useRef(currentCity);
+  currentCityRef.current = currentCity;
+
+  const authUserRef = useRef(authUser);
+  authUserRef.current = authUser;
+
+  const latestStatsRef = useRef(stats);
+  latestStatsRef.current = stats;
 
   const landmarkTimerRef = useRef<number | null>(null);
+  const recordSaveTimerRef = useRef<number | null>(null);
+  const lastSavedStatsRef = useRef<Record<string, { pct: number; shots: number }>>({});
+  const settingsSaveTimerRef = useRef<number | null>(null);
+
+  const onWeaponFiredRef = useRef<(weapon: WeaponId, x: number, y: number, z: number) => void>(
+    () => {}
+  );
+
+  // Sync Tailwind dark class + audio + engine visuals when settings change
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', settings.theme === 'dark');
+    soundEngine.setMuted(settings.soundMuted);
+    soundEngine.setVolume(settings.soundVolume);
+    engineRef.current?.applyVisualSettings({
+      reflectionIntensity: settings.reflectionIntensity,
+      graphicsQuality: settings.graphicsQuality,
+    });
+    saveLocalSettings(settings);
+  }, [settings]);
+
+  // Firebase Auth subscriber & user profile / destroyed city records sync
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setAuthUser(user);
+      if (!user) {
+        setUserNickname('게스트');
+        const guestRecords = loadGuestDestroyedCities();
+        setDestroyedRecords(guestRecords);
+        const hist: Record<string, number> = {};
+        for (const r of guestRecords) hist[r.cityId] = r.destructionPercent;
+        setCityHistory(hist);
+        return;
+      }
+
+      try {
+        const defaultNick =
+          user.displayName?.trim() || user.email?.split('@')[0] || '지휘관';
+        const profile = await ensureUserProfile(user.uid, defaultNick, loadLocalSettings());
+        setUserNickname(profile.nickname);
+        setSettings(profile.settings);
+
+        const records = await loadUserDestroyedCities(user.uid);
+        setDestroyedRecords(records);
+        const hist: Record<string, number> = {};
+        for (const r of records) hist[r.cityId] = r.destructionPercent;
+        setCityHistory(hist);
+      } catch (err) {
+        console.error('Failed to load authenticated profile:', err);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  const persistCurrentDestruction = useCallback((immediate = false) => {
+    const city = currentCityRef.current;
+    const st = latestStatsRef.current;
+    if (st.destructionPercent < 0.5 && st.destroyedBuildings === 0 && st.shotsFired === 0) {
+      return;
+    }
+
+    const entry: DestroyedCityEntry = {
+      cityId: city.id,
+      cityName: city.name,
+      districtName: city.districtName,
+      province: city.province,
+      destructionPercent: Number(st.destructionPercent.toFixed(1)),
+      destroyedBuildings: st.destroyedBuildings,
+      totalBuildings: st.totalBuildings,
+      shotsFired: st.shotsFired,
+      updatedAtMs: Date.now(),
+    };
+
+    const user = authUserRef.current;
+    if (!user) {
+      const next = saveGuestDestroyedCity(entry);
+      setDestroyedRecords(next);
+      return;
+    }
+
+    setDestroyedRecords((prev) => {
+      const idx = prev.findIndex((item) => item.cityId === entry.cityId);
+      const merged: DestroyedCityEntry =
+        idx >= 0
+          ? {
+              ...entry,
+              destructionPercent: Math.max(prev[idx].destructionPercent, entry.destructionPercent),
+              destroyedBuildings: Math.max(prev[idx].destroyedBuildings, entry.destroyedBuildings),
+              shotsFired: Math.max(prev[idx].shotsFired, entry.shotsFired),
+            }
+          : entry;
+      return [merged, ...prev.filter((item) => item.cityId !== entry.cityId)];
+    });
+
+    const prevSaved = lastSavedStatsRef.current[city.id];
+    const deltaPct = prevSaved ? Math.abs(entry.destructionPercent - prevSaved.pct) : 999;
+    const deltaShots = prevSaved ? Math.abs(entry.shotsFired - prevSaved.shots) : 999;
+    if (!immediate && deltaPct < 1.2 && entry.destructionPercent < 99.9 && deltaShots < 10) {
+      return;
+    }
+
+    const writeNow = () => {
+      lastSavedStatsRef.current[city.id] = {
+        pct: entry.destructionPercent,
+        shots: entry.shotsFired,
+      };
+      void upsertUserDestroyedCity(user.uid, entry).catch((err) => {
+        console.error('Failed to persist destroyed city:', err);
+      });
+    };
+
+    if (immediate) {
+      if (recordSaveTimerRef.current) {
+        window.clearTimeout(recordSaveTimerRef.current);
+        recordSaveTimerRef.current = null;
+      }
+      writeNow();
+    } else if (!recordSaveTimerRef.current) {
+      recordSaveTimerRef.current = window.setTimeout(() => {
+        recordSaveTimerRef.current = null;
+        writeNow();
+      }, 2400);
+    }
+  }, []);
 
   useEffect(() => {
     const onQuotaExceeded = () => setQuotaExceeded(true);
@@ -142,10 +372,12 @@ export default function App() {
       const engine = new CityDestructionEngine(mount, {
         onStatsChange: (nextStats) => {
           setStats(nextStats);
+          latestStatsRef.current = nextStats;
           setCityHistory((prev) => ({
             ...prev,
-            [currentCityIdRef.current]: nextStats.destructionPercent,
+            [currentCityRef.current.id]: nextStats.destructionPercent,
           }));
+          persistCurrentDestruction(false);
         },
         onLandmarkDestroyed: (name) => {
           setLandmarkNotice(name);
@@ -156,28 +388,118 @@ export default function App() {
         },
         onWebGLContextError: (msg) => setWebglError(msg),
         onRealWorldStatus: (status) => setRealWorldStatus(status),
+        onPlayModeChange: (nextHud) => setHudState(nextHud),
+        onCreatureBattleChange: (nextBattle) => setBattleState(nextBattle),
+        onWeaponFired: (weapon, x, y, z) => {
+          onWeaponFiredRef.current(weapon, x, y, z);
+        },
       });
 
       void engine.loadCity(KOREA_CITIES[0], true);
       engine.setWeapon(loadSavedHotbar()[0]);
+      engine.setFpsHotbar(loadSavedFpsHotbar());
       engine.setInteractionMode('attack');
+      const initSettings = loadLocalSettings();
+      engine.applyVisualSettings({
+        reflectionIntensity: initSettings.reflectionIntensity,
+        graphicsQuality: initSettings.graphicsQuality,
+      });
       engineRef.current = engine;
 
       return () => {
         if (landmarkTimerRef.current) window.clearTimeout(landmarkTimerRef.current);
+        if (recordSaveTimerRef.current) window.clearTimeout(recordSaveTimerRef.current);
         engine.dispose();
         engineRef.current = null;
       };
     } catch {
       setWebglError('이 브라우저 환경에서 WebGL 3D 가속을 초기화할 수 없습니다.');
     }
+  }, [persistCurrentDestruction]);
+
+  useEffect(() => {
+    engineRef.current?.setFpsHotbar(fpsHotbarWeapons);
+  }, [fpsHotbarWeapons]);
+
+  useEffect(() => {
+    engineRef.current?.setFpsInventoryOpen(fpsInventoryOpen);
+  }, [fpsInventoryOpen]);
+
+  useEffect(() => {
+    if (hudState.playMode !== 'fps' && fpsInventoryOpen) {
+      setFpsInventoryOpen(false);
+    }
+  }, [hudState.playMode, fpsInventoryOpen]);
+
+  const activeDisplayName = authUser ? userNickname : '게스트';
+
+  const handleRemoteAction = useCallback((action: RemoteGameAction) => {
+    if (action.type === 'weapon_fire') {
+      engineRef.current?.fireWeaponRemote(action.weapon, action.x, action.y, action.z);
+    } else if (action.type === 'city_select') {
+      const target = ALL_CITIES.find((c) => c.id === action.cityId);
+      if (target) {
+        setCurrentCity(target);
+        setLandmarkNotice(null);
+        void engineRef.current?.loadCity(target, true);
+      }
+    } else if (action.type === 'city_reset') {
+      setLandmarkNotice(null);
+      engineRef.current?.resetCity();
+    } else if (action.type === 'creature_summon') {
+      if (action.creatureId === 'eternatus' && action.eternatusForm) {
+        setEternatusForm(action.eternatusForm);
+      }
+      setSummonedCreatures((prev) => ({ ...prev, [action.creatureId]: action.summoned }));
+      engineRef.current?.applyRemoteCreature(
+        action.creatureId,
+        action.summoned,
+        action.eternatusForm
+      );
+    }
   }, []);
 
-  const handleSelectCity = useCallback((city: KoreaCitySpec) => {
-    setCurrentCity(city);
-    setLandmarkNotice(null);
-    void engineRef.current?.loadCity(city, true);
+  const handleRoomJoined = useCallback((joinedRoom: CoopRoomState) => {
+    const target = ALL_CITIES.find((c) => c.id === joinedRoom.cityId);
+    if (target && target.id !== currentCityRef.current.id) {
+      setCurrentCity(target);
+      setLandmarkNotice(null);
+      void engineRef.current?.loadCity(target, true);
+    }
+    setShowLobby(false);
+    setMultiplayerOpen(false);
   }, []);
+
+  const multiplayer = useMultiplayer({
+    playerName: activeDisplayName,
+    isGuest: !authUser,
+    cityId: currentCity.id,
+    cityName: currentCity.name,
+    onRemoteAction: handleRemoteAction,
+    onRoomJoined: handleRoomJoined,
+  });
+
+  useEffect(() => {
+    onWeaponFiredRef.current = (weapon, x, y, z) => {
+      if (multiplayer.room) {
+        multiplayer.broadcastWeaponFire(weapon, x, y, z);
+      }
+    };
+  }, [multiplayer]);
+
+  const handleSelectCity = useCallback(
+    (city: KoreaCitySpec) => {
+      if (playModeRef.current !== 'destruction') return;
+      persistCurrentDestruction(true);
+      setCurrentCity(city);
+      setLandmarkNotice(null);
+      void engineRef.current?.loadCity(city, true);
+      if (multiplayer.room) {
+        multiplayer.broadcastCitySelect(city.id, city.name);
+      }
+    },
+    [multiplayer, persistCurrentDestruction]
+  );
 
   const handleSelectWeapon = useCallback((weapon: WeaponId) => {
     setActiveWeapon(weapon);
@@ -214,6 +536,34 @@ export default function App() {
     }
   }, [handleSelectWeapon]);
 
+  const handleAssignFpsHotbarSlot = useCallback((slotIndex: number, weaponId: FpsWeaponId) => {
+    setFpsHotbarWeapons((prev) => {
+      const next = [...prev];
+      const existingIdx = next.indexOf(weaponId);
+      if (existingIdx !== -1 && existingIdx !== slotIndex) {
+        next[existingIdx] = next[slotIndex];
+      }
+      next[slotIndex] = weaponId;
+      try {
+        localStorage.setItem(FPS_HOTBAR_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
+  const handleResetFpsHotbar = useCallback(() => {
+    const next = [...DEFAULT_FPS_HOTBAR_IDS];
+    setFpsHotbarWeapons(next);
+    engineRef.current?.fpsSelectWeapon(next[0]);
+    try {
+      localStorage.setItem(FPS_HOTBAR_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
   const handleChangeMode = useCallback((mode: InteractionMode) => {
     setInteractionMode(mode);
     engineRef.current?.setInteractionMode(mode);
@@ -223,30 +573,50 @@ export default function App() {
     engineRef.current?.setCameraPreset(preset);
   }, []);
 
-  const handleToggleCreature = useCallback((id: CreatureId) => {
-    const next = engineRef.current?.toggleCreatureSummon(id);
-    if (typeof next === 'boolean') {
-      setSummonedCreatures((prev) => ({ ...prev, [id]: next }));
-    }
-  }, []);
+  const handleToggleCreature = useCallback(
+    (id: CreatureId) => {
+      const next = engineRef.current?.toggleCreatureSummon(id);
+      if (typeof next === 'boolean') {
+        setSummonedCreatures((prev) => ({ ...prev, [id]: next }));
+        if (multiplayer.room) {
+          multiplayer.broadcastCreatureSummon(id, next);
+        }
+      }
+    },
+    [multiplayer]
+  );
 
-  const handleSelectEternatusForm = useCallback((form: EternatusForm) => {
-    setEternatusForm(form);
-    setSummonedCreatures((prev) => ({ ...prev, eternatus: true }));
-    engineRef.current?.summonEternatus(form);
-  }, []);
+  const handleSelectEternatusForm = useCallback(
+    (form: EternatusForm) => {
+      setEternatusForm(form);
+      setSummonedCreatures((prev) => ({ ...prev, eternatus: true }));
+      engineRef.current?.summonEternatus(form);
+      if (multiplayer.room) {
+        multiplayer.broadcastCreatureSummon('eternatus', true, form);
+      }
+    },
+    [multiplayer]
+  );
 
   const handleDismissEternatus = useCallback(() => {
     setSummonedCreatures((prev) => ({ ...prev, eternatus: false }));
     engineRef.current?.dismissEternatus();
-  }, []);
+    if (multiplayer.room) {
+      multiplayer.broadcastCreatureSummon('eternatus', false);
+    }
+  }, [multiplayer]);
 
   const handleResetCity = useCallback(() => {
+    if (playModeRef.current !== 'destruction') return;
     setLandmarkNotice(null);
     engineRef.current?.resetCity();
-  }, []);
+    if (multiplayer.room) {
+      multiplayer.broadcastCityReset();
+    }
+  }, [multiplayer]);
 
   const handleToggleNight = useCallback(() => {
+    if (playModeRef.current !== 'destruction') return;
     setIsNight((prev) => {
       const next = !prev;
       engineRef.current?.setNightMode(next);
@@ -254,15 +624,128 @@ export default function App() {
     });
   }, []);
 
+  const handleChangeSettings = useCallback((nextSettings: GameSettings) => {
+    setSettings(nextSettings);
+    const user = authUserRef.current;
+    if (user) {
+      if (settingsSaveTimerRef.current) window.clearTimeout(settingsSaveTimerRef.current);
+      settingsSaveTimerRef.current = window.setTimeout(() => {
+        void updateUserSettings(user.uid, nextSettings).catch((err) => {
+          console.error('Failed to save settings:', err);
+        });
+      }, 900);
+    }
+  }, []);
+
   const handleToggleMute = useCallback(() => {
-    setIsMuted((prev) => {
-      const next = !prev;
-      soundEngine.setMuted(next);
-      return next;
-    });
+    handleChangeSettings({ ...settings, soundMuted: !settings.soundMuted });
+  }, [handleChangeSettings, settings]);
+
+  const handleGoogleAuth = useCallback(async () => {
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '로그인에 실패했습니다.';
+      if (!message.includes('popup-closed-by-user')) {
+        setAuthError('Google 로그인 중 오류가 발생했습니다.');
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await signOut(auth);
+    } catch (err) {
+      console.error('Sign out failed:', err);
+    }
+  }, []);
+
+  const handleUpdateNickname = useCallback(async (nextNick: string) => {
+    const user = authUserRef.current;
+    if (!user) return;
+    try {
+      const saved = await updateUserNickname(user.uid, nextNick);
+      setUserNickname(saved);
+    } catch (err) {
+      console.error('Nickname update error:', err);
+    }
+  }, []);
+
+  const handleStartGame = useCallback(
+    (cityId?: string) => {
+      if (cityId) {
+        const matched = ALL_CITIES.find((c) => c.id === cityId);
+        if (matched && matched.id !== currentCityRef.current.id) {
+          handleSelectCity(matched);
+        }
+      }
+      setShowLobby(false);
+    },
+    [handleSelectCity]
+  );
+
+  const handleReturnToLobby = useCallback(() => {
+    persistCurrentDestruction(true);
+    setMapModalOpen(false);
+    setInventoryOpen(false);
+    setFpsInventoryOpen(false);
+    setShowLobby(true);
+  }, [persistCurrentDestruction]);
+
+  const handleEnterFpsMode = useCallback(() => {
+    if (playModeRef.current !== 'destruction') return;
+    setMapModalOpen(false);
+    setInventoryOpen(false);
+    setFpsInventoryOpen(false);
+    engineRef.current?.enterFpsMode();
+  }, []);
+
+  const handleExitFpsMode = useCallback(() => {
+    engineRef.current?.exitFpsMode();
+  }, []);
+
+  const handleJoystickChange = useCallback((x: number, y: number) => {
+    engineRef.current?.setVirtualJoystick(x, y);
+  }, []);
+
+  const handleSprintChange = useCallback((sprinting: boolean) => {
+    engineRef.current?.setVirtualSprint(sprinting);
+  }, []);
+
+  const handleSelectFpsWeapon = useCallback((weapon: FpsWeaponId) => {
+    engineRef.current?.fpsSelectWeapon(weapon);
+  }, []);
+
+  const handleToggleAim = useCallback(() => {
+    engineRef.current?.fpsToggleAim();
+  }, []);
+
+  const handleCycleScopeZoom = useCallback(() => {
+    engineRef.current?.fpsCycleScopeZoom();
+  }, []);
+
+  const handleFireGun = useCallback(() => {
+    engineRef.current?.fpsFireGun();
+  }, []);
+
+  const handlePunch = useCallback(() => {
+    engineRef.current?.fpsPunch();
+  }, []);
+
+  const handleJump = useCallback(() => {
+    engineRef.current?.fpsJump();
+  }, []);
+
+  const handleFinishBackroomsDeath = useCallback(() => {
+    engineRef.current?.finishBackroomsDeath();
   }, []);
 
   const handlePrevCity = useCallback(() => {
+    if (playModeRef.current !== 'destruction') return;
     const idx = ALL_CITIES.findIndex(
       (c) => c.id === currentCity.id || currentCity.id.startsWith(`${c.id}_`)
     );
@@ -272,6 +755,7 @@ export default function App() {
   }, [currentCity.id, handleSelectCity]);
 
   const handleNextCity = useCallback(() => {
+    if (playModeRef.current !== 'destruction') return;
     const idx = ALL_CITIES.findIndex(
       (c) => c.id === currentCity.id || currentCity.id.startsWith(`${c.id}_`)
     );
@@ -283,9 +767,33 @@ export default function App() {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (showLobbyRef.current || settingsOpen || patchNotesOpen || multiplayerOpen) {
+        if (e.key === 'Escape') {
+          setSettingsOpen(false);
+          setPatchNotesOpen(false);
+          setMultiplayerOpen(false);
+        }
+        return;
+      }
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
       }
+
+      if (playModeRef.current === 'fps') {
+        if (e.key === 'Escape' && fpsInventoryOpen) {
+          e.preventDefault();
+          setFpsInventoryOpen(false);
+          return;
+        }
+        if (e.key.toLowerCase() === 'i') {
+          e.preventDefault();
+          setFpsInventoryOpen((prev) => !prev);
+          return;
+        }
+        return;
+      }
+
+      if (playModeRef.current !== 'destruction') return;
       if (e.key === 'Escape') {
         if (inventoryOpen) {
           setInventoryOpen(false);
@@ -324,6 +832,7 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    fpsInventoryOpen,
     handleChangeMode,
     handleResetCity,
     handleSelectWeapon,
@@ -331,7 +840,18 @@ export default function App() {
     interactionMode,
     inventoryOpen,
     mapModalOpen,
+    multiplayerOpen,
+    patchNotesOpen,
+    settingsOpen,
   ]);
+
+  const currentCityLabel = useMemo(
+    () =>
+      currentCity.districtName
+        ? `${currentCity.name} (${currentCity.districtName})`
+        : currentCity.name,
+    [currentCity.districtName, currentCity.name]
+  );
 
   return (
     <AppErrorBoundary>
@@ -340,7 +860,7 @@ export default function App() {
         language="ko"
         libraries={['places', 'marker']}
       >
-      <div className="relative w-full h-full overflow-hidden bg-[#090d16]">
+      <div className="relative w-full h-full overflow-hidden bg-slate-100 dark:bg-[#090d16] text-slate-900 dark:text-slate-100">
         {/* Demo Key Quota Banner (top-level state, persists cleanly) */}
         {quotaExceeded && (
           <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
@@ -372,162 +892,392 @@ export default function App() {
           </div>
         )}
 
-        {/* Top-Left Compact City & Primary Actions Bar */}
-        <header className="fixed top-4 left-4 right-4 z-20 flex flex-wrap items-start justify-between gap-3 pointer-events-none">
-          <div className="pointer-events-auto flex flex-wrap items-center gap-2 bg-[#0c1322]/92 border border-white/12 rounded-xl px-3.5 py-2.5 shadow-xl">
-            <div className="pr-2 border-r border-white/10">
-              <div className="flex items-center gap-2">
-                <h1 className="text-base font-bold text-white tracking-tight whitespace-nowrap">
-                  {currentCity.name}
-                </h1>
-                <span className="text-xs text-orange-300 font-medium whitespace-nowrap">
-                  {currentCity.districtName ?? currentCity.region}
-                </span>
-              </div>
-              <p className="text-[11px] text-slate-400 mt-0.5 truncate max-w-[270px] sm:max-w-[380px]">
-                {realWorldStatus.message && !realWorldStatus.loading
-                  ? `${currentCity.province} · ${realWorldStatus.message}`
-                  : `${currentCity.province} · ${currentCity.coordinates}`}
-              </p>
-            </div>
+        {/* Destruction Mode UI (strictly hidden while in Lobby, 1st-person GTA & Backrooms) */}
+        {!showLobby && hudState.playMode === 'destruction' && (
+          <>
+            {/* Top-Left Compact City & Primary Actions Bar */}
+            <header className="fixed top-4 left-4 right-4 z-20 flex flex-wrap items-start justify-between gap-3 pointer-events-none">
+              <div className="pointer-events-auto flex flex-wrap items-center gap-2 bg-white/95 dark:bg-[#0c1322]/94 border border-slate-200 dark:border-white/12 rounded-xl px-3.5 py-2.5 shadow-xl">
+                <button
+                  type="button"
+                  onClick={handleReturnToLobby}
+                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 text-xs font-bold whitespace-nowrap transition-colors cursor-pointer"
+                  title="타이틀 로비로 나가기"
+                >
+                  <Home className="w-3.5 h-3.5 text-orange-500" />
+                  <span>로비</span>
+                </button>
 
+                <div className="pr-2 border-r border-slate-200 dark:border-white/10">
+                  <div className="flex items-center gap-2">
+                    <h1 className="text-base font-bold text-slate-900 dark:text-white tracking-tight whitespace-nowrap">
+                      {currentCity.name}
+                    </h1>
+                    <span className="text-xs text-orange-600 dark:text-orange-300 font-medium whitespace-nowrap">
+                      {currentCity.districtName ?? currentCity.region}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-[270px] sm:max-w-[380px]">
+                    {realWorldStatus.message && !realWorldStatus.loading
+                      ? `${currentCity.province} · ${realWorldStatus.message}`
+                      : `${currentCity.province} · ${currentCity.coordinates}`}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setMapModalOpen(true)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-white text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer"
+                >
+                  <Map className="w-3.5 h-3.5" />
+                  <span>한국·세계 지도 선택</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleResetCity}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer"
+                  title="도시 재건 (단축키 R)"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">재건</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleToggleNight}
+                  className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition-colors cursor-pointer"
+                  aria-label={isNight ? '주간 모드로 전환' : '야간 모드로 전환'}
+                  title={isNight ? '주간 모드' : '야간 모드'}
+                >
+                  {isNight ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-sky-500 dark:text-sky-300" />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleToggleMute}
+                  className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition-colors cursor-pointer"
+                  aria-label={settings.soundMuted ? '소리 켜기' : '음소거'}
+                  title={settings.soundMuted ? '소리 켜기' : '음소거'}
+                >
+                  {settings.soundMuted ? <VolumeX className="w-4 h-4 text-slate-400" /> : <Volume2 className="w-4 h-4 text-slate-700 dark:text-slate-200" />}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setMultiplayerOpen(true)}
+                  className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                    multiplayer.room
+                      ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border-slate-200 dark:border-white/10'
+                  }`}
+                  title="멀티플레이 및 같이하기 요청"
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">
+                    {multiplayer.room ? `협동 ${multiplayer.room.members.length}명` : '멀티'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition-colors cursor-pointer"
+                  title="설정"
+                >
+                  <Settings className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Top-Right Compact Destruction Counter */}
+              <div className="pointer-events-auto bg-white/95 dark:bg-[#0c1322]/94 border border-slate-200 dark:border-white/12 rounded-xl px-4 py-2.5 shadow-xl flex items-center gap-4">
+                <div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">도시 파괴율</div>
+                  <div className="font-mono-tabular text-base font-bold text-orange-600 dark:text-orange-400">
+                    {stats.destructionPercent.toFixed(1)}%
+                  </div>
+                </div>
+
+                <div className="h-7 w-px bg-slate-200 dark:bg-white/10" />
+
+                <div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">붕괴 건물</div>
+                  <div className="font-mono-tabular text-sm font-semibold text-slate-900 dark:text-white">
+                    {stats.destroyedBuildings}
+                    <span className="text-slate-400 dark:text-slate-500"> / {stats.totalBuildings}</span>
+                  </div>
+                </div>
+
+                <div className="hidden sm:block h-7 w-px bg-slate-200 dark:bg-white/10" />
+
+                <div className="hidden sm:block">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">피해 추산</div>
+                  <div className="font-mono-tabular text-sm font-semibold text-slate-700 dark:text-slate-200">
+                    ₩{stats.estimatedLossTrillionKRW.toFixed(1)}조
+                  </div>
+                </div>
+
+                {hudState.zombieCount > 0 && (
+                  <>
+                    <div className="h-7 w-px bg-slate-200 dark:bg-white/10" />
+                    <div>
+                      <div className="text-[11px] text-lime-700 dark:text-lime-300/80">좀비 감염</div>
+                      <div className="font-mono-tabular text-sm font-bold text-lime-600 dark:text-lime-400">
+                        {hudState.zombieCount}명
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            </header>
+
+            {/* Real-world 3D Geometry Loading Indicator */}
+            {realWorldStatus.loading && (
+              <div className="fixed inset-0 z-30 flex items-center justify-center pointer-events-none">
+                <div className="px-5 py-3 rounded-xl bg-[#0c1322]/95 border border-orange-500/60 text-sm font-semibold text-white shadow-2xl">
+                  {realWorldStatus.message || '실제 건물 · 도로 3D 지형 불러오는 중...'}
+                </div>
+              </div>
+            )}
+
+            {/* Landmark Destroyed Toast */}
+            {landmarkNotice && (
+              <div className="fixed top-20 left-1/2 -translate-x-1/2 z-20 pointer-events-none">
+                <div className="px-4 py-2 rounded-lg bg-[#191215]/95 border border-red-500/50 text-xs font-semibold text-red-200 shadow-lg whitespace-nowrap">
+                  랜드마크 완파 · {landmarkNotice}
+                </div>
+              </div>
+            )}
+
+            {/* 100% Destruction Creature Battle Royale HUD */}
+            {battleState.active && (
+              <div className="fixed top-24 sm:top-20 left-1/2 -translate-x-1/2 z-20 pointer-events-none w-[min(92vw,540px)]">
+                <div className="bg-[#0b1222]/94 border border-amber-400/50 rounded-2xl px-4 py-3 shadow-2xl">
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <span className="text-xs font-extrabold text-amber-300 tracking-wide">
+                      도시 완파 · 괴수 배틀로얄
+                    </span>
+                    {battleState.winnerName ? (
+                      <span className="text-xs font-extrabold text-emerald-300">
+                        최후의 승자 · {battleState.winnerName}
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-slate-300">최후의 1체가 남을 때까지 격돌 중</span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {battleState.fighters.map((f) => {
+                      const pct = Math.max(0, Math.min(100, (f.hp / Math.max(1, f.maxHp)) * 100));
+                      return (
+                        <div
+                          key={f.id}
+                          className={`rounded-xl px-2.5 py-1.5 border ${
+                            !f.alive
+                              ? 'bg-slate-900/70 border-white/5 opacity-55'
+                              : battleState.winnerId === f.id
+                                ? 'bg-amber-500/15 border-amber-400/70'
+                                : 'bg-[#111c33]/90 border-white/12'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1 text-[11px] font-bold">
+                            <span className="truncate text-white">{f.name}</span>
+                            <span className="font-mono-tabular text-[10px] text-slate-300">
+                              {f.alive ? f.hp : 'K.O.'}
+                            </span>
+                          </div>
+                          <div className="mt-1 h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                            <div
+                              className="h-full transition-all duration-150"
+                              style={{
+                                width: `${pct}%`,
+                                backgroundColor: f.alive ? f.accentHex : '#475569',
+                              }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Floating Bottom-Right Eye Button -> Enter 1st-Person GTA City Mode */}
             <button
               type="button"
-              onClick={() => setMapModalOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-white text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer"
+              onClick={handleEnterFpsMode}
+              className={`fixed right-4 z-30 flex items-center gap-2 px-3.5 py-2.5 rounded-2xl bg-[#0c1322]/94 hover:bg-amber-500 text-amber-300 hover:text-slate-950 border border-amber-400/50 hover:border-amber-200 shadow-2xl transition-colors cursor-pointer ${
+                dockCollapsed ? 'bottom-4' : 'bottom-36 xl:bottom-4'
+              }`}
+              title="눈 아이콘 클릭: 부수는 중인 도시에 사람 1인칭(GTA)으로 들어가기"
             >
-              <Map className="w-3.5 h-3.5" />
-              <span>한국·세계 지도 선택</span>
+              <Eye className="w-5 h-5" />
+              <span className="text-xs font-bold whitespace-nowrap">1인칭 들어가기</span>
             </button>
 
-            <button
-              type="button"
-              onClick={handleResetCity}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#162035] hover:bg-[#1e2c47] text-slate-200 border border-white/10 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer"
-              title="도시 재건 (단축키 R)"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">재건</span>
-            </button>
+            {/* Collapsible Bottom Control Dock */}
+            <ControlDock
+              collapsed={dockCollapsed}
+              onToggleCollapse={() => setDockCollapsed((p) => !p)}
+              hotbarWeapons={hotbarWeapons}
+              activeWeapon={activeWeapon}
+              onSelectWeapon={handleSelectWeapon}
+              onOpenInventory={() => setInventoryOpen(true)}
+              interactionMode={interactionMode}
+              onChangeMode={handleChangeMode}
+              onSelectCameraPreset={handleCameraPreset}
+              summonedCreatures={summonedCreatures}
+              eternatusForm={eternatusForm}
+              onToggleCreature={handleToggleCreature}
+              onSelectEternatusForm={handleSelectEternatusForm}
+              onDismissEternatus={handleDismissEternatus}
+              onPrevCity={handlePrevCity}
+              onNextCity={handleNextCity}
+              onEnterFpsMode={handleEnterFpsMode}
+              cityName={currentCity.districtName ? `${currentCity.name} (${currentCity.districtName})` : currentCity.name}
+            />
 
-            <button
-              type="button"
-              onClick={handleToggleNight}
-              className="p-1.5 rounded-lg bg-[#162035] hover:bg-[#1e2c47] text-slate-200 border border-white/10 transition-colors cursor-pointer"
-              aria-label={isNight ? '주간 모드로 전환' : '야간 모드로 전환'}
-              title={isNight ? '주간 모드' : '야간 모드'}
-            >
-              {isNight ? <Sun className="w-4 h-4 text-amber-300" /> : <Moon className="w-4 h-4 text-sky-300" />}
-            </button>
+            {/* Weapon Inventory & 1-7 Hotbar Configurator Modal */}
+            <WeaponInventoryModal
+              isOpen={inventoryOpen}
+              hotbarWeapons={hotbarWeapons}
+              activeWeapon={activeWeapon}
+              onAssignSlot={handleAssignHotbarSlot}
+              onSelectWeapon={handleSelectWeapon}
+              onResetHotbar={handleResetHotbar}
+              onClose={() => setInventoryOpen(false)}
+            />
 
-            <button
-              type="button"
-              onClick={handleToggleMute}
-              className="p-1.5 rounded-lg bg-[#162035] hover:bg-[#1e2c47] text-slate-200 border border-white/10 transition-colors cursor-pointer"
-              aria-label={isMuted ? '소리 켜기' : '음소거'}
-              title={isMuted ? '소리 켜기' : '음소거'}
-            >
-              {isMuted ? <VolumeX className="w-4 h-4 text-slate-400" /> : <Volume2 className="w-4 h-4 text-slate-200" />}
-            </button>
-          </div>
+            {/* Google Maps South Korea 도·시·구 Precision Selector Modal */}
+            <KoreaGoogleMapModal
+              isOpen={mapModalOpen}
+              currentCity={currentCity}
+              cityDestructionHistory={cityHistory}
+              onSelectCity={handleSelectCity}
+              onClose={() => setMapModalOpen(false)}
+            />
+          </>
+        )}
 
-          {/* Top-Right Compact Destruction Counter */}
-          <div className="pointer-events-auto bg-[#0c1322]/92 border border-white/12 rounded-xl px-4 py-2.5 shadow-xl flex items-center gap-4">
-            <div>
-              <div className="text-[11px] text-slate-400">도시 파괴율</div>
-              <div className="font-mono-tabular text-base font-bold text-orange-400">
-                {stats.destructionPercent.toFixed(1)}%
-              </div>
+        {/* 1st-Person GTA & Backrooms Survival Overlay */}
+        {!showLobby && (
+          <GtaBackroomsOverlay
+            hudState={hudState}
+            hotbarWeapons={fpsHotbarWeapons}
+            onOpenInventory={() => setFpsInventoryOpen(true)}
+            onJoystickChange={handleJoystickChange}
+            onSprintChange={handleSprintChange}
+            onSelectFpsWeapon={handleSelectFpsWeapon}
+            onToggleAim={handleToggleAim}
+            onCycleScopeZoom={handleCycleScopeZoom}
+            onFireGun={handleFireGun}
+            onPunch={handlePunch}
+            onJump={handleJump}
+            onExitFps={handleExitFpsMode}
+            onFinishBackroomsDeath={handleFinishBackroomsDeath}
+          />
+        )}
+
+        {/* 1st-Person GTA Weapon Inventory & 1-6 Hotbar Configurator Modal */}
+        <FpsWeaponInventoryModal
+          isOpen={!showLobby && hudState.playMode === 'fps' && fpsInventoryOpen}
+          hotbarWeapons={fpsHotbarWeapons}
+          activeWeapon={hudState.fpsWeapon}
+          onAssignSlot={handleAssignFpsHotbarSlot}
+          onSelectWeapon={handleSelectFpsWeapon}
+          onResetHotbar={handleResetFpsHotbar}
+          onClose={() => setFpsInventoryOpen(false)}
+        />
+
+        {/* Initial Title / Lobby Screen */}
+        {showLobby && (
+          <LobbyScreen
+            isAuthenticated={Boolean(authUser)}
+            authLoading={authLoading}
+            authError={authError}
+            playerName={activeDisplayName}
+            destroyedCities={destroyedRecords}
+            onlineCount={multiplayer.players.length}
+            incomingInviteCount={multiplayer.incomingInvites.length}
+            activeRoom={multiplayer.room}
+            currentCityName={currentCityLabel}
+            onStartGame={handleStartGame}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onOpenPatchNotes={() => setPatchNotesOpen(true)}
+            onOpenMultiplayer={() => setMultiplayerOpen(true)}
+            onLogin={handleGoogleAuth}
+            onSignUp={handleGoogleAuth}
+            onLogout={handleLogout}
+            onUpdateNickname={handleUpdateNickname}
+          />
+        )}
+
+        {/* Global Modals (accessible from Lobby or In-Game) */}
+        <SettingsModal
+          isOpen={settingsOpen}
+          settings={settings}
+          onChange={handleChangeSettings}
+          onClose={() => setSettingsOpen(false)}
+        />
+
+        <PatchNotesModal
+          isOpen={patchNotesOpen}
+          onClose={() => setPatchNotesOpen(false)}
+        />
+
+        <MultiplayerModal
+          isOpen={multiplayerOpen}
+          connected={multiplayer.connected}
+          selfId={multiplayer.selfId}
+          playerName={activeDisplayName}
+          players={multiplayer.players}
+          incomingInvites={multiplayer.incomingInvites}
+          sentInviteToIds={multiplayer.sentInviteToIds}
+          activeRoom={multiplayer.room}
+          onSendInvite={multiplayer.sendInvite}
+          onRespondInvite={multiplayer.respondInvite}
+          onLeaveRoom={multiplayer.leaveRoom}
+          onEnterCoopGame={() => setShowLobby(false)}
+          onClose={() => setMultiplayerOpen(false)}
+        />
+
+        {/* Incoming Co-op Invite Toast (when Multiplayer modal is closed) */}
+        {!multiplayerOpen && multiplayer.incomingInvites.length > 0 && (
+          <div className="fixed top-16 right-4 z-50 w-80 rounded-xl bg-white dark:bg-[#111827] border border-amber-400/70 shadow-2xl p-3.5 text-slate-900 dark:text-white">
+            <div className="text-xs font-extrabold text-amber-600 dark:text-amber-300">
+              멀티플레이 같이하기 요청 도착
             </div>
-
-            <div className="h-7 w-px bg-white/10" />
-
-            <div>
-              <div className="text-[11px] text-slate-400">붕괴 건물</div>
-              <div className="font-mono-tabular text-sm font-semibold text-white">
-                {stats.destroyedBuildings}
-                <span className="text-slate-500"> / {stats.totalBuildings}</span>
-              </div>
+            <div className="text-sm font-bold mt-1 truncate">
+              {multiplayer.incomingInvites[0].fromName}님 · {multiplayer.incomingInvites[0].cityName}
             </div>
-
-            <div className="hidden sm:block h-7 w-px bg-white/10" />
-
-            <div className="hidden sm:block">
-              <div className="text-[11px] text-slate-400">피해 추산</div>
-              <div className="font-mono-tabular text-sm font-semibold text-slate-200">
-                ₩{stats.estimatedLossTrillionKRW.toFixed(1)}조
-              </div>
-            </div>
-          </div>
-        </header>
-
-        {/* Real-world 3D Geometry Loading Indicator */}
-        {realWorldStatus.loading && (
-          <div className="fixed inset-0 z-30 flex items-center justify-center pointer-events-none">
-            <div className="px-5 py-3 rounded-xl bg-[#0c1322]/95 border border-orange-500/60 text-sm font-semibold text-white shadow-2xl">
-              {realWorldStatus.message || '실제 건물 · 도로 3D 지형 불러오는 중...'}
+            <div className="mt-2.5 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => multiplayer.respondInvite(multiplayer.incomingInvites[0].inviteId, true)}
+                className="flex-1 flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>수락</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => multiplayer.respondInvite(multiplayer.incomingInvites[0].inviteId, false)}
+                className="px-3 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 dark:bg-white/10 dark:hover:bg-white/20 text-xs font-bold cursor-pointer"
+              >
+                거절
+              </button>
             </div>
           </div>
         )}
 
-        {/* Landmark Destroyed Toast */}
-        {landmarkNotice && (
-          <div className="fixed top-20 left-1/2 -translate-x-1/2 z-20 pointer-events-none">
-            <div className="px-4 py-2 rounded-lg bg-[#191215]/95 border border-red-500/50 text-xs font-semibold text-red-200 shadow-lg whitespace-nowrap">
-              랜드마크 완파 · {landmarkNotice}
+        {/* Multiplayer System Notice Toast */}
+        {multiplayer.notice && (
+          <div className="fixed bottom-4 left-4 z-50 pointer-events-none">
+            <div className="px-3.5 py-2 rounded-xl bg-slate-900/95 text-white border border-sky-400/40 text-xs font-semibold shadow-xl">
+              {multiplayer.notice}
             </div>
           </div>
         )}
-
-        {/* Subtle Bottom-Corner Controls Hint when Dock Collapsed */}
-        {dockCollapsed && (
-          <div className="fixed bottom-4 right-4 z-20 pointer-events-none hidden md:block">
-            <span className="text-[11px] text-slate-400 bg-[#0c1322]/85 border border-white/10 px-2.5 py-1 rounded-lg">
-              좌클릭: 무기 발사 · 우클릭 드래그: 회전 · H: 컨트롤 열기
-            </span>
-          </div>
-        )}
-
-        {/* Collapsible Bottom Control Dock */}
-        <ControlDock
-          collapsed={dockCollapsed}
-          onToggleCollapse={() => setDockCollapsed((p) => !p)}
-          hotbarWeapons={hotbarWeapons}
-          activeWeapon={activeWeapon}
-          onSelectWeapon={handleSelectWeapon}
-          onOpenInventory={() => setInventoryOpen(true)}
-          interactionMode={interactionMode}
-          onChangeMode={handleChangeMode}
-          onSelectCameraPreset={handleCameraPreset}
-          summonedCreatures={summonedCreatures}
-          eternatusForm={eternatusForm}
-          onToggleCreature={handleToggleCreature}
-          onSelectEternatusForm={handleSelectEternatusForm}
-          onDismissEternatus={handleDismissEternatus}
-          onPrevCity={handlePrevCity}
-          onNextCity={handleNextCity}
-          cityName={currentCity.districtName ? `${currentCity.name} (${currentCity.districtName})` : currentCity.name}
-        />
-
-        {/* Weapon Inventory & 1-7 Hotbar Configurator Modal */}
-        <WeaponInventoryModal
-          isOpen={inventoryOpen}
-          hotbarWeapons={hotbarWeapons}
-          activeWeapon={activeWeapon}
-          onAssignSlot={handleAssignHotbarSlot}
-          onSelectWeapon={handleSelectWeapon}
-          onResetHotbar={handleResetHotbar}
-          onClose={() => setInventoryOpen(false)}
-        />
-
-        {/* Google Maps South Korea 도·시·구 Precision Selector Modal */}
-        <KoreaGoogleMapModal
-          isOpen={mapModalOpen}
-          currentCity={currentCity}
-          cityDestructionHistory={cityHistory}
-          onSelectCity={handleSelectCity}
-          onClose={() => setMapModalOpen(false)}
-        />
       </div>
       </APIProvider>
     </AppErrorBoundary>

@@ -3,6 +3,7 @@ import { createGodzillaSkinTextures } from '../textures';
 
 export interface CreatureVfxContext {
   isSoftwareGl: boolean;
+  battleTarget?: THREE.Vector3 | null;
   onAreaDamage?: (
     center: THREE.Vector3,
     radius: number,
@@ -895,15 +896,16 @@ export function createGodzillaRig(isSoftwareGl: boolean): GodzillaRig {
   rig.update = (dt, elapsed, ctx) => {
     stateTimer += dt;
     cycleTimer -= dt;
+    const bt = ctx.battleTarget ?? null;
 
     if (rig.state === 'walk' && cycleTimer <= 0) {
       rig.state = 'charge';
       stateTimer = 0;
-      cycleTimer = 11.5;
+      cycleTimer = bt ? 4.2 : 11.5;
     } else if (rig.state === 'roar' && stateTimer > 2.4) {
       rig.state = 'walk';
       stateTimer = 0;
-    } else if (rig.state === 'charge' && stateTimer > 1.7) {
+    } else if (rig.state === 'charge' && stateTimer > (bt ? 1.15 : 1.7)) {
       rig.state = 'atomic_breath';
       stateTimer = 0;
       beamDamageCooldown = 0;
@@ -915,7 +917,22 @@ export function createGodzillaRig(isSoftwareGl: boolean): GodzillaRig {
     }
 
     const walkAmp = rig.state === 'walk' ? 1 : 0.1;
-    if (rig.state === 'walk') {
+    if (bt) {
+      const dx = bt.x - root.position.x;
+      const dz = bt.z - root.position.z;
+      const dist = Math.hypot(dx, dz);
+      const targetYaw = Math.atan2(dx, dz);
+      roamAngle = targetYaw;
+      root.rotation.y = THREE.MathUtils.damp(root.rotation.y, targetYaw, 5.5, dt);
+
+      if (rig.state === 'walk' && dist > 13.5) {
+        const speed = 5.4;
+        root.position.x = THREE.MathUtils.clamp(root.position.x + (dx / dist) * speed * dt, -52, 52);
+        root.position.z = THREE.MathUtils.clamp(root.position.z + (dz / dist) * speed * dt, -52, 52);
+      } else if (rig.state === 'walk' && dist <= 18 && cycleTimer > 1.2) {
+        cycleTimer = Math.min(cycleTimer, 0.8);
+      }
+    } else if (rig.state === 'walk') {
       const speed = 3.2;
       roamAngle += Math.sin(elapsed * 0.25) * 0.28 * dt;
       const nx = root.position.x + Math.sin(roamAngle) * speed * dt;
@@ -988,18 +1005,30 @@ export function createGodzillaRig(isSoftwareGl: boolean): GodzillaRig {
       gillGlowMat.emissiveIntensity = 4.0;
 
       mouthOrigin.getWorldPosition(_beamOrigin);
-      mouthOrigin.getWorldDirection(_beamDir);
-      _beamDir.y = -0.34;
-      _beamDir.normalize();
+      if (bt) {
+        _hitPt.set(bt.x, Math.max(1.5, bt.y + 4.5), bt.z);
+        _beamDir.subVectors(_hitPt, _beamOrigin);
+        const beamLen = THREE.MathUtils.clamp(_beamDir.length(), 8, 56);
+        _beamDir.normalize();
+        _hitPt.copy(_beamOrigin).addScaledVector(_beamDir, beamLen);
+        beamGroup.visible = true;
+        beamGroup.lookAt(_hitPt);
+        const pulse = 0.92 + Math.sin(elapsed * 34) * 0.15;
+        beamGroup.scale.set(pulse, pulse, beamLen);
+      } else {
+        mouthOrigin.getWorldDirection(_beamDir);
+        _beamDir.y = -0.34;
+        _beamDir.normalize();
 
-      const tDist = _beamOrigin.y / Math.max(0.15, -_beamDir.y);
-      const beamLen = THREE.MathUtils.clamp(tDist, 18, 52);
-      _hitPt.copy(_beamOrigin).addScaledVector(_beamDir, beamLen);
+        const tDist = _beamOrigin.y / Math.max(0.15, -_beamDir.y);
+        const beamLen = THREE.MathUtils.clamp(tDist, 18, 52);
+        _hitPt.copy(_beamOrigin).addScaledVector(_beamDir, beamLen);
 
-      beamGroup.visible = true;
-      beamGroup.lookAt(_hitPt);
-      const pulse = 0.92 + Math.sin(elapsed * 34) * 0.15;
-      beamGroup.scale.set(pulse, pulse, beamLen);
+        beamGroup.visible = true;
+        beamGroup.lookAt(_hitPt);
+        const pulse = 0.92 + Math.sin(elapsed * 34) * 0.15;
+        beamGroup.scale.set(pulse, pulse, beamLen);
+      }
       beamHelix.rotation.z = elapsed * 14;
 
       // Ground plasma impact ring tracking the sweep point

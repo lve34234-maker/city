@@ -111,7 +111,13 @@ export type WeaponId =
   | 'cluster_bomb'
   | 'sonic_boom'
   | 'solar_flare'
-  | 'emp_storm';
+  | 'emp_storm'
+  | 'orbital_cannon'
+  | 'tsunami'
+  | 'acid_rain'
+  | 'hyper_drill'
+  | 'plasma_nova'
+  | 'napalm_strike';
 
 export interface WeaponSpec {
   id: WeaponId;
@@ -128,7 +134,66 @@ export interface WeaponSpec {
 }
 
 export type InteractionMode = 'attack' | 'orbit';
+export type PlayMode = 'destruction' | 'fps' | 'backrooms' | 'backrooms_dead';
 export type CameraPreset = 'aerial' | 'low' | 'landmark' | CreatureId;
+
+export interface CreatureFighterHud {
+  id: CreatureId;
+  name: string;
+  hp: number;
+  maxHp: number;
+  alive: boolean;
+  accentHex: string;
+}
+
+export interface CreatureBattleHudState {
+  active: boolean;
+  fighters: CreatureFighterHud[];
+  winnerId: CreatureId | null;
+  winnerName: string | null;
+}
+
+export type FpsWeaponId =
+  | 'pistol'
+  | 'smg'
+  | 'rifle'
+  | 'shotgun'
+  | 'sniper'
+  | 'grenade_launcher'
+  | 'rpg'
+  | 'minigun'
+  | 'flamethrower'
+  | 'railgun_fps'
+  | 'plasma_pistol'
+  | 'shockwave_cannon';
+
+export type FpsWeaponCategory = '권총/기관단총' | '소총/저격' | '중화기/폭발' | '특수/에너지';
+
+export interface FpsWeaponSpec {
+  id: FpsWeaponId;
+  name: string;
+  shortName: string;
+  category: FpsWeaponCategory;
+  fireMode: string;
+  damage: number;
+  rangeLabel: string;
+  accentHex: string;
+  description: string;
+}
+
+export interface GtaBackroomsHudState {
+  playMode: PlayMode;
+  fpsWeapon: FpsWeaponId;
+  fpsAiming: boolean;
+  fpsScopeZoom: number;
+  fpsRangeMeters: number | null;
+  zombieCount: number;
+  gtaHits: number;
+  stamina: number; // 0-100
+  monsterDistance: number; // meters in Backrooms
+  backroomsSurvivedSec: number;
+  crashFlash: boolean;
+}
 
 export interface CityDestructionStats {
   totalSegments: number;
@@ -139,3 +204,27 @@ export interface CityDestructionStats {
   estimatedLossTrillionKRW: number;
   shotsFired: number;
 }
+
+export type ThemeMode = 'dark' | 'light';
+export type GraphicsQuality = 'low' | 'medium' | 'high';
+
+export interface GameSettings {
+  reflectionIntensity: number;
+  soundVolume: number;
+  soundMuted: boolean;
+  theme: ThemeMode;
+  graphicsQuality: GraphicsQuality;
+}
+
+export interface DestroyedCityEntry {
+  cityId: string;
+  cityName: string;
+  districtName?: string;
+  province: string;
+  destructionPercent: number;
+  destroyedBuildings: number;
+  totalBuildings: number;
+  shotsFired: number;
+  updatedAtMs: number;
+}
+
