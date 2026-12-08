@@ -121,9 +121,12 @@ export async function ensureUserProfile(
   defaultNickname: string,
   fallbackSettings: GameSettings
 ): Promise<{ nickname: string; settings: GameSettings }> {
+  const safeNick = (defaultNickname.trim() || '지휘관').slice(0, 32);
+  if (!db) {
+    return { nickname: safeNick, settings: fallbackSettings };
+  }
   const path = `users/${uid}`;
   const ref = doc(db, 'users', uid);
-  const safeNick = (defaultNickname.trim() || '지휘관').slice(0, 32);
 
   try {
     const snap = await getDoc(ref);
@@ -177,8 +180,9 @@ export async function ensureUserProfile(
 }
 
 export async function updateUserNickname(uid: string, nickname: string): Promise<string> {
-  const path = `users/${uid}`;
   const safeNick = nickname.trim().slice(0, 32) || '지휘관';
+  if (!db) return safeNick;
+  const path = `users/${uid}`;
   try {
     await updateDoc(doc(db, 'users', uid), {
       nickname: safeNick,
@@ -191,6 +195,7 @@ export async function updateUserNickname(uid: string, nickname: string): Promise
 }
 
 export async function updateUserSettings(uid: string, settings: GameSettings): Promise<void> {
+  if (!db) return;
   const path = `users/${uid}`;
   try {
     await updateDoc(doc(db, 'users', uid), {
@@ -207,6 +212,7 @@ export async function updateUserSettings(uid: string, settings: GameSettings): P
 }
 
 export async function loadUserDestroyedCities(uid: string): Promise<DestroyedCityEntry[]> {
+  if (!db) return [];
   const path = `users/${uid}/destroyedCities`;
   try {
     const q = query(
@@ -239,6 +245,7 @@ export async function loadUserDestroyedCities(uid: string): Promise<DestroyedCit
 }
 
 export async function upsertUserDestroyedCity(uid: string, entry: DestroyedCityEntry): Promise<void> {
+  if (!db) return;
   const docId = normalizeDocId(entry.cityId);
   const path = `users/${uid}/destroyedCities/${docId}`;
   const ref = doc(db, 'users', uid, 'destroyedCities', docId);

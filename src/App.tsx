@@ -1,7 +1,6 @@
 import { Component, ErrorInfo, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { APIProvider } from '@vis.gl/react-google-maps';
 import {
-  Check,
   Eye,
   Home,
   Map,
@@ -9,7 +8,6 @@ import {
   RotateCcw,
   Settings,
   Sun,
-  Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -34,7 +32,6 @@ import {
   KoreaCitySpec,
   WeaponId,
 } from './types/city';
-import { CoopRoomState, RemoteGameAction } from './types/multiplayer';
 import { KoreaGoogleMapModal } from './components/KoreaGoogleMapModal';
 import { ControlDock } from './components/ControlDock';
 import { WeaponInventoryModal } from './components/WeaponInventoryModal';
@@ -43,8 +40,6 @@ import { GtaBackroomsOverlay } from './components/GtaBackroomsOverlay';
 import { LobbyScreen } from './components/LobbyScreen';
 import { SettingsModal } from './components/SettingsModal';
 import { PatchNotesModal } from './components/PatchNotesModal';
-import { MultiplayerModal } from './components/MultiplayerModal';
-import { useMultiplayer } from './hooks/useMultiplayer';
 import {
   ensureUserProfile,
   loadGuestDestroyedCities,
@@ -187,7 +182,6 @@ export default function App() {
   const [showLobby, setShowLobby] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [patchNotesOpen, setPatchNotesOpen] = useState(false);
-  const [multiplayerOpen, setMultiplayerOpen] = useState(false);
   const [settings, setSettings] = useState<GameSettings>(loadLocalSettings);
 
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -253,10 +247,6 @@ export default function App() {
   const lastSavedStatsRef = useRef<Record<string, { pct: number; shots: number }>>({});
   const settingsSaveTimerRef = useRef<number | null>(null);
 
-  const onWeaponFiredRef = useRef<(weapon: WeaponId, x: number, y: number, z: number) => void>(
-    () => {}
-  );
-
   // Sync Tailwind dark class + audio + engine visuals when settings change
   useEffect(() => {
     document.documentElement.classList.toggle('dark', settings.theme === 'dark');
@@ -272,12 +262,13 @@ export default function App() {
   // Pause 3D OrbitControls / engine keys whenever Lobby or modal overlays are open
   useEffect(() => {
     engineRef.current?.setUiPaused(
-      showLobby || settingsOpen || patchNotesOpen || multiplayerOpen
+      showLobby || settingsOpen || patchNotesOpen
     );
-  }, [showLobby, settingsOpen, patchNotesOpen, multiplayerOpen]);
+  }, [showLobby, settingsOpen, patchNotesOpen]);
 
   // Firebase Auth subscriber & user profile / destroyed city records sync
   useEffect(() => {
+    if (!auth) return;
     const unsub = onAuthStateChanged(auth, async (user) => {
       setAuthUser(user);
       if (!user) {
@@ -426,9 +417,6 @@ export default function App() {
         onRealWorldStatus: (status) => setRealWorldStatus(status),
         onPlayModeChange: (nextHud) => setHudState(nextHud),
         onCreatureBattleChange: (nextBattle) => setBattleState(nextBattle),
-        onWeaponFired: (weapon, x, y, z) => {
-          onWeaponFiredRef.current(weapon, x, y, z);
-        },
       });
 
       void engine.loadCity(KOREA_CITIES[0], true);
@@ -470,67 +458,6 @@ export default function App() {
 
   const activeDisplayName = authUser ? userNickname : '게스트';
 
-  const handleRemoteAction = useCallback((action: RemoteGameAction) => {
-    if (action.type === 'weapon_fire') {
-      engineRef.current?.fireWeaponRemote(action.weapon, action.x, action.y, action.z);
-    } else if (action.type === 'city_select') {
-      if (playModeRef.current !== 'destruction') {
-        engineRef.current?.exitFpsMode();
-      }
-      const target =
-        action.citySpec || ALL_CITIES.find((c) => c.id === action.cityId);
-      if (target) {
-        setCurrentCity(target);
-        setLandmarkNotice(null);
-        void engineRef.current?.loadCity(target, true);
-      }
-    } else if (action.type === 'city_reset') {
-      setLandmarkNotice(null);
-      engineRef.current?.resetCity();
-    } else if (action.type === 'creature_summon') {
-      if (action.creatureId === 'eternatus' && action.eternatusForm) {
-        setEternatusForm(action.eternatusForm);
-      }
-      setSummonedCreatures((prev) => ({ ...prev, [action.creatureId]: action.summoned }));
-      engineRef.current?.applyRemoteCreature(
-        action.creatureId,
-        action.summoned,
-        action.eternatusForm
-      );
-    }
-  }, []);
-
-  const handleRoomJoined = useCallback((joinedRoom: CoopRoomState) => {
-    if (playModeRef.current !== 'destruction') {
-      engineRef.current?.exitFpsMode();
-    }
-    const target =
-      joinedRoom.citySpec || ALL_CITIES.find((c) => c.id === joinedRoom.cityId);
-    if (target && target.id !== currentCityRef.current.id) {
-      setCurrentCity(target);
-      setLandmarkNotice(null);
-      void engineRef.current?.loadCity(target, true);
-    }
-    setShowLobby(false);
-    setMultiplayerOpen(false);
-  }, []);
-
-  const multiplayer = useMultiplayer({
-    playerName: activeDisplayName,
-    isGuest: !authUser,
-    citySpec: currentCity,
-    onRemoteAction: handleRemoteAction,
-    onRoomJoined: handleRoomJoined,
-  });
-
-  useEffect(() => {
-    onWeaponFiredRef.current = (weapon, x, y, z) => {
-      if (multiplayer.room) {
-        multiplayer.broadcastWeaponFire(weapon, x, y, z);
-      }
-    };
-  }, [multiplayer]);
-
   const handleSelectCity = useCallback(
     (city: KoreaCitySpec) => {
       if (playModeRef.current !== 'destruction') return;
@@ -538,11 +465,8 @@ export default function App() {
       setCurrentCity(city);
       setLandmarkNotice(null);
       void engineRef.current?.loadCity(city, true);
-      if (multiplayer.room) {
-        multiplayer.broadcastCitySelect(city);
-      }
     },
-    [multiplayer, persistCurrentDestruction]
+    [persistCurrentDestruction]
   );
 
   const handleSelectWeapon = useCallback((weapon: WeaponId) => {
@@ -617,47 +541,29 @@ export default function App() {
     engineRef.current?.setCameraPreset(preset);
   }, []);
 
-  const handleToggleCreature = useCallback(
-    (id: CreatureId) => {
-      const next = engineRef.current?.toggleCreatureSummon(id);
-      if (typeof next === 'boolean') {
-        setSummonedCreatures((prev) => ({ ...prev, [id]: next }));
-        if (multiplayer.room) {
-          multiplayer.broadcastCreatureSummon(id, next);
-        }
-      }
-    },
-    [multiplayer]
-  );
+  const handleToggleCreature = useCallback((id: CreatureId) => {
+    const next = engineRef.current?.toggleCreatureSummon(id);
+    if (typeof next === 'boolean') {
+      setSummonedCreatures((prev) => ({ ...prev, [id]: next }));
+    }
+  }, []);
 
-  const handleSelectEternatusForm = useCallback(
-    (form: EternatusForm) => {
-      setEternatusForm(form);
-      setSummonedCreatures((prev) => ({ ...prev, eternatus: true }));
-      engineRef.current?.summonEternatus(form);
-      if (multiplayer.room) {
-        multiplayer.broadcastCreatureSummon('eternatus', true, form);
-      }
-    },
-    [multiplayer]
-  );
+  const handleSelectEternatusForm = useCallback((form: EternatusForm) => {
+    setEternatusForm(form);
+    setSummonedCreatures((prev) => ({ ...prev, eternatus: true }));
+    engineRef.current?.summonEternatus(form);
+  }, []);
 
   const handleDismissEternatus = useCallback(() => {
     setSummonedCreatures((prev) => ({ ...prev, eternatus: false }));
     engineRef.current?.dismissEternatus();
-    if (multiplayer.room) {
-      multiplayer.broadcastCreatureSummon('eternatus', false);
-    }
-  }, [multiplayer]);
+  }, []);
 
   const handleResetCity = useCallback(() => {
     if (playModeRef.current !== 'destruction') return;
     setLandmarkNotice(null);
     engineRef.current?.resetCity();
-    if (multiplayer.room) {
-      multiplayer.broadcastCityReset();
-    }
-  }, [multiplayer]);
+  }, []);
 
   const handleToggleNight = useCallback(() => {
     if (playModeRef.current !== 'destruction') return;
@@ -686,6 +592,10 @@ export default function App() {
   }, [handleChangeSettings, settings]);
 
   const handleGoogleAuth = useCallback(async () => {
+    if (!auth || !googleProvider) {
+      setAuthError('Firebase 인증 설정이 연결되지 않아 게스트 모드로 실행 중입니다.');
+      return;
+    }
     setAuthLoading(true);
     setAuthError(null);
     try {
@@ -708,6 +618,7 @@ export default function App() {
   }, []);
 
   const handleLogout = useCallback(async () => {
+    if (!auth) return;
     try {
       await signOut(auth);
       setAuthError(null);
@@ -841,11 +752,10 @@ export default function App() {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (showLobbyRef.current || settingsOpen || patchNotesOpen || multiplayerOpen) {
+      if (showLobbyRef.current || settingsOpen || patchNotesOpen) {
         if (e.key === 'Escape') {
           setSettingsOpen(false);
           setPatchNotesOpen(false);
-          setMultiplayerOpen(false);
         }
         return;
       }
@@ -914,7 +824,6 @@ export default function App() {
     interactionMode,
     inventoryOpen,
     mapModalOpen,
-    multiplayerOpen,
     patchNotesOpen,
     settingsOpen,
   ]);
@@ -1035,22 +944,6 @@ export default function App() {
                   title={settings.soundMuted ? '소리 켜기' : '음소거'}
                 >
                   {settings.soundMuted ? <VolumeX className="w-4 h-4 text-slate-400" /> : <Volume2 className="w-4 h-4 text-slate-700 dark:text-slate-200" />}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setMultiplayerOpen(true)}
-                  className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                    multiplayer.room
-                      ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-700 dark:text-emerald-300'
-                      : 'bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border-slate-200 dark:border-white/10'
-                  }`}
-                  title="멀티플레이 및 같이하기 요청"
-                >
-                  <Users className="w-3.5 h-3.5" />
-                  <span className="hidden md:inline">
-                    {multiplayer.room ? `협동 ${multiplayer.room.members.length}명` : '멀티'}
-                  </span>
                 </button>
 
                 <button
@@ -1271,14 +1164,10 @@ export default function App() {
             authError={authError}
             playerName={activeDisplayName}
             destroyedCities={destroyedRecords}
-            onlineCount={multiplayer.players.length}
-            incomingInviteCount={multiplayer.incomingInvites.length}
-            activeRoom={multiplayer.room}
             currentCityName={currentCityLabel}
             onStartGame={handleStartGame}
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenPatchNotes={() => setPatchNotesOpen(true)}
-            onOpenMultiplayer={() => setMultiplayerOpen(true)}
             onLogin={handleGoogleAuth}
             onSignUp={handleGoogleAuth}
             onLogout={handleLogout}
@@ -1298,60 +1187,6 @@ export default function App() {
           isOpen={patchNotesOpen}
           onClose={() => setPatchNotesOpen(false)}
         />
-
-        <MultiplayerModal
-          isOpen={multiplayerOpen}
-          connected={multiplayer.connected}
-          selfId={multiplayer.selfId}
-          playerName={activeDisplayName}
-          players={multiplayer.players}
-          incomingInvites={multiplayer.incomingInvites}
-          sentInviteToIds={multiplayer.sentInviteToIds}
-          activeRoom={multiplayer.room}
-          onSendInvite={multiplayer.sendInvite}
-          onRespondInvite={multiplayer.respondInvite}
-          onLeaveRoom={multiplayer.leaveRoom}
-          onEnterCoopGame={() => setShowLobby(false)}
-          onClose={() => setMultiplayerOpen(false)}
-        />
-
-        {/* Incoming Co-op Invite Toast (when Multiplayer modal is closed) */}
-        {!multiplayerOpen && multiplayer.incomingInvites.length > 0 && (
-          <div className="fixed top-16 right-4 z-50 w-80 rounded-xl bg-white dark:bg-[#111827] border border-amber-400/70 shadow-2xl p-3.5 text-slate-900 dark:text-white">
-            <div className="text-xs font-extrabold text-amber-600 dark:text-amber-300">
-              멀티플레이 같이하기 요청 도착
-            </div>
-            <div className="text-sm font-bold mt-1 truncate">
-              {multiplayer.incomingInvites[0].fromName}님 · {multiplayer.incomingInvites[0].cityName}
-            </div>
-            <div className="mt-2.5 flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => multiplayer.respondInvite(multiplayer.incomingInvites[0].inviteId, true)}
-                className="flex-1 flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
-              >
-                <Check className="w-3.5 h-3.5" />
-                <span>수락</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => multiplayer.respondInvite(multiplayer.incomingInvites[0].inviteId, false)}
-                className="px-3 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 dark:bg-white/10 dark:hover:bg-white/20 text-xs font-bold cursor-pointer"
-              >
-                거절
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Multiplayer System Notice Toast */}
-        {multiplayer.notice && (
-          <div className="fixed bottom-4 left-4 z-50 pointer-events-none">
-            <div className="px-3.5 py-2 rounded-xl bg-slate-900/95 text-white border border-sky-400/40 text-xs font-semibold shadow-xl">
-              {multiplayer.notice}
-            </div>
-          </div>
-        )}
       </div>
       </APIProvider>
     </AppErrorBoundary>

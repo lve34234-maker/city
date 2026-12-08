@@ -8,10 +8,8 @@ import {
   Play,
   Settings,
   UserPlus,
-  Users,
 } from 'lucide-react';
 import { DestroyedCityEntry } from '../types/city';
-import { CoopRoomState } from '../types/multiplayer';
 
 interface LobbyScreenProps {
   isAuthenticated: boolean;
@@ -19,14 +17,10 @@ interface LobbyScreenProps {
   authError: string | null;
   playerName: string;
   destroyedCities: DestroyedCityEntry[];
-  onlineCount: number;
-  incomingInviteCount: number;
-  activeRoom: CoopRoomState | null;
   currentCityName: string;
   onStartGame: (entry?: DestroyedCityEntry) => void;
   onOpenSettings: () => void;
   onOpenPatchNotes: () => void;
-  onOpenMultiplayer: () => void;
   onLogin: () => void;
   onSignUp: () => void;
   onLogout: () => void;
@@ -39,14 +33,10 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   authError,
   playerName,
   destroyedCities,
-  onlineCount,
-  incomingInviteCount,
-  activeRoom,
   currentCityName,
   onStartGame,
   onOpenSettings,
   onOpenPatchNotes,
-  onOpenMultiplayer,
   onLogin,
   onSignUp,
   onLogout,
@@ -187,11 +177,6 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
             </h1>
           </div>
           <div className="flex items-center gap-2">
-            {activeRoom && (
-              <span className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-xs font-bold shadow">
-                협동 방 연결됨 · {activeRoom.members.length}명 ({activeRoom.cityName})
-              </span>
-            )}
             <span className="px-2.5 py-1 rounded-lg bg-black/70 border border-white/15 text-xs font-semibold text-slate-100">
               선택 도시: {currentCityName}
             </span>
@@ -201,7 +186,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
 
       {/* Bottom Split Area matching Wireframe */}
       <div className="flex-1 min-h-0 px-4 sm:px-6 py-4 sm:py-5 flex flex-col sm:flex-row gap-5 sm:gap-6 bg-slate-50 dark:bg-[#050608]">
-        {/* Bottom-Left Navigation Stack: Settings / Multiplayer / start */}
+        {/* Bottom-Left Navigation Stack: Settings / start */}
         <nav className="sm:w-64 shrink-0 flex flex-row sm:flex-col justify-end items-start gap-2 sm:gap-2.5 pb-1">
           <button
             type="button"
@@ -210,26 +195,6 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
           >
             <Settings className="w-5 h-5 text-slate-500 group-hover:text-orange-500 transition-colors" />
             <span>Settings</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenMultiplayer}
-            className="group flex items-center gap-2.5 px-3 py-1.5 rounded-xl text-left text-xl sm:text-2xl font-bold text-slate-800 hover:text-sky-600 dark:text-slate-100 dark:hover:text-sky-400 hover:bg-slate-200/70 dark:hover:bg-white/5 transition-colors cursor-pointer"
-          >
-            <Users className="w-5 h-5 text-slate-500 group-hover:text-sky-500 transition-colors" />
-            <span>Multiplayer</span>
-            {incomingInviteCount > 0 ? (
-              <span className="px-1.5 py-0.5 rounded-md bg-red-500 text-white text-[11px] font-bold">
-                요청 {incomingInviteCount}
-              </span>
-            ) : (
-              onlineCount > 1 && (
-                <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold">
-                  {onlineCount}명
-                </span>
-              )
-            )}
           </button>
 
           <button

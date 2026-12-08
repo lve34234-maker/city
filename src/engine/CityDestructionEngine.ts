@@ -198,7 +198,6 @@ export interface EngineCallbacks {
   onRealWorldStatus?: (status: { loading: boolean; message: string | null }) => void;
   onPlayModeChange?: (state: GtaBackroomsHudState) => void;
   onCreatureBattleChange?: (battle: CreatureBattleHudState) => void;
-  onWeaponFired?: (weapon: WeaponId, x: number, y: number, z: number) => void;
 }
 
 export class CityDestructionEngine {
@@ -1087,25 +1086,6 @@ export class CityDestructionEngine {
     this.applyAtmosphere();
   }
 
-  public applyRemoteCreature(
-    id: CreatureId,
-    summoned: boolean,
-    eternatusForm?: EternatusForm
-  ) {
-    if (id === 'eternatus' && eternatusForm) {
-      this.eternatusForm = eternatusForm;
-      this.creatureManager?.setEternatusForm(eternatusForm);
-    }
-    this.summonedCreatures[id] = summoned;
-    this.creatureManager?.setSummoned(id, summoned);
-    if (this.creatureManager) {
-      if (this.cityWipedOut && this.creatureManager.getActiveSummonedCount() >= 2) {
-        this.creatureManager.setBattleMode(true);
-      }
-      this.emitBattleState(true);
-    }
-  }
-
   public setUiPaused(paused: boolean) {
     this.uiPaused = paused;
     this.controls.enabled = !paused && this.playMode === 'destruction';
@@ -1119,11 +1099,6 @@ export class CityDestructionEngine {
         this.fpsKeys[k] = false;
       }
     }
-  }
-
-  public fireWeaponRemote(weapon: WeaponId, x: number, y: number, z: number) {
-    if (this.playMode === 'backrooms' || this.playMode === 'backrooms_dead') return;
-    this.fireWeaponAt(new THREE.Vector3(x, y, z), weapon, true);
   }
 
   private applyAtmosphere() {
@@ -1622,17 +1597,14 @@ export class CityDestructionEngine {
       : Math.max(260, Math.min(spec.cooldownMs, 850));
   }
 
-  public fireWeaponAt(target: THREE.Vector3, overrideWeapon?: WeaponId, isRemote = false) {
+  public fireWeaponAt(target: THREE.Vector3, overrideWeapon?: WeaponId) {
     const spec = WEAPON_MAP[overrideWeapon ?? this.activeWeapon];
     if (!spec) return;
 
     const now = performance.now();
-    if (!isRemote) {
-      const effectiveCooldownMs = this.getEffectiveCooldownMs(spec);
-      if (effectiveCooldownMs > 0 && now - this.lastShotTime < effectiveCooldownMs) return;
-      this.lastShotTime = now;
-      this.callbacks.onWeaponFired?.(spec.id, target.x, target.y, target.z);
-    }
+    const effectiveCooldownMs = this.getEffectiveCooldownMs(spec);
+    if (effectiveCooldownMs > 0 && now - this.lastShotTime < effectiveCooldownMs) return;
+    this.lastShotTime = now;
     this.shotsFired += 1;
     this.statsDirty = true;
 
