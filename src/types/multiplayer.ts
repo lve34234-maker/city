@@ -1,4 +1,4 @@
-import { CreatureId, EternatusForm, WeaponId } from './city';
+import { CreatureId, EternatusForm, KoreaCitySpec, WeaponId } from './city';
 
 export interface OnlinePlayer {
   id: string;
@@ -29,6 +29,7 @@ export interface CoopRoomState {
   hostId: string;
   cityId: string;
   cityName: string;
+  citySpec?: KoreaCitySpec | null;
   members: CoopRoomMember[];
 }
 
@@ -45,6 +46,7 @@ export type RemoteGameAction =
   | {
       type: 'city_select';
       cityId: string;
+      citySpec?: KoreaCitySpec | null;
       fromId: string;
       fromName: string;
     }

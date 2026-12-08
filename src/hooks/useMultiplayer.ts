@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CoopInvite, CoopRoomState, OnlinePlayer, RemoteGameAction } from '../types/multiplayer';
-import { CreatureId, EternatusForm, WeaponId } from '../types/city';
+import { CreatureId, EternatusForm, KoreaCitySpec, WeaponId } from '../types/city';
 
 interface UseMultiplayerOptions {
   playerName: string;
   isGuest: boolean;
-  cityId: string;
-  cityName: string;
+  citySpec: KoreaCitySpec;
   onRemoteAction: (action: RemoteGameAction) => void;
   onRoomJoined?: (room: CoopRoomState) => void;
 }
@@ -14,8 +13,7 @@ interface UseMultiplayerOptions {
 export function useMultiplayer({
   playerName,
   isGuest,
-  cityId,
-  cityName,
+  citySpec,
   onRemoteAction,
   onRoomJoined,
 }: UseMultiplayerOptions) {
@@ -25,8 +23,8 @@ export function useMultiplayer({
   const onRoomJoinedRef = useRef(onRoomJoined);
   onRoomJoinedRef.current = onRoomJoined;
 
-  const latestIdentityRef = useRef({ playerName, isGuest, cityId, cityName });
-  latestIdentityRef.current = { playerName, isGuest, cityId, cityName };
+  const latestIdentityRef = useRef({ playerName, isGuest, citySpec });
+  latestIdentityRef.current = { playerName, isGuest, citySpec };
 
   const [connected, setConnected] = useState(false);
   const [selfId, setSelfId] = useState<string | null>(null);
@@ -60,8 +58,11 @@ export function useMultiplayer({
             type: 'hello',
             name: idInfo.playerName,
             isGuest: idInfo.isGuest,
-            cityId: idInfo.cityId,
-            cityName: idInfo.cityName,
+            cityId: idInfo.citySpec.id,
+            cityName: idInfo.citySpec.districtName
+              ? `${idInfo.citySpec.name} (${idInfo.citySpec.districtName})`
+              : idInfo.citySpec.name,
+            citySpec: idInfo.citySpec,
           })
         );
       };
@@ -136,12 +137,13 @@ export function useMultiplayer({
           type: 'profile_update',
           name: playerName,
           isGuest,
-          cityId,
-          cityName,
+          cityId: citySpec.id,
+          cityName: citySpec.districtName ? `${citySpec.name} (${citySpec.districtName})` : citySpec.name,
+          citySpec,
         })
       );
     }
-  }, [playerName, isGuest, cityId, cityName]);
+  }, [playerName, isGuest, citySpec]);
 
   useEffect(() => {
     if (!notice) return;
@@ -185,13 +187,20 @@ export function useMultiplayer({
     );
   }, []);
 
-  const broadcastCitySelect = useCallback((nextCityId: string, nextCityName: string) => {
+  const broadcastCitySelect = useCallback((nextCitySpec: KoreaCitySpec) => {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(
       JSON.stringify({
         type: 'room_action',
-        action: { type: 'city_select', cityId: nextCityId, cityName: nextCityName },
+        action: {
+          type: 'city_select',
+          cityId: nextCitySpec.id,
+          cityName: nextCitySpec.districtName
+            ? `${nextCitySpec.name} (${nextCitySpec.districtName})`
+            : nextCitySpec.name,
+          citySpec: nextCitySpec,
+        },
       })
     );
   }, []);

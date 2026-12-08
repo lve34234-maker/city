@@ -17,6 +17,7 @@ interface PlayerClient {
   isGuest: boolean;
   cityId: string;
   cityName: string;
+  citySpec: unknown;
   roomId: string | null;
   alive: boolean;
 }
@@ -33,6 +34,7 @@ interface CoopRoom {
   hostId: string;
   cityId: string;
   cityName: string;
+  citySpec: unknown;
   memberIds: Set<string>;
 }
 
@@ -94,6 +96,7 @@ function buildRoomPayload(room: CoopRoom) {
     hostId: room.hostId,
     cityId: room.cityId,
     cityName: room.cityName,
+    citySpec: room.citySpec,
     members,
   };
 }
@@ -160,6 +163,7 @@ async function startServer() {
       isGuest: true,
       cityId: 'seoul',
       cityName: '서울특별시',
+      citySpec: null,
       roomId: null,
       alive: true,
     };
@@ -188,6 +192,12 @@ async function startServer() {
         }
         if (typeof msg.cityName === 'string' && msg.cityName.trim()) {
           player.cityName = msg.cityName.trim().slice(0, 64);
+        }
+        if (msg.citySpec && typeof msg.citySpec === 'object') {
+          player.citySpec = msg.citySpec;
+        }
+        if (type === 'hello') {
+          sendJson(ws, { type: 'welcome', selfId: player.id, players: getPublicPlayers() });
         }
         if (player.roomId) {
           const room = rooms.get(player.roomId);
@@ -264,6 +274,7 @@ async function startServer() {
             hostId: inviter.id,
             cityId: inviter.cityId,
             cityName: inviter.cityName,
+            citySpec: inviter.citySpec,
             memberIds: new Set([inviter.id]),
           };
           rooms.set(roomId, room);
@@ -273,6 +284,7 @@ async function startServer() {
         player.roomId = room.roomId;
         player.cityId = room.cityId;
         player.cityName = room.cityName;
+        player.citySpec = room.citySpec;
 
         broadcastRoomUpdate(room);
         broadcastPlayers();
@@ -296,11 +308,15 @@ async function startServer() {
           if (typeof action.cityName === 'string') {
             room.cityName = action.cityName.slice(0, 64);
           }
+          if (action.citySpec && typeof action.citySpec === 'object') {
+            room.citySpec = action.citySpec;
+          }
           for (const memberId of room.memberIds) {
             const member = clients.get(memberId);
             if (member) {
               member.cityId = room.cityId;
               member.cityName = room.cityName;
+              member.citySpec = room.citySpec;
             }
           }
           broadcastRoomUpdate(room);
@@ -337,16 +353,19 @@ async function startServer() {
   });
 
   const heartbeat = setInterval(() => {
+    let pruned = false;
     for (const [id, client] of clients.entries()) {
       if (!client.alive) {
         client.ws.terminate();
         removeFromRoom(id);
         clients.delete(id);
+        pruned = true;
         continue;
       }
       client.alive = false;
       client.ws.ping();
     }
+    if (pruned) broadcastPlayers();
   }, 25000);
 
   wss.on('close', () => clearInterval(heartbeat));

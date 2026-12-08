@@ -196,6 +196,7 @@ export interface GtaBackroomsHudState {
 }
 
 export interface CityDestructionStats {
+  cityId?: string;
   totalSegments: number;
   destroyedSegments: number;
   totalBuildings: number;

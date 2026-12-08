@@ -240,6 +240,7 @@ export class CityDestructionEngine {
   private reflectionIntensity = 0.75;
   private graphicsQuality: GraphicsQuality = 'high';
   private bloomEnabled = true;
+  private uiPaused = false;
 
   private interactionMode: InteractionMode = 'attack';
   private activeWeapon: WeaponId = 'missile';
@@ -1105,6 +1106,21 @@ export class CityDestructionEngine {
     }
   }
 
+  public setUiPaused(paused: boolean) {
+    this.uiPaused = paused;
+    this.controls.enabled = !paused && this.playMode === 'destruction';
+    if (paused) {
+      this.isPointerDown = false;
+      this.isLaserFiring = false;
+      this.laserBeamGroup.visible = false;
+      this.laserRing.visible = false;
+      soundEngine.stopLaserBeamSound();
+      for (const k of Object.keys(this.fpsKeys)) {
+        this.fpsKeys[k] = false;
+      }
+    }
+  }
+
   public fireWeaponRemote(weapon: WeaponId, x: number, y: number, z: number) {
     if (this.playMode === 'backrooms' || this.playMode === 'backrooms_dead') return;
     this.fireWeaponAt(new THREE.Vector3(x, y, z), weapon, true);
@@ -1369,6 +1385,13 @@ export class CityDestructionEngine {
   }
 
   private onKeyDown = (e: KeyboardEvent) => {
+    if (
+      this.uiPaused ||
+      e.target instanceof HTMLInputElement ||
+      e.target instanceof HTMLTextAreaElement
+    ) {
+      return;
+    }
     this.fpsKeys[e.code] = true;
     if (this.playMode === 'fps') {
       if (this.fpsInventoryOpen) return;
@@ -2996,6 +3019,7 @@ export class CityDestructionEngine {
     }
 
     this.callbacks.onStatsChange({
+      cityId: this.currentCity.id,
       totalSegments,
       destroyedSegments,
       totalBuildings,

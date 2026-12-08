@@ -50,6 +50,7 @@ import {
   loadGuestDestroyedCities,
   loadLocalSettings,
   loadUserDestroyedCities,
+  normalizeDocId,
   saveGuestDestroyedCity,
   saveLocalSettings,
   updateUserNickname,
@@ -59,6 +60,20 @@ import {
 
 const HOTBAR_STORAGE_KEY = 'k_city_hotbar_v1';
 const FPS_HOTBAR_STORAGE_KEY = 'k_city_fps_hotbar_v1';
+
+function resolveRecordCityId(entry: DestroyedCityEntry): string {
+  const direct = ALL_CITIES.find((c) => c.id === entry.cityId);
+  if (direct) return direct.id;
+  if (entry.districtName) {
+    const base = ALL_CITIES.find((c) => c.name === entry.cityName);
+    const dist = base?.districts?.find((d) => d.name === entry.districtName);
+    if (base && dist) {
+      return `${base.id}_${dist.name}`;
+    }
+  }
+  const byHash = ALL_CITIES.find((c) => normalizeDocId(c.id) === entry.cityId);
+  return byHash ? byHash.id : entry.cityId;
+}
 
 function loadSavedHotbar(): WeaponId[] {
   try {
@@ -254,6 +269,13 @@ export default function App() {
     saveLocalSettings(settings);
   }, [settings]);
 
+  // Pause 3D OrbitControls / engine keys whenever Lobby or modal overlays are open
+  useEffect(() => {
+    engineRef.current?.setUiPaused(
+      showLobby || settingsOpen || patchNotesOpen || multiplayerOpen
+    );
+  }, [showLobby, settingsOpen, patchNotesOpen, multiplayerOpen]);
+
   // Firebase Auth subscriber & user profile / destroyed city records sync
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
@@ -268,20 +290,29 @@ export default function App() {
         return;
       }
 
+      const defaultNick =
+        user.displayName?.trim() || user.email?.split('@')[0] || '지휘관';
+      setUserNickname(defaultNick);
+
       try {
-        const defaultNick =
-          user.displayName?.trim() || user.email?.split('@')[0] || '지휘관';
         const profile = await ensureUserProfile(user.uid, defaultNick, loadLocalSettings());
         setUserNickname(profile.nickname);
         setSettings(profile.settings);
 
-        const records = await loadUserDestroyedCities(user.uid);
+        const rawRecords = await loadUserDestroyedCities(user.uid);
+        const records = rawRecords.map((r) => ({
+          ...r,
+          cityId: resolveRecordCityId(r),
+        }));
         setDestroyedRecords(records);
         const hist: Record<string, number> = {};
-        for (const r of records) hist[r.cityId] = r.destructionPercent;
+        for (const r of records) {
+          hist[r.cityId] = r.destructionPercent;
+        }
         setCityHistory(hist);
       } catch (err) {
         console.error('Failed to load authenticated profile:', err);
+        setAuthError('계정 기록 동기화 중 오류가 발생했습니다.');
       }
     });
     return () => unsub();
@@ -313,8 +344,9 @@ export default function App() {
       return;
     }
 
+    const normalizedKey = normalizeDocId(city.id);
     setDestroyedRecords((prev) => {
-      const idx = prev.findIndex((item) => item.cityId === entry.cityId);
+      const idx = prev.findIndex((item) => normalizeDocId(item.cityId) === normalizedKey);
       const merged: DestroyedCityEntry =
         idx >= 0
           ? {
@@ -324,10 +356,10 @@ export default function App() {
               shotsFired: Math.max(prev[idx].shotsFired, entry.shotsFired),
             }
           : entry;
-      return [merged, ...prev.filter((item) => item.cityId !== entry.cityId)];
+      return [merged, ...prev.filter((item) => normalizeDocId(item.cityId) !== normalizedKey)];
     });
 
-    const prevSaved = lastSavedStatsRef.current[city.id];
+    const prevSaved = lastSavedStatsRef.current[normalizedKey];
     const deltaPct = prevSaved ? Math.abs(entry.destructionPercent - prevSaved.pct) : 999;
     const deltaShots = prevSaved ? Math.abs(entry.shotsFired - prevSaved.shots) : 999;
     if (!immediate && deltaPct < 1.2 && entry.destructionPercent < 99.9 && deltaShots < 10) {
@@ -335,7 +367,7 @@ export default function App() {
     }
 
     const writeNow = () => {
-      lastSavedStatsRef.current[city.id] = {
+      lastSavedStatsRef.current[normalizedKey] = {
         pct: entry.destructionPercent,
         shots: entry.shotsFired,
       };
@@ -371,11 +403,15 @@ export default function App() {
     try {
       const engine = new CityDestructionEngine(mount, {
         onStatsChange: (nextStats) => {
+          const statsCityId = nextStats.cityId || currentCityRef.current.id;
+          if (statsCityId !== currentCityRef.current.id) {
+            return;
+          }
           setStats(nextStats);
           latestStatsRef.current = nextStats;
           setCityHistory((prev) => ({
             ...prev,
-            [currentCityRef.current.id]: nextStats.destructionPercent,
+            [statsCityId]: nextStats.destructionPercent,
           }));
           persistCurrentDestruction(false);
         },
@@ -404,6 +440,7 @@ export default function App() {
         reflectionIntensity: initSettings.reflectionIntensity,
         graphicsQuality: initSettings.graphicsQuality,
       });
+      engine.setUiPaused(showLobbyRef.current);
       engineRef.current = engine;
 
       return () => {
@@ -437,7 +474,11 @@ export default function App() {
     if (action.type === 'weapon_fire') {
       engineRef.current?.fireWeaponRemote(action.weapon, action.x, action.y, action.z);
     } else if (action.type === 'city_select') {
-      const target = ALL_CITIES.find((c) => c.id === action.cityId);
+      if (playModeRef.current !== 'destruction') {
+        engineRef.current?.exitFpsMode();
+      }
+      const target =
+        action.citySpec || ALL_CITIES.find((c) => c.id === action.cityId);
       if (target) {
         setCurrentCity(target);
         setLandmarkNotice(null);
@@ -460,7 +501,11 @@ export default function App() {
   }, []);
 
   const handleRoomJoined = useCallback((joinedRoom: CoopRoomState) => {
-    const target = ALL_CITIES.find((c) => c.id === joinedRoom.cityId);
+    if (playModeRef.current !== 'destruction') {
+      engineRef.current?.exitFpsMode();
+    }
+    const target =
+      joinedRoom.citySpec || ALL_CITIES.find((c) => c.id === joinedRoom.cityId);
     if (target && target.id !== currentCityRef.current.id) {
       setCurrentCity(target);
       setLandmarkNotice(null);
@@ -473,8 +518,7 @@ export default function App() {
   const multiplayer = useMultiplayer({
     playerName: activeDisplayName,
     isGuest: !authUser,
-    cityId: currentCity.id,
-    cityName: currentCity.name,
+    citySpec: currentCity,
     onRemoteAction: handleRemoteAction,
     onRoomJoined: handleRoomJoined,
   });
@@ -495,7 +539,7 @@ export default function App() {
       setLandmarkNotice(null);
       void engineRef.current?.loadCity(city, true);
       if (multiplayer.room) {
-        multiplayer.broadcastCitySelect(city.id, city.name);
+        multiplayer.broadcastCitySelect(city);
       }
     },
     [multiplayer, persistCurrentDestruction]
@@ -647,8 +691,15 @@ export default function App() {
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      const message = err instanceof Error ? err.message : '로그인에 실패했습니다.';
-      if (!message.includes('popup-closed-by-user')) {
+      const code = (err as { code?: string })?.code || '';
+      const message = err instanceof Error ? err.message : '';
+      if (code === 'auth/popup-closed-by-user' || message.includes('popup-closed-by-user')) {
+        // user cancelled popup cleanly
+      } else if (code === 'auth/popup-blocked' || message.includes('popup-blocked')) {
+        setAuthError('브라우저 팝업이 차단되었습니다. 팝업 허용 후 다시 시도해 주세요.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setAuthError('현재 도메인에서 Google 로그인이 승인되지 않았습니다.');
+      } else {
         setAuthError('Google 로그인 중 오류가 발생했습니다.');
       }
     } finally {
@@ -659,6 +710,7 @@ export default function App() {
   const handleLogout = useCallback(async () => {
     try {
       await signOut(auth);
+      setAuthError(null);
     } catch (err) {
       console.error('Sign out failed:', err);
     }
@@ -676,9 +728,31 @@ export default function App() {
   }, []);
 
   const handleStartGame = useCallback(
-    (cityId?: string) => {
-      if (cityId) {
-        const matched = ALL_CITIES.find((c) => c.id === cityId);
+    (entry?: DestroyedCityEntry) => {
+      if (entry) {
+        let matched = ALL_CITIES.find((c) => c.id === entry.cityId);
+        if (!matched && entry.districtName) {
+          const base = ALL_CITIES.find((c) => c.name === entry.cityName);
+          const d = base?.districts?.find((dist) => dist.name === entry.districtName);
+          if (base && d) {
+            matched = {
+              ...base,
+              id: `${base.id}_${d.name}`,
+              districtName: d.name,
+              lat: d.lat,
+              lng: d.lng,
+              coordinates: `${Math.abs(d.lat).toFixed(4)}°${d.lat >= 0 ? 'N' : 'S'}, ${Math.abs(d.lng).toFixed(4)}°${d.lng >= 0 ? 'E' : 'W'}`,
+              terrain: d.terrainOverride ?? base.terrain,
+              waterDirection: d.waterDirection ?? base.waterDirection,
+              density: Math.min(1.0, Math.max(0.65, base.density + (d.densityBoost ?? 0))),
+              maxHeight: Math.max(11, base.maxHeight + (d.maxHeightBoost ?? 0)),
+              hanokRatio: d.hanokRatio ?? base.hanokRatio,
+              industrialRatio: d.industrialRatio ?? base.industrialRatio,
+            };
+          } else if (base) {
+            matched = base;
+          }
+        }
         if (matched && matched.id !== currentCityRef.current.id) {
           handleSelectCity(matched);
         }
@@ -1107,7 +1181,7 @@ export default function App() {
               type="button"
               onClick={handleEnterFpsMode}
               className={`fixed right-4 z-30 flex items-center gap-2 px-3.5 py-2.5 rounded-2xl bg-[#0c1322]/94 hover:bg-amber-500 text-amber-300 hover:text-slate-950 border border-amber-400/50 hover:border-amber-200 shadow-2xl transition-colors cursor-pointer ${
-                dockCollapsed ? 'bottom-4' : 'bottom-36 xl:bottom-4'
+                dockCollapsed ? 'bottom-4' : 'bottom-36 2xl:bottom-4'
               }`}
               title="눈 아이콘 클릭: 부수는 중인 도시에 사람 1인칭(GTA)으로 들어가기"
             >

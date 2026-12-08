@@ -25,8 +25,20 @@ export const DEFAULT_SETTINGS: GameSettings = {
 };
 
 export function normalizeDocId(rawId: string): string {
-  const cleaned = rawId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
-  return cleaned.length > 0 ? cleaned : 'city_unknown';
+  if (/^[a-zA-Z0-9_-]{1,120}$/.test(rawId)) {
+    return rawId;
+  }
+  // Deterministic 32-bit FNV-1a hash + ASCII prefix so Korean district IDs never collide
+  let hash = 2166136261;
+  for (let i = 0; i < rawId.length; i++) {
+    hash ^= rawId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const asciiPrefix = rawId
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 48);
+  const hex = (hash >>> 0).toString(16).padStart(8, '0');
+  return `${asciiPrefix || 'city'}_${hex}`;
 }
 
 export function loadLocalSettings(): GameSettings {

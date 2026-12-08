@@ -23,7 +23,7 @@ interface LobbyScreenProps {
   incomingInviteCount: number;
   activeRoom: CoopRoomState | null;
   currentCityName: string;
-  onStartGame: (cityId?: string) => void;
+  onStartGame: (entry?: DestroyedCityEntry) => void;
   onOpenSettings: () => void;
   onOpenPatchNotes: () => void;
   onOpenMultiplayer: () => void;
@@ -81,7 +81,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
 
         <div className="flex items-center gap-2 sm:gap-3">
           {authError && (
-            <span className="hidden md:inline text-xs text-red-500 dark:text-red-400">
+            <span className="px-2 py-0.5 rounded bg-red-500/15 border border-red-500/40 text-[11px] font-semibold text-red-600 dark:text-red-300 max-w-[200px] sm:max-w-xs truncate">
               {authError}
             </span>
           )}
@@ -278,7 +278,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                   <button
                     key={item.cityId}
                     type="button"
-                    onClick={() => onStartGame(item.cityId)}
+                    onClick={() => onStartGame(item)}
                     className="text-left rounded-xl p-3 bg-slate-50 hover:bg-slate-100 border border-slate-200 hover:border-orange-400/60 dark:bg-[#1f2127] dark:hover:bg-[#262a33] dark:border-white/10 dark:hover:border-orange-500/60 transition-colors cursor-pointer"
                   >
                     <div className="flex items-start justify-between gap-2">
