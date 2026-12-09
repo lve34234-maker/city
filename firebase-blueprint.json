@@ -33,6 +33,10 @@
         "soundMuted": {
           "type": "boolean"
         },
+        "soundChannels": {
+          "type": "object",
+          "description": "Per-category volume map (explosion, laser, gunfire, creature, vehicle) in 0..1"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -108,6 +112,84 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PublicDestructionRecord": {
+      "title": "PublicDestructionRecord",
+      "description": "Public shared destruction feed entry showing player nickname and city destruction progress without PII.",
+      "type": "object",
+      "properties": {
+        "recordId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "playerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "cityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cityName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "districtName": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "province": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "destructionPercent": {
+          "type": "number"
+        },
+        "destroyedBuildings": {
+          "type": "integer"
+        },
+        "totalBuildings": {
+          "type": "integer"
+        },
+        "shotsFired": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "recordId",
+        "ownerId",
+        "playerName",
+        "cityId",
+        "cityName",
+        "province",
+        "destructionPercent",
+        "destroyedBuildings",
+        "totalBuildings",
+        "shotsFired",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -118,6 +200,10 @@
     "/users/{userId}/destroyedCities/{cityId}": {
       "schema": { "$ref": "#/entities/DestroyedCityRecord" },
       "description": "Subcollection storing city destruction history owned by userId."
+    },
+    "/publicDestructions/{recordId}": {
+      "schema": { "$ref": "#/entities/PublicDestructionRecord" },
+      "description": "Public shared city destruction leaderboard/history visible to all players without exposing PII."
     }
   }
 }

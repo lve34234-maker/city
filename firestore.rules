@@ -30,6 +30,17 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isValidSoundChannels(sc) {
+      return sc is map
+        && sc.keys().hasAll(['explosion', 'laser', 'gunfire', 'creature', 'vehicle'])
+        && sc.keys().hasOnly(['explosion', 'laser', 'gunfire', 'creature', 'vehicle'])
+        && sc.explosion is number && sc.explosion >= 0 && sc.explosion <= 1
+        && sc.laser is number && sc.laser >= 0 && sc.laser <= 1
+        && sc.gunfire is number && sc.gunfire >= 0 && sc.gunfire <= 1
+        && sc.creature is number && sc.creature >= 0 && sc.creature <= 1
+        && sc.vehicle is number && sc.vehicle >= 0 && sc.vehicle <= 1;
+    }
+
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'nickname', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
@@ -40,6 +51,7 @@ service cloud.firestore {
           'reflectionIntensity',
           'soundVolume',
           'soundMuted',
+          'soundChannels',
           'createdAt',
           'updatedAt'
         ])
@@ -51,6 +63,7 @@ service cloud.firestore {
         && (!('reflectionIntensity' in data) || (data.reflectionIntensity is number && data.reflectionIntensity >= 0 && data.reflectionIntensity <= 2))
         && (!('soundVolume' in data) || (data.soundVolume is number && data.soundVolume >= 0 && data.soundVolume <= 1))
         && (!('soundMuted' in data) || data.soundMuted is bool)
+        && (!('soundChannels' in data) || isValidSoundChannels(data.soundChannels))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -96,6 +109,53 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidPublicDestruction(data, recordId) {
+      return data.keys().hasAll([
+          'recordId',
+          'ownerId',
+          'playerName',
+          'cityId',
+          'cityName',
+          'province',
+          'destructionPercent',
+          'destroyedBuildings',
+          'totalBuildings',
+          'shotsFired',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'recordId',
+          'ownerId',
+          'playerName',
+          'cityId',
+          'cityName',
+          'districtName',
+          'province',
+          'destructionPercent',
+          'destroyedBuildings',
+          'totalBuildings',
+          'shotsFired',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.recordId)
+        && data.recordId == recordId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 32
+        && isValidId(data.cityId)
+        && data.cityName is string && data.cityName.size() >= 1 && data.cityName.size() <= 64
+        && (!('districtName' in data) || (data.districtName is string && data.districtName.size() <= 64))
+        && data.province is string && data.province.size() >= 1 && data.province.size() <= 64
+        && data.destructionPercent is number && data.destructionPercent >= 0 && data.destructionPercent <= 100
+        && data.destroyedBuildings is int && data.destroyedBuildings >= 0 && data.destroyedBuildings <= 100000
+        && data.totalBuildings is int && data.totalBuildings >= 0 && data.totalBuildings <= 100000
+        && data.shotsFired is int && data.shotsFired >= 0 && data.shotsFired <= 10000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
       allow list: if false;
@@ -121,6 +181,7 @@ service cloud.firestore {
             'reflectionIntensity',
             'soundVolume',
             'soundMuted',
+            'soundChannels',
             'updatedAt'
           ])
         );
@@ -173,6 +234,46 @@ service cloud.firestore {
           && isOwner(userId)
           && exists(/databases/$(database)/documents/users/$(userId));
       }
+    }
+
+    match /publicDestructions/{recordId} {
+      allow get: if isValidId(recordId)
+        && resource.data.updatedAt >= timestamp.date(2020, 1, 1);
+      allow list: if request.query.limit != null
+        && request.query.limit <= 50
+        && resource.data.updatedAt >= timestamp.date(2020, 1, 1);
+      allow create: if isValidId(recordId)
+        && isVerifiedUser()
+        && isValidPublicDestruction(incoming(), recordId)
+        && incoming().ownerId == request.auth.uid
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(recordId)
+        && isVerifiedUser()
+        && isOwner(existing().ownerId)
+        && isValidPublicDestruction(incoming(), recordId)
+        && incoming().recordId == existing().recordId
+        && incoming().ownerId == existing().ownerId
+        && incoming().cityId == existing().cityId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'playerName',
+            'cityName',
+            'districtName',
+            'province',
+            'destructionPercent',
+            'destroyedBuildings',
+            'totalBuildings',
+            'shotsFired',
+            'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(recordId)
+        && isVerifiedUser()
+        && isOwner(existing().ownerId);
     }
   }
 }

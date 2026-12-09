@@ -208,16 +208,30 @@ export interface CityDestructionStats {
 
 export type ThemeMode = 'dark' | 'light';
 export type GraphicsQuality = 'low' | 'medium' | 'high';
+export type SoundChannelId = 'explosion' | 'laser' | 'gunfire' | 'creature' | 'vehicle';
+
+export interface SoundChannelSettings {
+  explosion: number; // 폭발음 · 건물 붕괴
+  laser: number;     // 레이저 · 플라즈마 · EMP
+  gunfire: number;   // 1인칭 총기 · 타격
+  creature: number;  // 좀비 · 괴수 · 백룸 괴물
+  vehicle: number;   // 자동차 경적 · 주행 · 충돌 · 재해 환경음
+}
 
 export interface GameSettings {
   reflectionIntensity: number;
   soundVolume: number;
   soundMuted: boolean;
+  soundChannels: SoundChannelSettings;
   theme: ThemeMode;
   graphicsQuality: GraphicsQuality;
 }
 
 export interface DestroyedCityEntry {
+  recordId?: string;
+  ownerId?: string;
+  playerName?: string;
+  isMine?: boolean;
   cityId: string;
   cityName: string;
   districtName?: string;
@@ -228,4 +242,3 @@ export interface DestroyedCityEntry {
   shotsFired: number;
   updatedAtMs: number;
 }
-

@@ -1,6 +1,27 @@
 import React from 'react';
-import { Monitor, Moon, Sparkles, Sun, Volume2, VolumeX, X } from 'lucide-react';
-import { GameSettings, GraphicsQuality, ThemeMode } from '../types/city';
+import {
+  Car,
+  Crosshair,
+  Flame,
+  Monitor,
+  Moon,
+  Play,
+  Skull,
+  Sparkles,
+  Sun,
+  Volume2,
+  VolumeX,
+  X,
+  Zap,
+} from 'lucide-react';
+import { soundEngine } from '../engine/sound';
+import {
+  GameSettings,
+  GraphicsQuality,
+  SoundChannelId,
+  SoundChannelSettings,
+  ThemeMode,
+} from '../types/city';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -15,6 +36,50 @@ const QUALITY_OPTIONS: Array<{ id: GraphicsQuality; label: string; desc: string 
   { id: 'high', label: '높음', desc: '고해상도 · 풀 그림자 · HDR 블룸' },
 ];
 
+const SOUND_CHANNELS: Array<{
+  id: SoundChannelId;
+  label: string;
+  desc: string;
+  accent: string;
+  icon: React.ReactNode;
+}> = [
+  {
+    id: 'explosion',
+    label: '폭발 · 건물 붕괴음',
+    desc: '미사일, 핵폭탄, 운석, 화산, 건물 붕괴',
+    accent: 'accent-orange-500',
+    icon: <Flame className="w-3.5 h-3.5 text-orange-500" />,
+  },
+  {
+    id: 'laser',
+    label: '레이저 · 에너지음',
+    desc: '궤도 이온 레이저, 레일건, 플라즈마, EMP',
+    accent: 'accent-cyan-500',
+    icon: <Zap className="w-3.5 h-3.5 text-cyan-500" />,
+  },
+  {
+    id: 'gunfire',
+    label: '총기 · 근접 타격음',
+    desc: '1인칭 권총, 저격총, 샷건, 미니건, 주먹',
+    accent: 'accent-amber-500',
+    icon: <Crosshair className="w-3.5 h-3.5 text-amber-500" />,
+  },
+  {
+    id: 'creature',
+    label: '좀비 · 괴수음',
+    desc: '좀비 감염·신음, 고질라·무한다이노 포효, 백룸 괴물',
+    accent: 'accent-lime-500',
+    icon: <Skull className="w-3.5 h-3.5 text-lime-500" />,
+  },
+  {
+    id: 'vehicle',
+    label: '자동차 · 자연재해음',
+    desc: '자동차 경적·주행·충돌, 지진·태풍·쓰나미',
+    accent: 'accent-sky-500',
+    icon: <Car className="w-3.5 h-3.5 text-sky-500" />,
+  },
+];
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   settings,
@@ -27,20 +92,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const setQuality = (graphicsQuality: GraphicsQuality) =>
     onChange({ ...settings, graphicsQuality });
 
+  const updateChannel = (channel: SoundChannelId, val: number) => {
+    const nextChannels: SoundChannelSettings = {
+      ...settings.soundChannels,
+      [channel]: Math.max(0, Math.min(1, val)),
+    };
+    onChange({ ...settings, soundChannels: nextChannels });
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg rounded-2xl bg-white dark:bg-[#0f1420] border border-slate-200 dark:border-white/15 shadow-2xl overflow-hidden text-slate-900 dark:text-slate-100"
+        className="w-full max-w-xl rounded-2xl bg-white dark:bg-[#0f1420] border border-slate-200 dark:border-white/15 shadow-2xl overflow-hidden text-slate-900 dark:text-slate-100"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-5 py-4 border-b border-slate-200 dark:border-white/10 flex items-center justify-between">
           <div>
             <h2 className="text-lg font-extrabold tracking-tight">설정 (Settings)</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              빛 반사, 소리, 화면 테마 및 3D 그래픽 품질을 조절합니다.
+              빛 반사, 세부 효과음(폭발·레이저·좀비·자동차), 화면 테마 및 3D 그래픽 품질을 조절합니다.
             </p>
           </div>
           <button
@@ -52,7 +125,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        <div className="p-5 space-y-5 max-h-[75vh] overflow-y-auto custom-scrollbar">
+        <div className="p-5 space-y-5 max-h-[76vh] overflow-y-auto custom-scrollbar">
           {/* Light Reflection / Bloom */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
@@ -82,8 +155,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          {/* Sound Volume & Mute */}
-          <div className="space-y-2 pt-3 border-t border-slate-200 dark:border-white/10">
+          {/* Sound Master & Category Channels */}
+          <div className="space-y-3 pt-3 border-t border-slate-200 dark:border-white/10">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-bold">
                 {settings.soundMuted ? (
@@ -91,7 +164,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 ) : (
                   <Volume2 className="w-4 h-4 text-sky-500" />
                 )}
-                <span>소리</span>
+                <span>전체 소리</span>
               </div>
               <div className="flex items-center gap-2">
                 <span className="font-mono-tabular text-xs font-bold text-slate-600 dark:text-slate-300">
@@ -106,10 +179,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       : 'bg-sky-500/15 border-sky-500/40 text-sky-700 dark:text-sky-300'
                   }`}
                 >
-                  {settings.soundMuted ? '음소거 해제' : '음소거'}
+                  {settings.soundMuted ? '음소거 해제' : '전체 음소거'}
                 </button>
               </div>
             </div>
+
             <input
               type="range"
               min={0}
@@ -122,6 +196,71 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               }
               className="w-full accent-sky-500 disabled:opacity-40 cursor-pointer"
             />
+
+            {/* Per-category Sound Mixer */}
+            <div className="rounded-xl bg-slate-50 dark:bg-[#141a28] border border-slate-200 dark:border-white/10 p-3 space-y-3">
+              <div className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
+                카테고리별 세부 소리 조절
+              </div>
+              {SOUND_CHANNELS.map((ch) => {
+                const value = settings.soundChannels?.[ch.id] ?? 1;
+                const pct = Math.round(value * 100);
+                const disabled = settings.soundMuted;
+                return (
+                  <div key={ch.id} className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100">
+                          {ch.icon}
+                          <span>{ch.label}</span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                          {ch.desc}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="font-mono-tabular text-[11px] font-bold w-9 text-right text-slate-600 dark:text-slate-300">
+                          {pct === 0 ? '끔' : `${pct}%`}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => updateChannel(ch.id, pct > 0 ? 0 : 1)}
+                          className="p-1 rounded-md bg-white dark:bg-[#1c2436] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white disabled:opacity-40 cursor-pointer"
+                          title={pct > 0 ? `${ch.label} 끄기` : `${ch.label} 켜기`}
+                        >
+                          {pct === 0 ? (
+                            <VolumeX className="w-3.5 h-3.5 text-red-400" />
+                          ) : (
+                            <Volume2 className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={disabled || pct === 0}
+                          onClick={() => soundEngine.playChannelPreview(ch.id)}
+                          className="flex items-center gap-0.5 px-1.5 py-1 rounded-md bg-white dark:bg-[#1c2436] border border-slate-200 dark:border-white/10 text-[10px] font-bold text-slate-700 dark:text-slate-200 hover:border-orange-400 disabled:opacity-40 cursor-pointer"
+                          title="소리 미리듣기"
+                        >
+                          <Play className="w-2.5 h-2.5 fill-current" />
+                          <span>테스트</span>
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={5}
+                      disabled={disabled}
+                      value={pct}
+                      onChange={(e) => updateChannel(ch.id, Number(e.target.value) / 100)}
+                      className={`w-full h-1.5 ${ch.accent} disabled:opacity-40 cursor-pointer`}
+                    />
+                  </div>
+                );
+              })}
+            </div>
           </div>
 
           {/* Dark Mode / Light Mode */}

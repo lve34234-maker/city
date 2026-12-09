@@ -11,7 +11,14 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  User,
+} from 'firebase/auth';
 import { auth, googleProvider } from './firebase';
 import { ALL_CITIES, KOREA_CITIES } from './data/koreaCities';
 import { DEFAULT_HOTBAR_IDS, WEAPON_MAP } from './data/weapons';
@@ -44,6 +51,7 @@ import {
   ensureUserProfile,
   loadGuestDestroyedCities,
   loadLocalSettings,
+  loadPublicDestroyedCities,
   loadUserDestroyedCities,
   normalizeDocId,
   saveGuestDestroyedCity,
@@ -187,10 +195,12 @@ export default function App() {
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [canRetryRedirect, setCanRetryRedirect] = useState(false);
   const [userNickname, setUserNickname] = useState('지휘관');
   const [destroyedRecords, setDestroyedRecords] = useState<DestroyedCityEntry[]>(
     loadGuestDestroyedCities
   );
+  const [publicDestroyedRecords, setPublicDestroyedRecords] = useState<DestroyedCityEntry[]>([]);
 
   const [currentCity, setCurrentCity] = useState<KoreaCitySpec>(KOREA_CITIES[0]);
   const [hotbarWeapons, setHotbarWeapons] = useState<WeaponId[]>(loadSavedHotbar);
@@ -239,6 +249,9 @@ export default function App() {
   const authUserRef = useRef(authUser);
   authUserRef.current = authUser;
 
+  const userNicknameRef = useRef(userNickname);
+  userNicknameRef.current = userNickname;
+
   const latestStatsRef = useRef(stats);
   latestStatsRef.current = stats;
 
@@ -252,6 +265,7 @@ export default function App() {
     document.documentElement.classList.toggle('dark', settings.theme === 'dark');
     soundEngine.setMuted(settings.soundMuted);
     soundEngine.setVolume(settings.soundVolume);
+    soundEngine.setChannelVolumes(settings.soundChannels);
     engineRef.current?.applyVisualSettings({
       reflectionIntensity: settings.reflectionIntensity,
       graphicsQuality: settings.graphicsQuality,
@@ -266,9 +280,40 @@ export default function App() {
     );
   }, [showLobby, settingsOpen, patchNotesOpen]);
 
+  const refreshPublicRecords = useCallback(async (uid?: string | null) => {
+    try {
+      const rawPublic = await loadPublicDestroyedCities(uid ?? authUserRef.current?.uid ?? null);
+      const resolved = rawPublic.map((r) => ({
+        ...r,
+        cityId: resolveRecordCityId(r),
+      }));
+      setPublicDestroyedRecords(resolved);
+    } catch (err) {
+      console.error('Failed to load shared destroyed cities:', err);
+    }
+  }, []);
+
+  // Load shared public destruction records immediately on startup
+  useEffect(() => {
+    void refreshPublicRecords(null);
+  }, [refreshPublicRecords]);
+
   // Firebase Auth subscriber & user profile / destroyed city records sync
   useEffect(() => {
     if (!auth) return;
+    googleProvider?.setCustomParameters({ prompt: 'select_account' });
+
+    void getRedirectResult(auth).catch((err) => {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/unauthorized-domain') {
+        setAuthError('현재 도메인이 Firebase 승인 도메인에 등록되어 있지 않습니다.');
+      } else if (code === 'auth/operation-not-allowed') {
+        setAuthError('Firebase 콘솔에서 Google 로그인 제공업체가 활성화되어 있지 않습니다.');
+      } else if (code && code !== 'auth/popup-closed-by-user') {
+        setAuthError(`Google 로그인 리다이렉트 처리 중 오류가 발생했습니다. (${code})`);
+      }
+    });
+
     const unsub = onAuthStateChanged(auth, async (user) => {
       setAuthUser(user);
       if (!user) {
@@ -278,9 +323,12 @@ export default function App() {
         const hist: Record<string, number> = {};
         for (const r of guestRecords) hist[r.cityId] = r.destructionPercent;
         setCityHistory(hist);
+        void refreshPublicRecords(null);
         return;
       }
 
+      setAuthError(null);
+      setCanRetryRedirect(false);
       const defaultNick =
         user.displayName?.trim() || user.email?.split('@')[0] || '지휘관';
       setUserNickname(defaultNick);
@@ -290,7 +338,7 @@ export default function App() {
         setUserNickname(profile.nickname);
         setSettings(profile.settings);
 
-        const rawRecords = await loadUserDestroyedCities(user.uid);
+        const rawRecords = await loadUserDestroyedCities(user.uid, profile.nickname);
         const records = rawRecords.map((r) => ({
           ...r,
           cityId: resolveRecordCityId(r),
@@ -301,85 +349,95 @@ export default function App() {
           hist[r.cityId] = r.destructionPercent;
         }
         setCityHistory(hist);
+        void refreshPublicRecords(user.uid);
       } catch (err) {
         console.error('Failed to load authenticated profile:', err);
         setAuthError('계정 기록 동기화 중 오류가 발생했습니다.');
       }
     });
     return () => unsub();
-  }, []);
+  }, [refreshPublicRecords]);
 
-  const persistCurrentDestruction = useCallback((immediate = false) => {
-    const city = currentCityRef.current;
-    const st = latestStatsRef.current;
-    if (st.destructionPercent < 0.5 && st.destroyedBuildings === 0 && st.shotsFired === 0) {
-      return;
-    }
-
-    const entry: DestroyedCityEntry = {
-      cityId: city.id,
-      cityName: city.name,
-      districtName: city.districtName,
-      province: city.province,
-      destructionPercent: Number(st.destructionPercent.toFixed(1)),
-      destroyedBuildings: st.destroyedBuildings,
-      totalBuildings: st.totalBuildings,
-      shotsFired: st.shotsFired,
-      updatedAtMs: Date.now(),
-    };
-
-    const user = authUserRef.current;
-    if (!user) {
-      const next = saveGuestDestroyedCity(entry);
-      setDestroyedRecords(next);
-      return;
-    }
-
-    const normalizedKey = normalizeDocId(city.id);
-    setDestroyedRecords((prev) => {
-      const idx = prev.findIndex((item) => normalizeDocId(item.cityId) === normalizedKey);
-      const merged: DestroyedCityEntry =
-        idx >= 0
-          ? {
-              ...entry,
-              destructionPercent: Math.max(prev[idx].destructionPercent, entry.destructionPercent),
-              destroyedBuildings: Math.max(prev[idx].destroyedBuildings, entry.destroyedBuildings),
-              shotsFired: Math.max(prev[idx].shotsFired, entry.shotsFired),
-            }
-          : entry;
-      return [merged, ...prev.filter((item) => normalizeDocId(item.cityId) !== normalizedKey)];
-    });
-
-    const prevSaved = lastSavedStatsRef.current[normalizedKey];
-    const deltaPct = prevSaved ? Math.abs(entry.destructionPercent - prevSaved.pct) : 999;
-    const deltaShots = prevSaved ? Math.abs(entry.shotsFired - prevSaved.shots) : 999;
-    if (!immediate && deltaPct < 1.2 && entry.destructionPercent < 99.9 && deltaShots < 10) {
-      return;
-    }
-
-    const writeNow = () => {
-      lastSavedStatsRef.current[normalizedKey] = {
-        pct: entry.destructionPercent,
-        shots: entry.shotsFired,
-      };
-      void upsertUserDestroyedCity(user.uid, entry).catch((err) => {
-        console.error('Failed to persist destroyed city:', err);
-      });
-    };
-
-    if (immediate) {
-      if (recordSaveTimerRef.current) {
-        window.clearTimeout(recordSaveTimerRef.current);
-        recordSaveTimerRef.current = null;
+  const persistCurrentDestruction = useCallback(
+    (immediate = false) => {
+      const city = currentCityRef.current;
+      const st = latestStatsRef.current;
+      if (st.destructionPercent < 0.5 && st.destroyedBuildings === 0 && st.shotsFired === 0) {
+        return;
       }
-      writeNow();
-    } else if (!recordSaveTimerRef.current) {
-      recordSaveTimerRef.current = window.setTimeout(() => {
-        recordSaveTimerRef.current = null;
+
+      const user = authUserRef.current;
+      const currentName = user ? userNicknameRef.current : '게스트';
+
+      const entry: DestroyedCityEntry = {
+        cityId: city.id,
+        cityName: city.name,
+        districtName: city.districtName,
+        province: city.province,
+        playerName: currentName,
+        isMine: true,
+        destructionPercent: Number(st.destructionPercent.toFixed(1)),
+        destroyedBuildings: st.destroyedBuildings,
+        totalBuildings: st.totalBuildings,
+        shotsFired: st.shotsFired,
+        updatedAtMs: Date.now(),
+      };
+
+      if (!user) {
+        const next = saveGuestDestroyedCity(entry);
+        setDestroyedRecords(next);
+        return;
+      }
+
+      const normalizedKey = normalizeDocId(city.id);
+      setDestroyedRecords((prev) => {
+        const idx = prev.findIndex((item) => normalizeDocId(item.cityId) === normalizedKey);
+        const merged: DestroyedCityEntry =
+          idx >= 0
+            ? {
+                ...entry,
+                destructionPercent: Math.max(prev[idx].destructionPercent, entry.destructionPercent),
+                destroyedBuildings: Math.max(prev[idx].destroyedBuildings, entry.destroyedBuildings),
+                shotsFired: Math.max(prev[idx].shotsFired, entry.shotsFired),
+              }
+            : entry;
+        return [merged, ...prev.filter((item) => normalizeDocId(item.cityId) !== normalizedKey)];
+      });
+
+      const prevSaved = lastSavedStatsRef.current[normalizedKey];
+      const deltaPct = prevSaved ? Math.abs(entry.destructionPercent - prevSaved.pct) : 999;
+      const deltaShots = prevSaved ? Math.abs(entry.shotsFired - prevSaved.shots) : 999;
+      if (!immediate && deltaPct < 1.2 && entry.destructionPercent < 99.9 && deltaShots < 10) {
+        return;
+      }
+
+      const writeNow = () => {
+        lastSavedStatsRef.current[normalizedKey] = {
+          pct: entry.destructionPercent,
+          shots: entry.shotsFired,
+        };
+        void upsertUserDestroyedCity(user.uid, currentName, entry)
+          .then(() => refreshPublicRecords(user.uid))
+          .catch((err) => {
+            console.error('Failed to persist destroyed city:', err);
+          });
+      };
+
+      if (immediate) {
+        if (recordSaveTimerRef.current) {
+          window.clearTimeout(recordSaveTimerRef.current);
+          recordSaveTimerRef.current = null;
+        }
         writeNow();
-      }, 2400);
-    }
-  }, []);
+      } else if (!recordSaveTimerRef.current) {
+        recordSaveTimerRef.current = window.setTimeout(() => {
+          recordSaveTimerRef.current = null;
+          writeNow();
+        }, 2400);
+      }
+    },
+    [refreshPublicRecords]
+  );
 
   useEffect(() => {
     const onQuotaExceeded = () => setQuotaExceeded(true);
@@ -598,6 +656,7 @@ export default function App() {
     }
     setAuthLoading(true);
     setAuthError(null);
+    setCanRetryRedirect(false);
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
@@ -605,14 +664,46 @@ export default function App() {
       const message = err instanceof Error ? err.message : '';
       if (code === 'auth/popup-closed-by-user' || message.includes('popup-closed-by-user')) {
         // user cancelled popup cleanly
-      } else if (code === 'auth/popup-blocked' || message.includes('popup-blocked')) {
-        setAuthError('브라우저 팝업이 차단되었습니다. 팝업 허용 후 다시 시도해 주세요.');
+      } else if (
+        code === 'auth/popup-blocked' ||
+        code === 'auth/cancelled-popup-request' ||
+        message.includes('popup-blocked')
+      ) {
+        setCanRetryRedirect(true);
+        setAuthError(
+          '브라우저 또는 미리보기 창에서 팝업이 차단되었습니다. 우측 "리다이렉트 로그인 시도" 버튼을 눌러 로그인할 수 있습니다.'
+        );
       } else if (code === 'auth/unauthorized-domain') {
-        setAuthError('현재 도메인에서 Google 로그인이 승인되지 않았습니다.');
+        setAuthError(
+          '현재 접속 도메인이 Firebase 승인 도메인에 등록되지 않았습니다. Firebase Authentication 설정에서 도메인을 허용해 주세요.'
+        );
+      } else if (code === 'auth/operation-not-allowed') {
+        setAuthError(
+          'Firebase 프로젝트의 Google 로그인 제공업체가 비활성화 상태입니다. Firebase 콘솔에서 Google 로그인을 활성화해 주세요.'
+        );
+      } else if (code === 'auth/network-request-failed') {
+        setAuthError('네트워크 연결 오류로 Google 로그인에 실패했습니다. 잠시 후 다시 시도해 주세요.');
       } else {
-        setAuthError('Google 로그인 중 오류가 발생했습니다.');
+        setAuthError(
+          `Google 로그인 중 오류가 발생했습니다.${code ? ` (${code})` : ''}`
+        );
       }
     } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  const handleRedirectAuth = useCallback(async () => {
+    if (!auth || !googleProvider) return;
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      await signInWithRedirect(auth, googleProvider);
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      setAuthError(
+        `리다이렉트 로그인 전환에 실패했습니다.${code ? ` (${code})` : ''}`
+      );
       setAuthLoading(false);
     }
   }, []);
@@ -622,26 +713,38 @@ export default function App() {
     try {
       await signOut(auth);
       setAuthError(null);
+      setCanRetryRedirect(false);
     } catch (err) {
       console.error('Sign out failed:', err);
     }
   }, []);
 
-  const handleUpdateNickname = useCallback(async (nextNick: string) => {
-    const user = authUserRef.current;
-    if (!user) return;
-    try {
-      const saved = await updateUserNickname(user.uid, nextNick);
-      setUserNickname(saved);
-    } catch (err) {
-      console.error('Nickname update error:', err);
-    }
-  }, []);
+  const handleUpdateNickname = useCallback(
+    async (nextNick: string) => {
+      const user = authUserRef.current;
+      if (!user) return;
+      try {
+        const saved = await updateUserNickname(user.uid, nextNick);
+        setUserNickname(saved);
+        userNicknameRef.current = saved;
+        setDestroyedRecords((prev) =>
+          prev.map((item) => ({ ...item, playerName: saved }))
+        );
+        persistCurrentDestruction(true);
+        void refreshPublicRecords(user.uid);
+      } catch (err) {
+        console.error('Nickname update error:', err);
+      }
+    },
+    [persistCurrentDestruction, refreshPublicRecords]
+  );
 
   const handleStartGame = useCallback(
     (entry?: DestroyedCityEntry) => {
       if (entry) {
-        let matched = ALL_CITIES.find((c) => c.id === entry.cityId);
+        let matched = ALL_CITIES.find(
+          (c) => c.id === entry.cityId || normalizeDocId(c.id) === entry.cityId
+        );
         if (!matched && entry.districtName) {
           const base = ALL_CITIES.find((c) => c.name === entry.cityName);
           const d = base?.districts?.find((dist) => dist.name === entry.districtName);
@@ -675,11 +778,12 @@ export default function App() {
 
   const handleReturnToLobby = useCallback(() => {
     persistCurrentDestruction(true);
+    void refreshPublicRecords(authUserRef.current?.uid ?? null);
     setMapModalOpen(false);
     setInventoryOpen(false);
     setFpsInventoryOpen(false);
     setShowLobby(true);
-  }, [persistCurrentDestruction]);
+  }, [persistCurrentDestruction, refreshPublicRecords]);
 
   const handleEnterFpsMode = useCallback(() => {
     if (playModeRef.current !== 'destruction') return;
@@ -1162,14 +1266,17 @@ export default function App() {
             isAuthenticated={Boolean(authUser)}
             authLoading={authLoading}
             authError={authError}
+            canRetryRedirect={canRetryRedirect}
             playerName={activeDisplayName}
             destroyedCities={destroyedRecords}
+            publicDestroyedCities={publicDestroyedRecords}
             currentCityName={currentCityLabel}
             onStartGame={handleStartGame}
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenPatchNotes={() => setPatchNotesOpen(true)}
             onLogin={handleGoogleAuth}
             onSignUp={handleGoogleAuth}
+            onRedirectLogin={handleRedirectAuth}
             onLogout={handleLogout}
             onUpdateNickname={handleUpdateNickname}
           />

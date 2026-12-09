@@ -1002,6 +1002,7 @@ export class CityDestructionEngine {
       }
       this.emitBattleState(true);
       const pose = this.creatureManager.getCreaturePose('eternatus');
+      soundEngine.playCreatureRoar('eternatus', form);
       this.spawnShockwave(
         new THREE.Vector3(pose.pos.x, 0.25, pose.pos.z),
         form === 'eternamax' ? 22 : 12,
@@ -1031,6 +1032,7 @@ export class CityDestructionEngine {
 
     if (next && this.creatureManager) {
       const pose = this.creatureManager.getCreaturePose(id);
+      soundEngine.playCreatureRoar(id, id === 'eternatus' ? this.eternatusForm : undefined);
       const waveColor =
         id === 'godzilla'
           ? '#38bdf8'
@@ -3069,11 +3071,15 @@ export class CityDestructionEngine {
           soundEngine.playZombieInfect();
         }
       );
+      if ((this.builtCity?.pedestrianSystem?.getZombieCount() ?? 0) > 0 && Math.random() < dt * 0.45) {
+        soundEngine.playZombieAmbient(this.playMode === 'fps');
+      }
       this.creatureManager?.update(dt, {
         isSoftwareGl: this.isSoftwareGl,
         onAreaDamage: (center, radius, damage, impulse, colorHex) => {
           this.applyExplosionDamage(center, radius, damage, impulse, colorHex, true);
           this.spawnParticles(center, 10, new THREE.Color(colorHex).getHex(), 11, 1.5);
+          soundEngine.playBuildingCollapse();
         },
         onStepShake: (intensity) => {
           this.shakeIntensity = Math.max(this.shakeIntensity, intensity);
@@ -3450,6 +3456,7 @@ export class CityDestructionEngine {
       car.respawnTimer = 4.5;
       car.vel.set(rayDir.x * 11, 8.8, rayDir.z * 11);
       car.angVel.set((Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14);
+      soundEngine.playVehicleCrashImpact();
       this.spawnParticles(impactPt, 8, 0xfbbf24, 7, 0.85);
       this.spawnFlashCore(impactPt, 2.2, '#fde047', 0.14);
     } else if (envHit) {
@@ -3733,6 +3740,7 @@ export class CityDestructionEngine {
       if (!car.active || car.flung) continue;
       if (car.pos.distanceTo(this.fpsPos) < 2.2) {
         soundEngine.playGtaPunch(true);
+        soundEngine.playVehicleCrashImpact();
         this.gtaHits += 1;
         car.flung = true;
         car.respawnTimer = 4.2;
@@ -3848,14 +3856,21 @@ export class CityDestructionEngine {
       this.fpsPos.y = THREE.MathUtils.damp(this.fpsPos.y, groundY, 16, dt);
     }
 
-    // Check collision against live Traffic Cars -> instant crash to The Backrooms!
-    if (this.fpsGraceTimer <= 0) {
-      for (const car of this.builtCity.trafficCars) {
-        if (!car.active || car.flung) continue;
-        const carSpd = car.currentSpeed ?? car.speed;
-        if (carSpd < 0.9) continue;
-        const dx = this.fpsPos.x - car.pos.x;
-        const dz = this.fpsPos.z - car.pos.z;
+    // Check collision against live Traffic Cars & nearby honk/engine audio
+    for (const car of this.builtCity.trafficCars) {
+      if (!car.active || car.flung) continue;
+      const carSpd = car.currentSpeed ?? car.speed;
+      if (carSpd < 0.9) continue;
+      const dx = this.fpsPos.x - car.pos.x;
+      const dz = this.fpsPos.z - car.pos.z;
+      const flatDistSq = dx * dx + dz * dz;
+      if (flatDistSq < 38) {
+        soundEngine.playVehiclePassBy(carSpd / 5);
+        if (flatDistSq < 18 && Math.random() < dt * 2.2) {
+          soundEngine.playVehicleHorn();
+        }
+      }
+      if (this.fpsGraceTimer <= 0) {
         const cos = Math.cos(-car.rot.y);
         const sin = Math.sin(-car.rot.y);
         const lx = dx * cos - dz * sin;

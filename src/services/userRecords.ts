@@ -4,25 +4,49 @@ import {
   getDoc,
   getDocs,
   limit,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
   where,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { DestroyedCityEntry, GameSettings } from '../types/city';
+import { DestroyedCityEntry, GameSettings, SoundChannelSettings } from '../types/city';
 
 const GUEST_RECORDS_KEY = 'k_city_guest_destroyed_v1';
 const SETTINGS_STORAGE_KEY = 'k_city_settings_v1';
+
+export const DEFAULT_SOUND_CHANNELS: SoundChannelSettings = {
+  explosion: 1,
+  laser: 1,
+  gunfire: 1,
+  creature: 1,
+  vehicle: 1,
+};
 
 export const DEFAULT_SETTINGS: GameSettings = {
   reflectionIntensity: 0.75,
   soundVolume: 0.85,
   soundMuted: false,
+  soundChannels: { ...DEFAULT_SOUND_CHANNELS },
   theme: 'dark',
   graphicsQuality: 'high',
 };
+
+function sanitizeSoundChannels(raw: unknown): SoundChannelSettings {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const clamp = (val: unknown, fb: number) =>
+    typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.min(1, val)) : fb;
+  return {
+    explosion: clamp(obj.explosion, DEFAULT_SOUND_CHANNELS.explosion),
+    laser: clamp(obj.laser, DEFAULT_SOUND_CHANNELS.laser),
+    gunfire: clamp(obj.gunfire, DEFAULT_SOUND_CHANNELS.gunfire),
+    creature: clamp(obj.creature, DEFAULT_SOUND_CHANNELS.creature),
+    vehicle: clamp(obj.vehicle, DEFAULT_SOUND_CHANNELS.vehicle),
+  };
+}
 
 export function normalizeDocId(rawId: string): string {
   if (/^[a-zA-Z0-9_-]{1,120}$/.test(rawId)) {
@@ -44,7 +68,7 @@ export function normalizeDocId(rawId: string): string {
 export function loadLocalSettings(): GameSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_SETTINGS };
+    if (!raw) return { ...DEFAULT_SETTINGS, soundChannels: { ...DEFAULT_SOUND_CHANNELS } };
     const parsed = JSON.parse(raw) as Partial<GameSettings>;
     return {
       reflectionIntensity:
@@ -56,6 +80,7 @@ export function loadLocalSettings(): GameSettings {
           ? Math.max(0, Math.min(1, parsed.soundVolume))
           : DEFAULT_SETTINGS.soundVolume,
       soundMuted: Boolean(parsed.soundMuted),
+      soundChannels: sanitizeSoundChannels(parsed.soundChannels),
       theme: parsed.theme === 'light' ? 'light' : 'dark',
       graphicsQuality:
         parsed.graphicsQuality === 'low' ||
@@ -65,7 +90,7 @@ export function loadLocalSettings(): GameSettings {
           : 'high',
     };
   } catch {
-    return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, soundChannels: { ...DEFAULT_SOUND_CHANNELS } };
   }
 }
 
@@ -88,6 +113,11 @@ export function loadGuestDestroyedCities(): DestroyedCityEntry[] {
         (item): item is DestroyedCityEntry =>
           item && typeof item.cityId === 'string' && typeof item.cityName === 'string'
       )
+      .map((item) => ({
+        ...item,
+        playerName: item.playerName || '게스트',
+        isMine: true,
+      }))
       .sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
   } catch {
     return [];
@@ -96,17 +126,23 @@ export function loadGuestDestroyedCities(): DestroyedCityEntry[] {
 
 export function saveGuestDestroyedCity(entry: DestroyedCityEntry): DestroyedCityEntry[] {
   const existing = loadGuestDestroyedCities();
-  const prevIdx = existing.findIndex((item) => item.cityId === entry.cityId);
+  const prevIdx = existing.findIndex(
+    (item) => normalizeDocId(item.cityId) === normalizeDocId(entry.cityId)
+  );
   const nextEntry: DestroyedCityEntry =
     prevIdx >= 0
       ? {
           ...entry,
+          playerName: '게스트',
+          isMine: true,
           destructionPercent: Math.max(existing[prevIdx].destructionPercent, entry.destructionPercent),
           destroyedBuildings: Math.max(existing[prevIdx].destroyedBuildings, entry.destroyedBuildings),
           shotsFired: Math.max(existing[prevIdx].shotsFired, entry.shotsFired),
         }
-      : entry;
-  const filtered = existing.filter((item) => item.cityId !== entry.cityId);
+      : { ...entry, playerName: '게스트', isMine: true };
+  const filtered = existing.filter(
+    (item) => normalizeDocId(item.cityId) !== normalizeDocId(entry.cityId)
+  );
   const next = [nextEntry, ...filtered].slice(0, 40);
   try {
     localStorage.setItem(GUEST_RECORDS_KEY, JSON.stringify(next));
@@ -150,6 +186,9 @@ export async function ensureUserProfile(
             typeof data.soundMuted === 'boolean'
               ? data.soundMuted
               : fallbackSettings.soundMuted,
+          soundChannels: data.soundChannels
+            ? sanitizeSoundChannels(data.soundChannels)
+            : sanitizeSoundChannels(fallbackSettings.soundChannels),
           theme: data.theme === 'light' ? 'light' : 'dark',
           graphicsQuality:
             data.graphicsQuality === 'low' ||
@@ -169,6 +208,7 @@ export async function ensureUserProfile(
       reflectionIntensity: Math.max(0, Math.min(2, fallbackSettings.reflectionIntensity)),
       soundVolume: Math.max(0, Math.min(1, fallbackSettings.soundVolume)),
       soundMuted: Boolean(fallbackSettings.soundMuted),
+      soundChannels: sanitizeSoundChannels(fallbackSettings.soundChannels),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -204,6 +244,7 @@ export async function updateUserSettings(uid: string, settings: GameSettings): P
       reflectionIntensity: Math.max(0, Math.min(2, settings.reflectionIntensity)),
       soundVolume: Math.max(0, Math.min(1, settings.soundVolume)),
       soundMuted: Boolean(settings.soundMuted),
+      soundChannels: sanitizeSoundChannels(settings.soundChannels),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -211,7 +252,10 @@ export async function updateUserSettings(uid: string, settings: GameSettings): P
   }
 }
 
-export async function loadUserDestroyedCities(uid: string): Promise<DestroyedCityEntry[]> {
+export async function loadUserDestroyedCities(
+  uid: string,
+  playerName: string
+): Promise<DestroyedCityEntry[]> {
   if (!db) return [];
   const path = `users/${uid}/destroyedCities`;
   try {
@@ -226,9 +270,13 @@ export async function loadUserDestroyedCities(uid: string): Promise<DestroyedCit
       const d = docSnap.data();
       const updatedTs = d.updatedAt as { toMillis?: () => number } | undefined;
       items.push({
+        ownerId: uid,
+        playerName,
+        isMine: true,
         cityId: String(d.cityId || docSnap.id),
         cityName: String(d.cityName || '알 수 없는 도시'),
-        districtName: typeof d.districtName === 'string' && d.districtName ? d.districtName : undefined,
+        districtName:
+          typeof d.districtName === 'string' && d.districtName ? d.districtName : undefined,
         province: String(d.province || ''),
         destructionPercent: Number(d.destructionPercent || 0),
         destroyedBuildings: Number(d.destroyedBuildings || 0),
@@ -244,12 +292,59 @@ export async function loadUserDestroyedCities(uid: string): Promise<DestroyedCit
   }
 }
 
-export async function upsertUserDestroyedCity(uid: string, entry: DestroyedCityEntry): Promise<void> {
+const PUBLIC_RECORDS_MIN_EPOCH = Timestamp.fromMillis(Date.UTC(2020, 0, 1));
+
+export async function loadPublicDestroyedCities(currentUid?: string | null): Promise<DestroyedCityEntry[]> {
+  if (!db) return [];
+  const path = 'publicDestructions';
+  try {
+    const q = query(
+      collection(db, 'publicDestructions'),
+      where('updatedAt', '>=', PUBLIC_RECORDS_MIN_EPOCH),
+      orderBy('updatedAt', 'desc'),
+      limit(50)
+    );
+    const snap = await getDocs(q);
+    const items: DestroyedCityEntry[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      const updatedTs = d.updatedAt as { toMillis?: () => number } | undefined;
+      const ownerId = typeof d.ownerId === 'string' ? d.ownerId : undefined;
+      items.push({
+        recordId: String(d.recordId || docSnap.id),
+        ownerId,
+        playerName: typeof d.playerName === 'string' && d.playerName ? d.playerName : '플레이어',
+        isMine: Boolean(currentUid && ownerId && currentUid === ownerId),
+        cityId: String(d.cityId || ''),
+        cityName: String(d.cityName || '알 수 없는 도시'),
+        districtName:
+          typeof d.districtName === 'string' && d.districtName ? d.districtName : undefined,
+        province: String(d.province || ''),
+        destructionPercent: Number(d.destructionPercent || 0),
+        destroyedBuildings: Number(d.destroyedBuildings || 0),
+        totalBuildings: Number(d.totalBuildings || 0),
+        shotsFired: Number(d.shotsFired || 0),
+        updatedAtMs: typeof updatedTs?.toMillis === 'function' ? updatedTs.toMillis() : Date.now(),
+      });
+    });
+    items.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    return items;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function upsertUserDestroyedCity(
+  uid: string,
+  playerName: string,
+  entry: DestroyedCityEntry
+): Promise<void> {
   if (!db) return;
   const docId = normalizeDocId(entry.cityId);
   const path = `users/${uid}/destroyedCities/${docId}`;
   const ref = doc(db, 'users', uid, 'destroyedCities', docId);
 
+  const safePlayerName = (playerName.trim() || '지휘관').slice(0, 32);
   const safeCityName = (entry.cityName || '도시').slice(0, 64);
   const safeProvince = (entry.province || '대한민국').slice(0, 64);
   const safeDistrict = entry.districtName ? entry.districtName.slice(0, 64) : undefined;
@@ -260,6 +355,11 @@ export async function upsertUserDestroyedCity(uid: string, entry: DestroyedCityE
 
   try {
     const existingSnap = await getDoc(ref);
+    let mergedPercent = safePercent;
+    let mergedBuildings = safeDestroyedBuildings;
+    let mergedTotal = safeTotalBuildings;
+    let mergedShots = safeShots;
+
     if (!existingSnap.exists()) {
       const payload: Record<string, unknown> = {
         cityId: docId,
@@ -279,16 +379,17 @@ export async function upsertUserDestroyedCity(uid: string, entry: DestroyedCityE
       await setDoc(ref, payload);
     } else {
       const prev = existingSnap.data();
-      const mergedPercent = Math.max(Number(prev.destructionPercent || 0), safePercent);
-      const mergedBuildings = Math.max(Number(prev.destroyedBuildings || 0), safeDestroyedBuildings);
-      const mergedShots = Math.max(Number(prev.shotsFired || 0), safeShots);
+      mergedPercent = Math.max(Number(prev.destructionPercent || 0), safePercent);
+      mergedBuildings = Math.max(Number(prev.destroyedBuildings || 0), safeDestroyedBuildings);
+      mergedTotal = Math.max(Number(prev.totalBuildings || 0), safeTotalBuildings);
+      mergedShots = Math.max(Number(prev.shotsFired || 0), safeShots);
 
       const updatePayload: Record<string, unknown> = {
         cityName: safeCityName,
         province: safeProvince,
         destructionPercent: mergedPercent,
         destroyedBuildings: mergedBuildings,
-        totalBuildings: Math.max(Number(prev.totalBuildings || 0), safeTotalBuildings),
+        totalBuildings: mergedTotal,
         shotsFired: mergedShots,
         updatedAt: serverTimestamp(),
       };
@@ -296,6 +397,52 @@ export async function upsertUserDestroyedCity(uid: string, entry: DestroyedCityE
         updatePayload.districtName = safeDistrict;
       }
       await updateDoc(ref, updatePayload);
+    }
+
+    // Also mirror to shared /publicDestructions so other players see it in "지금까지 파괴된 곳"
+    const publicRecordId = normalizeDocId(`${uid}_${docId}`);
+    const publicPath = `publicDestructions/${publicRecordId}`;
+    const publicRef = doc(db, 'publicDestructions', publicRecordId);
+    try {
+      const pubSnap = await getDoc(publicRef);
+      if (!pubSnap.exists()) {
+        const pubPayload: Record<string, unknown> = {
+          recordId: publicRecordId,
+          ownerId: uid,
+          playerName: safePlayerName,
+          cityId: docId,
+          cityName: safeCityName,
+          province: safeProvince,
+          destructionPercent: mergedPercent,
+          destroyedBuildings: mergedBuildings,
+          totalBuildings: mergedTotal,
+          shotsFired: mergedShots,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        if (safeDistrict) {
+          pubPayload.districtName = safeDistrict;
+        }
+        await setDoc(publicRef, pubPayload);
+      } else {
+        const prevPub = pubSnap.data();
+        const pubUpdate: Record<string, unknown> = {
+          playerName: safePlayerName,
+          cityName: safeCityName,
+          province: safeProvince,
+          destructionPercent: Math.max(Number(prevPub.destructionPercent || 0), mergedPercent),
+          destroyedBuildings: Math.max(Number(prevPub.destroyedBuildings || 0), mergedBuildings),
+          totalBuildings: Math.max(Number(prevPub.totalBuildings || 0), mergedTotal),
+          shotsFired: Math.max(Number(prevPub.shotsFired || 0), mergedShots),
+          updatedAt: serverTimestamp(),
+        };
+        if (safeDistrict) {
+          pubUpdate.districtName = safeDistrict;
+        }
+        await updateDoc(publicRef, pubUpdate);
+      }
+    } catch (pubError) {
+      handleFirestoreError(pubError, OperationType.WRITE, publicPath);
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
