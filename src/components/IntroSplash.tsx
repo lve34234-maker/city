@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Heart } from 'lucide-react';
 
 interface IntroSplashProps {
   onComplete: () => void;
@@ -8,7 +9,6 @@ type SplashPhase = 'init' | 'reveal' | 'exit';
 
 export const IntroSplash: React.FC<IntroSplashProps> = ({ onComplete }) => {
   const [phase, setPhase] = useState<SplashPhase>('init');
-  const [imgReady, setImgReady] = useState(false);
   const completedRef = useRef(false);
   const onCompleteRef = useRef(onComplete);
   onCompleteRef.current = onComplete;
@@ -36,13 +36,6 @@ export const IntroSplash: React.FC<IntroSplashProps> = ({ onComplete }) => {
   }, [clearTimers]);
 
   useEffect(() => {
-    const fallback = window.setTimeout(() => setImgReady(true), 350);
-    return () => window.clearTimeout(fallback);
-  }, []);
-
-  useEffect(() => {
-    if (!imgReady) return;
-
     const prefersReduced =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -67,7 +60,7 @@ export const IntroSplash: React.FC<IntroSplashProps> = ({ onComplete }) => {
       window.cancelAnimationFrame(raf2);
       if (holdId) window.clearTimeout(holdId);
     };
-  }, [imgReady, triggerExit]);
+  }, [triggerExit]);
 
   useEffect(() => {
     return () => clearTimers();
@@ -104,19 +97,26 @@ export const IntroSplash: React.FC<IntroSplashProps> = ({ onComplete }) => {
           transform: phase === 'reveal' ? 'scale(1)' : 'scale(0.92)',
           transition: `transform ${durationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`,
         }}
-        className="relative w-[min(58vw,270px)] h-[min(58vw,270px)] rounded-full overflow-hidden bg-black shadow-2xl"
+        className="flex flex-col items-center justify-center text-center"
       >
-        <img
-          src="/assets/aistudio/image_78f64ff1.png"
-          alt="6·3 도시 파괴 시뮬레이터 로고"
-          referrerPolicy="no-referrer"
-          onLoad={() => setImgReady(true)}
-          onError={() => setImgReady(true)}
-          className="w-full h-full object-cover scale-[1.03] pointer-events-none"
-        />
+        <div className="relative flex flex-col items-center justify-center px-10 py-8 sm:px-14 sm:py-10 rounded-3xl border border-white/15 bg-white/[0.03] shadow-2xl">
+          <div className="font-mono-tabular text-6xl sm:text-8xl font-black tracking-tighter text-white leading-none">
+            6-3
+          </div>
+
+          <div className="my-4 flex items-center gap-2.5 w-32 sm:w-40">
+            <span className="h-px flex-1 bg-white/25" />
+            <Heart className="w-4 h-4 text-rose-500 fill-rose-500 shrink-0" />
+            <span className="h-px flex-1 bg-white/25" />
+          </div>
+
+          <p className="text-xl sm:text-3xl font-extrabold tracking-tight text-white whitespace-nowrap">
+            김나윤선생님 사랑해요
+          </p>
+        </div>
       </div>
 
-      <span className="mt-8 text-xs tracking-wider text-white/45">
+      <span className="mt-8 text-xs tracking-wider text-white/40">
         클릭하여 건너뛰기
       </span>
     </div>
