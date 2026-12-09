@@ -1414,7 +1414,7 @@ export class CityDestructionEngine {
   };
 
   private onCanvasWheel = (e: WheelEvent) => {
-    if (this.playMode !== 'fps' || this.fpsInventoryOpen || !this.isSniperClassWeapon()) {
+    if (this.uiPaused || this.playMode !== 'fps' || this.fpsInventoryOpen || !this.isSniperClassWeapon()) {
       return;
     }
     e.preventDefault();
@@ -1493,6 +1493,10 @@ export class CityDestructionEngine {
   }
 
   private onPointerMove = (e: PointerEvent) => {
+    if (this.uiPaused) {
+      this.reticleMesh.visible = false;
+      return;
+    }
     if (this.playMode === 'fps' || this.playMode === 'backrooms') {
       const zoomSensScale =
         this.playMode === 'fps'
@@ -1539,6 +1543,7 @@ export class CityDestructionEngine {
   };
 
   private onPointerDown = (e: PointerEvent) => {
+    if (this.uiPaused) return;
     if (this.playMode === 'fps' || this.playMode === 'backrooms') {
       // Support right-click (2), left-click (0), or touch drag for camera look
       if (e.button === 2 || e.button === 0 || e.pointerType !== 'mouse') {
@@ -3237,18 +3242,31 @@ export class CityDestructionEngine {
     this.fpsMuzzleLight.intensity = 0;
     this.fpsCurrentFov = 68;
     this.fpsStrafeTilt = 0;
+    this.fpsVelY = 0;
+    this.fpsOnGround = true;
     this.fpsAiming = false;
     this.fpsAimBlend = 0;
     this.fpsRangeMeters = null;
+    this.virtualSprint = false;
     this.joystickVec.set(0, 0);
+    for (const k of Object.keys(this.fpsKeys)) {
+      this.fpsKeys[k] = false;
+    }
     if (document.pointerLockElement === this.renderer.domElement) {
       document.exitPointerLock?.();
     }
 
     this.camera.near = 0.5;
     this.camera.fov = 48;
+    this.camera.up.set(0, 1, 0);
+    this.camera.rotation.order = 'XYZ';
+    this.camera.rotation.z = 0;
     this.camera.updateProjectionMatrix();
-    this.controls.enabled = true;
+
+    this.applyAtmosphere();
+    this.controls.target.set(this.fpsPos.x, 4, this.fpsPos.z);
+    this.controls.enabled = !this.uiPaused;
+    this.controls.update();
     this.setInteractionMode(this.interactionMode);
 
     this.camPresetActive = true;
@@ -4264,6 +4282,17 @@ export class CityDestructionEngine {
     if (status.caughtPlayer) {
       this.playMode = 'backrooms_dead';
       this.backroomsDeathTimer = 2.6;
+      this.fpsDragLooking = false;
+      this.fpsDragButton = -1;
+      this.joystickVec.set(0, 0);
+      this.virtualSprint = false;
+      for (const k of Object.keys(this.fpsKeys)) {
+        this.fpsKeys[k] = false;
+      }
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+      this.renderer.domElement.style.cursor = 'default';
       soundEngine.playMonsterJumpscare();
       this.emitHudState(true);
     }
@@ -4280,24 +4309,56 @@ export class CityDestructionEngine {
       this.backroomsSession = null;
     }
 
+    // IMPORTANT: Switch playMode to 'destruction' BEFORE calling applyAtmosphere(),
+    // because applyAtmosphere() early-returns while playMode is 'backrooms' / 'backrooms_dead'.
+    this.playMode = 'destruction';
+    this.crashFlashTimer = 0;
+    this.backroomsSurvivedSec = 0;
+    this.backroomsMonsterDist = 99;
+    this.fpsDragLooking = false;
+    this.fpsDragButton = -1;
+    this.fpsVelY = 0;
+    this.fpsOnGround = true;
+    this.fpsPitch = 0;
+    this.fpsYaw = 0;
+    this.fpsCurrentFov = 48;
+    this.fpsStrafeTilt = 0;
+    this.fpsStamina = 100;
+    this.fpsMuzzleLight.intensity = 0;
+    this.shakeIntensity = 0;
+    this.virtualSprint = false;
+    this.joystickVec.set(0, 0);
+    for (const k of Object.keys(this.fpsKeys)) {
+      this.fpsKeys[k] = false;
+    }
+
+    if (document.pointerLockElement === this.renderer.domElement) {
+      document.exitPointerLock?.();
+    }
+
     if (this.builtCity) this.builtCity.cityGroup.visible = true;
     if (this.creatureManager) this.creatureManager.group.visible = true;
     this.fxGroup.visible = true;
     this.applyAtmosphere();
 
-    this.playMode = 'destruction';
-    this.fpsDragLooking = false;
-    this.joystickVec.set(0, 0);
-    if (document.pointerLockElement === this.renderer.domElement) {
-      document.exitPointerLock?.();
-    }
-
     this.camera.near = 0.5;
     this.camera.fov = 48;
+    this.camera.up.set(0, 1, 0);
+    this.camera.rotation.order = 'XYZ';
+    this.camera.rotation.set(0, 0, 0);
     this.camera.updateProjectionMatrix();
-    this.controls.enabled = true;
+
+    // Immediately snap camera cleanly to aerial view above the city so it never sits inside ground/dark fog
+    this.camPresetActive = false;
+    this.camera.position.set(62, 48, 72);
+    this.controls.target.set(0, 3, 0);
+    this.camera.lookAt(0, 3, 0);
+    this.controls.enabled = !this.uiPaused;
+    this.controls.update();
+
     this.setInteractionMode(this.interactionMode);
-    this.setCameraPreset('aerial');
+    this.reticleMesh.visible = this.interactionMode === 'attack' && this.hasHoverPoint;
+    this.emitStats(true);
     this.emitHudState(true);
   }
 

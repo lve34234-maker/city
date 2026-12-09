@@ -246,6 +246,7 @@ export default function App() {
   }>({ loading: false, message: null });
   const [webglError, setWebglError] = useState<string | null>(null);
   const [quotaExceeded, setQuotaExceeded] = useState(false);
+  const [mapApiNotActivated, setMapApiNotActivated] = useState(false);
 
   const showLobbyRef = useRef(showLobby);
   showLobbyRef.current = showLobby;
@@ -459,8 +460,16 @@ export default function App() {
 
   useEffect(() => {
     const onQuotaExceeded = () => setQuotaExceeded(true);
+    const onApiNotActivated = () => {
+      setMapApiNotActivated(true);
+      setQuotaExceeded(false);
+    };
     window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
-    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    window.addEventListener('gmp-api-not-activated', onApiNotActivated);
+    return () => {
+      window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+      window.removeEventListener('gmp-api-not-activated', onApiNotActivated);
+    };
   }, []);
 
   useEffect(() => {
@@ -796,6 +805,14 @@ export default function App() {
   );
 
   const handleReturnToLobby = useCallback(() => {
+    if (playModeRef.current === 'fps') {
+      engineRef.current?.exitFpsMode();
+    } else if (
+      playModeRef.current === 'backrooms' ||
+      playModeRef.current === 'backrooms_dead'
+    ) {
+      engineRef.current?.finishBackroomsDeath();
+    }
     persistCurrentDestruction(true);
     void refreshPublicRecords(authUserRef.current?.uid ?? null);
     setMapModalOpen(false);
@@ -959,14 +976,8 @@ export default function App() {
     [currentCity.districtName, currentCity.name]
   );
 
-  return (
-    <AppErrorBoundary>
-      <APIProvider
-        apiKey={MAPS_API_KEY}
-        language="ko"
-        libraries={['places', 'marker']}
-      >
-      <div className="relative w-full h-full overflow-hidden bg-slate-100 dark:bg-[#090d16] text-slate-900 dark:text-slate-100">
+  const appViewportContent = (
+    <div className="relative w-full h-full overflow-hidden bg-slate-100 dark:bg-[#090d16] text-slate-900 dark:text-slate-100">
         {/* Demo Key Quota Banner (top-level state, persists cleanly) */}
         {quotaExceeded && (
           <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
@@ -1306,6 +1317,8 @@ export default function App() {
             {/* Google Maps South Korea 도·시·구 Precision Selector Modal */}
             <KoreaGoogleMapModal
               isOpen={mapModalOpen}
+              hasMapsApiKey={Boolean(MAPS_API_KEY)}
+              mapApiNotActivated={mapApiNotActivated}
               currentCity={currentCity}
               cityDestructionHistory={cityHistory}
               onSelectCity={handleSelectCity}
@@ -1417,7 +1430,22 @@ export default function App() {
         {/* Startup Black Screen Intro Splash (0% -> 100% opacity fade with logo) */}
         {showIntro && <IntroSplash onComplete={() => setShowIntro(false)} />}
       </div>
-      </APIProvider>
+  );
+
+  return (
+    <AppErrorBoundary>
+      {MAPS_API_KEY ? (
+        <APIProvider
+          apiKey={MAPS_API_KEY}
+          language="ko"
+          region="KR"
+          libraries={['places', 'marker']}
+        >
+          {appViewportContent}
+        </APIProvider>
+      ) : (
+        appViewportContent
+      )}
     </AppErrorBoundary>
   );
 }
