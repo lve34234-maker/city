@@ -448,3 +448,43 @@ export async function upsertUserDestroyedCity(
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
+
+export async function syncUserRecordsToPublic(
+  uid: string,
+  playerName: string,
+  records: DestroyedCityEntry[]
+): Promise<void> {
+  if (!db || records.length === 0) return;
+  const safePlayerName = (playerName.trim() || '지휘관').slice(0, 32);
+
+  for (const entry of records.slice(0, 15)) {
+    const docId = normalizeDocId(entry.cityId);
+    const publicRecordId = normalizeDocId(`${uid}_${docId}`);
+    const publicRef = doc(db, 'publicDestructions', publicRecordId);
+    try {
+      const pubSnap = await getDoc(publicRef);
+      if (pubSnap.exists()) continue;
+
+      const payload: Record<string, unknown> = {
+        recordId: publicRecordId,
+        ownerId: uid,
+        playerName: safePlayerName,
+        cityId: docId,
+        cityName: (entry.cityName || '도시').slice(0, 64),
+        province: (entry.province || '대한민국').slice(0, 64),
+        destructionPercent: Math.max(0, Math.min(100, Number(entry.destructionPercent) || 0)),
+        destroyedBuildings: Math.max(0, Math.min(100000, Math.round(entry.destroyedBuildings || 0))),
+        totalBuildings: Math.max(0, Math.min(100000, Math.round(entry.totalBuildings || 0))),
+        shotsFired: Math.max(0, Math.min(10000000, Math.round(entry.shotsFired || 0))),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (entry.districtName) {
+        payload.districtName = entry.districtName.slice(0, 64);
+      }
+      await setDoc(publicRef, payload);
+    } catch (err) {
+      console.error('Failed to backfill public destruction record:', err);
+    }
+  }
+}

@@ -3,6 +3,7 @@ import { APIProvider } from '@vis.gl/react-google-maps';
 import {
   Eye,
   Home,
+  LayoutPanelLeft,
   Map,
   Moon,
   RotateCcw,
@@ -41,12 +42,15 @@ import {
 } from './types/city';
 import { KoreaGoogleMapModal } from './components/KoreaGoogleMapModal';
 import { ControlDock } from './components/ControlDock';
+import { CompactUiSidebar } from './components/CompactUiSidebar';
 import { WeaponInventoryModal } from './components/WeaponInventoryModal';
 import { FpsWeaponInventoryModal } from './components/FpsWeaponInventoryModal';
 import { GtaBackroomsOverlay } from './components/GtaBackroomsOverlay';
 import { LobbyScreen } from './components/LobbyScreen';
 import { SettingsModal } from './components/SettingsModal';
 import { PatchNotesModal } from './components/PatchNotesModal';
+import { IntroSplash } from './components/IntroSplash';
+import { useViewportLayout } from './hooks/useViewportLayout';
 import {
   ensureUserProfile,
   loadGuestDestroyedCities,
@@ -56,6 +60,7 @@ import {
   normalizeDocId,
   saveGuestDestroyedCity,
   saveLocalSettings,
+  syncUserRecordsToPublic,
   updateUserNickname,
   updateUserSettings,
   upsertUserDestroyedCity,
@@ -187,6 +192,7 @@ export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<CityDestructionEngine | null>(null);
 
+  const [showIntro, setShowIntro] = useState(true);
   const [showLobby, setShowLobby] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [patchNotesOpen, setPatchNotesOpen] = useState(false);
@@ -201,6 +207,8 @@ export default function App() {
     loadGuestDestroyedCities
   );
   const [publicDestroyedRecords, setPublicDestroyedRecords] = useState<DestroyedCityEntry[]>([]);
+  const [publicRecordsLoading, setPublicRecordsLoading] = useState(false);
+  const [publicRecordsError, setPublicRecordsError] = useState<string | null>(null);
 
   const [currentCity, setCurrentCity] = useState<KoreaCitySpec>(KOREA_CITIES[0]);
   const [hotbarWeapons, setHotbarWeapons] = useState<WeaponId[]>(loadSavedHotbar);
@@ -208,6 +216,8 @@ export default function App() {
   const [interactionMode, setInteractionMode] = useState<InteractionMode>('attack');
   const [isNight, setIsNight] = useState(false);
   const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const viewport = useViewportLayout();
   const [summonedCreatures, setSummonedCreatures] = useState<Record<CreatureId, boolean>>({
     godzilla: false,
     dialga: false,
@@ -273,14 +283,16 @@ export default function App() {
     saveLocalSettings(settings);
   }, [settings]);
 
-  // Pause 3D OrbitControls / engine keys whenever Lobby or modal overlays are open
+  // Pause 3D OrbitControls / engine keys whenever Intro, Lobby, or modal overlays are open
   useEffect(() => {
     engineRef.current?.setUiPaused(
-      showLobby || settingsOpen || patchNotesOpen
+      showIntro || showLobby || settingsOpen || patchNotesOpen
     );
-  }, [showLobby, settingsOpen, patchNotesOpen]);
+  }, [showIntro, showLobby, settingsOpen, patchNotesOpen]);
 
   const refreshPublicRecords = useCallback(async (uid?: string | null) => {
+    setPublicRecordsLoading(true);
+    setPublicRecordsError(null);
     try {
       const rawPublic = await loadPublicDestroyedCities(uid ?? authUserRef.current?.uid ?? null);
       const resolved = rawPublic.map((r) => ({
@@ -290,6 +302,9 @@ export default function App() {
       setPublicDestroyedRecords(resolved);
     } catch (err) {
       console.error('Failed to load shared destroyed cities:', err);
+      setPublicRecordsError('전체 파괴 기록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    } finally {
+      setPublicRecordsLoading(false);
     }
   }, []);
 
@@ -349,6 +364,9 @@ export default function App() {
           hist[r.cityId] = r.destructionPercent;
         }
         setCityHistory(hist);
+        if (records.length > 0) {
+          await syncUserRecordsToPublic(user.uid, profile.nickname, rawRecords);
+        }
         void refreshPublicRecords(user.uid);
       } catch (err) {
         console.error('Failed to load authenticated profile:', err);
@@ -619,9 +637,10 @@ export default function App() {
 
   const handleResetCity = useCallback(() => {
     if (playModeRef.current !== 'destruction') return;
+    persistCurrentDestruction(true);
     setLandmarkNotice(null);
     engineRef.current?.resetCity();
-  }, []);
+  }, [persistCurrentDestruction]);
 
   const handleToggleNight = useCallback(() => {
     if (playModeRef.current !== 'destruction') return;
@@ -982,130 +1001,218 @@ export default function App() {
         {/* Destruction Mode UI (strictly hidden while in Lobby, 1st-person GTA & Backrooms) */}
         {!showLobby && hudState.playMode === 'destruction' && (
           <>
-            {/* Top-Left Compact City & Primary Actions Bar */}
-            <header className="fixed top-4 left-4 right-4 z-20 flex flex-wrap items-start justify-between gap-3 pointer-events-none">
-              <div className="pointer-events-auto flex flex-wrap items-center gap-2 bg-white/95 dark:bg-[#0c1322]/94 border border-slate-200 dark:border-white/12 rounded-xl px-3.5 py-2.5 shadow-xl">
-                <button
-                  type="button"
-                  onClick={handleReturnToLobby}
-                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 text-xs font-bold whitespace-nowrap transition-colors cursor-pointer"
-                  title="타이틀 로비로 나가기"
-                >
-                  <Home className="w-3.5 h-3.5 text-orange-500" />
-                  <span>로비</span>
-                </button>
+            {viewport.useSidebar ? (
+              <CompactUiSidebar
+                isOpen={sidebarOpen}
+                onOpen={() => setSidebarOpen(true)}
+                onClose={() => setSidebarOpen(false)}
+                onSwitchToDock={() => {
+                  setSidebarOpen(false);
+                  viewport.setPreference('dock');
+                }}
+                currentCity={currentCity}
+                stats={stats}
+                zombieCount={hudState.zombieCount}
+                battleState={battleState}
+                hotbarWeapons={hotbarWeapons}
+                activeWeapon={activeWeapon}
+                onSelectWeapon={handleSelectWeapon}
+                onOpenInventory={() => setInventoryOpen(true)}
+                interactionMode={interactionMode}
+                onChangeMode={handleChangeMode}
+                onSelectCameraPreset={handleCameraPreset}
+                summonedCreatures={summonedCreatures}
+                eternatusForm={eternatusForm}
+                onToggleCreature={handleToggleCreature}
+                onSelectEternatusForm={handleSelectEternatusForm}
+                onDismissEternatus={handleDismissEternatus}
+                onPrevCity={handlePrevCity}
+                onNextCity={handleNextCity}
+                onOpenMapModal={() => setMapModalOpen(true)}
+                onResetCity={handleResetCity}
+                isNight={isNight}
+                onToggleNight={handleToggleNight}
+                soundMuted={settings.soundMuted}
+                onToggleMute={handleToggleMute}
+                onOpenSettings={() => setSettingsOpen(true)}
+                onReturnToLobby={handleReturnToLobby}
+                onEnterFpsMode={handleEnterFpsMode}
+              />
+            ) : (
+              <>
+                {/* Top-Left Compact City & Primary Actions Bar */}
+                <header className="fixed top-4 left-4 right-4 z-20 flex flex-wrap items-start justify-between gap-3 pointer-events-none">
+                  <div className="pointer-events-auto flex flex-wrap items-center gap-2 bg-white/95 dark:bg-[#0c1322]/94 border border-slate-200 dark:border-white/12 rounded-xl px-3.5 py-2.5 shadow-xl">
+                    <button
+                      type="button"
+                      onClick={handleReturnToLobby}
+                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 text-xs font-bold whitespace-nowrap transition-colors cursor-pointer"
+                      title="타이틀 로비로 나가기"
+                    >
+                      <Home className="w-3.5 h-3.5 text-orange-500" />
+                      <span>로비</span>
+                    </button>
 
-                <div className="pr-2 border-r border-slate-200 dark:border-white/10">
-                  <div className="flex items-center gap-2">
-                    <h1 className="text-base font-bold text-slate-900 dark:text-white tracking-tight whitespace-nowrap">
-                      {currentCity.name}
-                    </h1>
-                    <span className="text-xs text-orange-600 dark:text-orange-300 font-medium whitespace-nowrap">
-                      {currentCity.districtName ?? currentCity.region}
-                    </span>
+                    <div className="pr-2 border-r border-slate-200 dark:border-white/10">
+                      <div className="flex items-center gap-2">
+                        <h1 className="text-base font-bold text-slate-900 dark:text-white tracking-tight whitespace-nowrap">
+                          {currentCity.name}
+                        </h1>
+                        <span className="text-xs text-orange-600 dark:text-orange-300 font-medium whitespace-nowrap">
+                          {currentCity.districtName ?? currentCity.region}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-[240px] lg:max-w-[340px]">
+                        {realWorldStatus.message && !realWorldStatus.loading
+                          ? `${currentCity.province} · ${realWorldStatus.message}`
+                          : `${currentCity.province} · ${currentCity.coordinates}`}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setMapModalOpen(true)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-white text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer"
+                    >
+                      <Map className="w-3.5 h-3.5" />
+                      <span>한국·세계 지도 선택</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleResetCity}
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer"
+                      title="도시 재건 (단축키 R)"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">재건</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleToggleNight}
+                      className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition-colors cursor-pointer"
+                      aria-label={isNight ? '주간 모드로 전환' : '야간 모드로 전환'}
+                      title={isNight ? '주간 모드' : '야간 모드'}
+                    >
+                      {isNight ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-sky-500 dark:text-sky-300" />}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleToggleMute}
+                      className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition-colors cursor-pointer"
+                      aria-label={settings.soundMuted ? '소리 켜기' : '음소거'}
+                      title={settings.soundMuted ? '소리 켜기' : '음소거'}
+                    >
+                      {settings.soundMuted ? <VolumeX className="w-4 h-4 text-slate-400" /> : <Volume2 className="w-4 h-4 text-slate-700 dark:text-slate-200" />}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        viewport.setPreference('sidebar');
+                        setSidebarOpen(true);
+                      }}
+                      className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition-colors cursor-pointer"
+                      title="사이드바 UI로 전환"
+                    >
+                      <LayoutPanelLeft className="w-4 h-4" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setSettingsOpen(true)}
+                      className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition-colors cursor-pointer"
+                      title="설정"
+                    >
+                      <Settings className="w-4 h-4" />
+                    </button>
                   </div>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-[270px] sm:max-w-[380px]">
-                    {realWorldStatus.message && !realWorldStatus.loading
-                      ? `${currentCity.province} · ${realWorldStatus.message}`
-                      : `${currentCity.province} · ${currentCity.coordinates}`}
-                  </p>
-                </div>
 
-                <button
-                  type="button"
-                  onClick={() => setMapModalOpen(true)}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-white text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer"
-                >
-                  <Map className="w-3.5 h-3.5" />
-                  <span>한국·세계 지도 선택</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleResetCity}
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer"
-                  title="도시 재건 (단축키 R)"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">재건</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleToggleNight}
-                  className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition-colors cursor-pointer"
-                  aria-label={isNight ? '주간 모드로 전환' : '야간 모드로 전환'}
-                  title={isNight ? '주간 모드' : '야간 모드'}
-                >
-                  {isNight ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-sky-500 dark:text-sky-300" />}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleToggleMute}
-                  className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition-colors cursor-pointer"
-                  aria-label={settings.soundMuted ? '소리 켜기' : '음소거'}
-                  title={settings.soundMuted ? '소리 켜기' : '음소거'}
-                >
-                  {settings.soundMuted ? <VolumeX className="w-4 h-4 text-slate-400" /> : <Volume2 className="w-4 h-4 text-slate-700 dark:text-slate-200" />}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setSettingsOpen(true)}
-                  className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 transition-colors cursor-pointer"
-                  title="설정"
-                >
-                  <Settings className="w-4 h-4" />
-                </button>
-              </div>
-
-              {/* Top-Right Compact Destruction Counter */}
-              <div className="pointer-events-auto bg-white/95 dark:bg-[#0c1322]/94 border border-slate-200 dark:border-white/12 rounded-xl px-4 py-2.5 shadow-xl flex items-center gap-4">
-                <div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">도시 파괴율</div>
-                  <div className="font-mono-tabular text-base font-bold text-orange-600 dark:text-orange-400">
-                    {stats.destructionPercent.toFixed(1)}%
-                  </div>
-                </div>
-
-                <div className="h-7 w-px bg-slate-200 dark:bg-white/10" />
-
-                <div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">붕괴 건물</div>
-                  <div className="font-mono-tabular text-sm font-semibold text-slate-900 dark:text-white">
-                    {stats.destroyedBuildings}
-                    <span className="text-slate-400 dark:text-slate-500"> / {stats.totalBuildings}</span>
-                  </div>
-                </div>
-
-                <div className="hidden sm:block h-7 w-px bg-slate-200 dark:bg-white/10" />
-
-                <div className="hidden sm:block">
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">피해 추산</div>
-                  <div className="font-mono-tabular text-sm font-semibold text-slate-700 dark:text-slate-200">
-                    ₩{stats.estimatedLossTrillionKRW.toFixed(1)}조
-                  </div>
-                </div>
-
-                {hudState.zombieCount > 0 && (
-                  <>
-                    <div className="h-7 w-px bg-slate-200 dark:bg-white/10" />
+                  {/* Top-Right Compact Destruction Counter */}
+                  <div className="pointer-events-auto bg-white/95 dark:bg-[#0c1322]/94 border border-slate-200 dark:border-white/12 rounded-xl px-4 py-2.5 shadow-xl flex items-center gap-4">
                     <div>
-                      <div className="text-[11px] text-lime-700 dark:text-lime-300/80">좀비 감염</div>
-                      <div className="font-mono-tabular text-sm font-bold text-lime-600 dark:text-lime-400">
-                        {hudState.zombieCount}명
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">도시 파괴율</div>
+                      <div className="font-mono-tabular text-base font-bold text-orange-600 dark:text-orange-400">
+                        {stats.destructionPercent.toFixed(1)}%
                       </div>
                     </div>
-                  </>
+
+                    <div className="h-7 w-px bg-slate-200 dark:bg-white/10" />
+
+                    <div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">붕괴 건물</div>
+                      <div className="font-mono-tabular text-sm font-semibold text-slate-900 dark:text-white">
+                        {stats.destroyedBuildings}
+                        <span className="text-slate-400 dark:text-slate-500"> / {stats.totalBuildings}</span>
+                      </div>
+                    </div>
+
+                    <div className="hidden lg:block h-7 w-px bg-slate-200 dark:bg-white/10" />
+
+                    <div className="hidden lg:block">
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">피해 추산</div>
+                      <div className="font-mono-tabular text-sm font-semibold text-slate-700 dark:text-slate-200">
+                        ₩{stats.estimatedLossTrillionKRW.toFixed(1)}조
+                      </div>
+                    </div>
+
+                    {hudState.zombieCount > 0 && (
+                      <>
+                        <div className="h-7 w-px bg-slate-200 dark:bg-white/10" />
+                        <div>
+                          <div className="text-[11px] text-lime-700 dark:text-lime-300/80">좀비 감염</div>
+                          <div className="font-mono-tabular text-sm font-bold text-lime-600 dark:text-lime-400">
+                            {hudState.zombieCount}명
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </header>
+
+                {/* Floating Eye Button -> Enter 1st-Person GTA City Mode (never overlaps ControlDock) */}
+                {(viewport.canFitBottomRightEye || dockCollapsed) && (
+                  <button
+                    type="button"
+                    onClick={handleEnterFpsMode}
+                    className="fixed right-4 bottom-4 z-30 flex items-center gap-2 px-3.5 py-2.5 rounded-2xl bg-[#0c1322]/94 hover:bg-amber-500 text-amber-300 hover:text-slate-950 border border-amber-400/50 hover:border-amber-200 shadow-2xl transition-colors cursor-pointer"
+                    title="눈 아이콘 클릭: 부수는 중인 도시에 사람 1인칭(GTA)으로 들어가기"
+                  >
+                    <Eye className="w-5 h-5" />
+                    <span className="text-xs font-bold whitespace-nowrap">1인칭 들어가기</span>
+                  </button>
                 )}
-              </div>
-            </header>
+
+                {/* Collapsible Bottom Control Dock */}
+                <ControlDock
+                  collapsed={dockCollapsed}
+                  onToggleCollapse={() => setDockCollapsed((p) => !p)}
+                  hotbarWeapons={hotbarWeapons}
+                  activeWeapon={activeWeapon}
+                  onSelectWeapon={handleSelectWeapon}
+                  onOpenInventory={() => setInventoryOpen(true)}
+                  interactionMode={interactionMode}
+                  onChangeMode={handleChangeMode}
+                  onSelectCameraPreset={handleCameraPreset}
+                  summonedCreatures={summonedCreatures}
+                  eternatusForm={eternatusForm}
+                  onToggleCreature={handleToggleCreature}
+                  onSelectEternatusForm={handleSelectEternatusForm}
+                  onDismissEternatus={handleDismissEternatus}
+                  onPrevCity={handlePrevCity}
+                  onNextCity={handleNextCity}
+                  onEnterFpsMode={handleEnterFpsMode}
+                  cityName={currentCity.districtName ? `${currentCity.name} (${currentCity.districtName})` : currentCity.name}
+                />
+              </>
+            )}
 
             {/* Real-world 3D Geometry Loading Indicator */}
             {realWorldStatus.loading && (
-              <div className="fixed inset-0 z-30 flex items-center justify-center pointer-events-none">
-                <div className="px-5 py-3 rounded-xl bg-[#0c1322]/95 border border-orange-500/60 text-sm font-semibold text-white shadow-2xl">
+              <div className="fixed inset-0 z-30 flex items-center justify-center pointer-events-none px-4">
+                <div className="px-5 py-3 rounded-xl bg-[#0c1322]/95 border border-orange-500/60 text-sm font-semibold text-white shadow-2xl text-center">
                   {realWorldStatus.message || '실제 건물 · 도로 3D 지형 불러오는 중...'}
                 </div>
               </div>
@@ -1113,27 +1220,39 @@ export default function App() {
 
             {/* Landmark Destroyed Toast */}
             {landmarkNotice && (
-              <div className="fixed top-20 left-1/2 -translate-x-1/2 z-20 pointer-events-none">
+              <div
+                className={`fixed left-1/2 -translate-x-1/2 z-20 pointer-events-none ${
+                  viewport.useSidebar ? 'top-16' : 'top-20'
+                }`}
+              >
                 <div className="px-4 py-2 rounded-lg bg-[#191215]/95 border border-red-500/50 text-xs font-semibold text-red-200 shadow-lg whitespace-nowrap">
                   랜드마크 완파 · {landmarkNotice}
                 </div>
               </div>
             )}
 
-            {/* 100% Destruction Creature Battle Royale HUD */}
-            {battleState.active && (
-              <div className="fixed top-24 sm:top-20 left-1/2 -translate-x-1/2 z-20 pointer-events-none w-[min(92vw,540px)]">
-                <div className="bg-[#0b1222]/94 border border-amber-400/50 rounded-2xl px-4 py-3 shadow-2xl">
+            {/* Summoned Creature HP & 100% Destruction Battle Royale HUD */}
+            {battleState.fighters.length > 0 && (
+              <div
+                className={`fixed left-1/2 -translate-x-1/2 z-20 pointer-events-none w-[min(92vw,540px)] ${
+                  viewport.useSidebar ? 'top-16' : viewport.width < 1260 ? 'top-28' : 'top-20'
+                }`}
+              >
+                <div className="bg-[#0b1222]/94 border border-amber-400/50 rounded-2xl px-3.5 sm:px-4 py-2.5 sm:py-3 shadow-2xl">
                   <div className="flex items-center justify-between gap-2 mb-2">
                     <span className="text-xs font-extrabold text-amber-300 tracking-wide">
-                      도시 완파 · 괴수 배틀로얄
+                      {battleState.active ? '도시 완파 · 괴수 배틀로얄' : '소환된 괴수 체력'}
                     </span>
-                    {battleState.winnerName ? (
-                      <span className="text-xs font-extrabold text-emerald-300">
-                        최후의 승자 · {battleState.winnerName}
-                      </span>
+                    {battleState.active ? (
+                      battleState.winnerName ? (
+                        <span className="text-xs font-extrabold text-emerald-300">
+                          최후의 승자 · {battleState.winnerName}
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-slate-300">최후의 1체가 남을 때까지 격돌 중</span>
+                      )
                     ) : (
-                      <span className="text-[11px] text-slate-300">최후의 1체가 남을 때까지 격돌 중</span>
+                      <span className="text-[11px] text-slate-300 hidden sm:inline">무기·총기 공격 시 체력 감소</span>
                     )}
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -1173,41 +1292,6 @@ export default function App() {
               </div>
             )}
 
-            {/* Floating Bottom-Right Eye Button -> Enter 1st-Person GTA City Mode */}
-            <button
-              type="button"
-              onClick={handleEnterFpsMode}
-              className={`fixed right-4 z-30 flex items-center gap-2 px-3.5 py-2.5 rounded-2xl bg-[#0c1322]/94 hover:bg-amber-500 text-amber-300 hover:text-slate-950 border border-amber-400/50 hover:border-amber-200 shadow-2xl transition-colors cursor-pointer ${
-                dockCollapsed ? 'bottom-4' : 'bottom-36 2xl:bottom-4'
-              }`}
-              title="눈 아이콘 클릭: 부수는 중인 도시에 사람 1인칭(GTA)으로 들어가기"
-            >
-              <Eye className="w-5 h-5" />
-              <span className="text-xs font-bold whitespace-nowrap">1인칭 들어가기</span>
-            </button>
-
-            {/* Collapsible Bottom Control Dock */}
-            <ControlDock
-              collapsed={dockCollapsed}
-              onToggleCollapse={() => setDockCollapsed((p) => !p)}
-              hotbarWeapons={hotbarWeapons}
-              activeWeapon={activeWeapon}
-              onSelectWeapon={handleSelectWeapon}
-              onOpenInventory={() => setInventoryOpen(true)}
-              interactionMode={interactionMode}
-              onChangeMode={handleChangeMode}
-              onSelectCameraPreset={handleCameraPreset}
-              summonedCreatures={summonedCreatures}
-              eternatusForm={eternatusForm}
-              onToggleCreature={handleToggleCreature}
-              onSelectEternatusForm={handleSelectEternatusForm}
-              onDismissEternatus={handleDismissEternatus}
-              onPrevCity={handlePrevCity}
-              onNextCity={handleNextCity}
-              onEnterFpsMode={handleEnterFpsMode}
-              cityName={currentCity.districtName ? `${currentCity.name} (${currentCity.districtName})` : currentCity.name}
-            />
-
             {/* Weapon Inventory & 1-7 Hotbar Configurator Modal */}
             <WeaponInventoryModal
               isOpen={inventoryOpen}
@@ -1232,21 +1316,53 @@ export default function App() {
 
         {/* 1st-Person GTA & Backrooms Survival Overlay */}
         {!showLobby && (
-          <GtaBackroomsOverlay
-            hudState={hudState}
-            hotbarWeapons={fpsHotbarWeapons}
-            onOpenInventory={() => setFpsInventoryOpen(true)}
-            onJoystickChange={handleJoystickChange}
-            onSprintChange={handleSprintChange}
-            onSelectFpsWeapon={handleSelectFpsWeapon}
-            onToggleAim={handleToggleAim}
-            onCycleScopeZoom={handleCycleScopeZoom}
-            onFireGun={handleFireGun}
-            onPunch={handlePunch}
-            onJump={handleJump}
-            onExitFps={handleExitFpsMode}
-            onFinishBackroomsDeath={handleFinishBackroomsDeath}
-          />
+          <>
+            {hudState.playMode === 'fps' && battleState.fighters.length > 0 && (
+              <div className="fixed top-14 left-1/2 -translate-x-1/2 z-20 pointer-events-none w-[min(92vw,480px)]">
+                <div className="bg-[#0b1222]/88 border border-amber-400/40 rounded-xl px-3 py-2 shadow-xl">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                    {battleState.fighters.map((f) => {
+                      const pct = Math.max(0, Math.min(100, (f.hp / Math.max(1, f.maxHp)) * 100));
+                      return (
+                        <div key={f.id} className="rounded-lg bg-[#111c33]/90 px-2 py-1 border border-white/10">
+                          <div className="flex items-center justify-between gap-1 text-[10px] font-bold">
+                            <span className="truncate text-white">{f.name}</span>
+                            <span className="font-mono-tabular text-slate-300">
+                              {f.alive ? f.hp : 'K.O.'}
+                            </span>
+                          </div>
+                          <div className="mt-1 h-1 w-full rounded-full bg-slate-800 overflow-hidden">
+                            <div
+                              className="h-full transition-all duration-150"
+                              style={{
+                                width: `${pct}%`,
+                                backgroundColor: f.alive ? f.accentHex : '#475569',
+                              }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+            <GtaBackroomsOverlay
+              hudState={hudState}
+              hotbarWeapons={fpsHotbarWeapons}
+              onOpenInventory={() => setFpsInventoryOpen(true)}
+              onJoystickChange={handleJoystickChange}
+              onSprintChange={handleSprintChange}
+              onSelectFpsWeapon={handleSelectFpsWeapon}
+              onToggleAim={handleToggleAim}
+              onCycleScopeZoom={handleCycleScopeZoom}
+              onFireGun={handleFireGun}
+              onPunch={handlePunch}
+              onJump={handleJump}
+              onExitFps={handleExitFpsMode}
+              onFinishBackroomsDeath={handleFinishBackroomsDeath}
+            />
+          </>
         )}
 
         {/* 1st-Person GTA Weapon Inventory & 1-6 Hotbar Configurator Modal */}
@@ -1270,6 +1386,8 @@ export default function App() {
             playerName={activeDisplayName}
             destroyedCities={destroyedRecords}
             publicDestroyedCities={publicDestroyedRecords}
+            publicRecordsLoading={publicRecordsLoading}
+            publicRecordsError={publicRecordsError}
             currentCityName={currentCityLabel}
             onStartGame={handleStartGame}
             onOpenSettings={() => setSettingsOpen(true)}
@@ -1279,6 +1397,7 @@ export default function App() {
             onRedirectLogin={handleRedirectAuth}
             onLogout={handleLogout}
             onUpdateNickname={handleUpdateNickname}
+            onRefreshPublicRecords={() => void refreshPublicRecords(authUserRef.current?.uid ?? null)}
           />
         )}
 
@@ -1294,6 +1413,9 @@ export default function App() {
           isOpen={patchNotesOpen}
           onClose={() => setPatchNotesOpen(false)}
         />
+
+        {/* Startup Black Screen Intro Splash (0% -> 100% opacity fade with logo) */}
+        {showIntro && <IntroSplash onComplete={() => setShowIntro(false)} />}
       </div>
       </APIProvider>
     </AppErrorBoundary>

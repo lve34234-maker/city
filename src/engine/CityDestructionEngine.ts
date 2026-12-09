@@ -363,6 +363,8 @@ export class CityDestructionEngine {
   private lastBattleEmitMs = 0;
   private lastBattleActive = false;
   private lastBattleWinner: CreatureId | null = null;
+  private lastBattleFighterCount = 0;
+  private lastBattleHpSum = -1;
 
   private backroomsSession: BackroomsSession | null = null;
   private backroomsFlashlight!: THREE.SpotLight;
@@ -1055,6 +1057,8 @@ export class CityDestructionEngine {
   public resetCity() {
     if (!this.currentCity) return;
     soundEngine.playResetChime();
+    this.creatureManager?.resetBattle();
+    this.emitBattleState(true);
     void this.loadCity(this.currentCity, false);
   }
 
@@ -1464,8 +1468,18 @@ export class CityDestructionEngine {
     }
 
     const hits = this.raycaster.intersectObjects(targets, false);
-    if (hits.length > 0) {
-      return hits[0].point;
+    const envHit = hits.length > 0 ? hits[0] : null;
+    const maxCreatureDist = envHit ? envHit.distance : 280;
+    const creatureHit = this.creatureManager?.intersectCreatureRay(
+      this.raycaster.ray.origin,
+      this.raycaster.ray.direction,
+      maxCreatureDist
+    );
+    if (creatureHit) {
+      return creatureHit.point;
+    }
+    if (envHit) {
+      return envHit.point;
     }
 
     const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -2764,7 +2778,8 @@ export class CityDestructionEngine {
     damage: number,
     impulse: number,
     shockwaveColor: string,
-    spawnWave = true
+    spawnWave = true,
+    fromCreatureBattle = false
   ) {
     if (!this.builtCity) return;
 
@@ -2800,6 +2815,21 @@ export class CityDestructionEngine {
       if (seg.destroyed) {
         anyCollapsed = true;
         affectedBuildingIds.add(seg.buildingId);
+      }
+    }
+
+    // Also chip HP on summoned creatures caught in player weapon / disaster blasts
+    if (!fromCreatureBattle && damage > 0 && this.creatureManager) {
+      const hitCreature = this.creatureManager.damageCreaturesInArea(
+        center,
+        radius,
+        damage,
+        impulse,
+        this.makeCreatureFxContext()
+      );
+      if (hitCreature) {
+        this.spawnParticles(center, 6, 0xfbbf24, 9, 0.75);
+        this.emitBattleState(false);
       }
     }
 
@@ -2944,16 +2974,42 @@ export class CityDestructionEngine {
     }
   }
 
+  private makeCreatureFxContext() {
+    return {
+      isSoftwareGl: this.isSoftwareGl,
+      onAreaDamage: (center: THREE.Vector3, radius: number, damage: number, impulse: number, colorHex: string) => {
+        this.applyExplosionDamage(center, radius, damage, impulse, colorHex, true, true);
+        this.spawnParticles(center, 10, new THREE.Color(colorHex).getHex(), 11, 1.5);
+        soundEngine.playBuildingCollapse();
+      },
+      onStepShake: (intensity: number) => {
+        this.shakeIntensity = Math.max(this.shakeIntensity, intensity);
+      },
+    };
+  }
+
   private emitBattleState(force = false) {
     if (!this.callbacks.onCreatureBattleChange || !this.creatureManager) return;
     const now = performance.now();
     const state = this.creatureManager.getBattleHudState();
+    let hpSum = 0;
+    for (const f of state.fighters) hpSum += f.hp;
+
     const changed =
-      state.active !== this.lastBattleActive || state.winnerId !== this.lastBattleWinner;
-    if (!force && !changed && (!state.active || now - this.lastBattleEmitMs < 130)) return;
+      state.active !== this.lastBattleActive ||
+      state.winnerId !== this.lastBattleWinner ||
+      state.fighters.length !== this.lastBattleFighterCount ||
+      hpSum !== this.lastBattleHpSum;
+
+    if (!force && !changed) return;
+    if (!force && state.fighters.length === this.lastBattleFighterCount && now - this.lastBattleEmitMs < 100) {
+      return;
+    }
     this.lastBattleEmitMs = now;
     this.lastBattleActive = state.active;
     this.lastBattleWinner = state.winnerId;
+    this.lastBattleFighterCount = state.fighters.length;
+    this.lastBattleHpSum = hpSum;
     this.callbacks.onCreatureBattleChange(state);
   }
 
@@ -3074,17 +3130,7 @@ export class CityDestructionEngine {
       if ((this.builtCity?.pedestrianSystem?.getZombieCount() ?? 0) > 0 && Math.random() < dt * 0.45) {
         soundEngine.playZombieAmbient(this.playMode === 'fps');
       }
-      this.creatureManager?.update(dt, {
-        isSoftwareGl: this.isSoftwareGl,
-        onAreaDamage: (center, radius, damage, impulse, colorHex) => {
-          this.applyExplosionDamage(center, radius, damage, impulse, colorHex, true);
-          this.spawnParticles(center, 10, new THREE.Color(colorHex).getHex(), 11, 1.5);
-          soundEngine.playBuildingCollapse();
-        },
-        onStepShake: (intensity) => {
-          this.shakeIntensity = Math.max(this.shakeIntensity, intensity);
-        },
-      });
+      this.creatureManager?.update(dt, this.makeCreatureFxContext());
       this.emitBattleState(false);
       this.updateDebris(dt);
       this.updateParticles(dt);
@@ -3431,11 +3477,19 @@ export class CityDestructionEngine {
     const carHit = this.intersectTrafficCarRay(camPos, rayDir, envDist);
     const carOrEnvDist = carHit ? carHit.dist : envDist;
 
-    // 3. Exact ray-capsule test on pedestrians/zombies closer than car & building
+    // 3. Raycast summoned giant creatures closer than car & building
+    const creatureHit = this.creatureManager?.intersectCreatureRay(
+      camPos,
+      rayDir,
+      Math.min(maxRange, carOrEnvDist)
+    );
+    const maxPedDist = creatureHit ? creatureHit.dist : Math.min(maxRange, carOrEnvDist);
+
+    // 4. Exact ray-capsule test on pedestrians/zombies closer than creature, car & building
     const pedHit = this.builtCity.pedestrianSystem?.hitByRay(
       camPos,
       rayDir,
-      Math.min(maxRange, carOrEnvDist),
+      maxPedDist,
       pedDamage,
       13.5,
       pedRadiusScale
@@ -3447,6 +3501,22 @@ export class CityDestructionEngine {
       this.gtaHits += 1;
       this.spawnParticles(pedHit.hitPos, 5, pedHit.wasZombie ? 0x4ade80 : 0xef4444, 5.5, 0.55);
       soundEngine.playGtaPunch(true);
+    } else if (creatureHit && this.creatureManager) {
+      hitDist = creatureHit.dist;
+      impactPt = creatureHit.point.clone();
+      this.gtaHits += 1;
+      this.creatureManager.damageCreatureById(
+        creatureHit.id,
+        Math.max(12, Math.min(165, damage * 0.55)),
+        impactPt,
+        10,
+        this.makeCreatureFxContext(),
+        false
+      );
+      this.spawnParticles(impactPt, 7, 0xfbbf24, 7.5, 0.85);
+      this.spawnFlashCore(impactPt, 1.8, '#fde047', 0.11);
+      soundEngine.playGtaPunch(true);
+      this.emitBattleState(true);
     } else if (carHit) {
       hitDist = carHit.dist;
       impactPt = carHit.point;
@@ -3751,6 +3821,25 @@ export class CityDestructionEngine {
         this.emitHudState(true);
         return;
       }
+    }
+
+    const creaturePunchHit = this.creatureManager?.intersectCreatureRay(camPos, camFwd, 4.0);
+    if (creaturePunchHit && this.creatureManager) {
+      soundEngine.playGtaPunch(true);
+      this.gtaHits += 1;
+      this.creatureManager.damageCreatureById(
+        creaturePunchHit.id,
+        28,
+        creaturePunchHit.point,
+        9,
+        this.makeCreatureFxContext(),
+        false
+      );
+      this.spawnParticles(creaturePunchHit.point, 7, 0xfbbf24, 6.0, 0.65);
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.2);
+      this.emitBattleState(true);
+      this.emitHudState(true);
+      return;
     }
 
     soundEngine.playGtaPunch(false);
@@ -4505,6 +4594,9 @@ export class CityDestructionEngine {
       if (collapsedBuildingIds.size > 0) {
         this.updateUnsupportedSettling(collapsedBuildingIds);
       }
+      if (this.creatureManager?.damageCreaturesInArea(eq.origin, waveRadius, 120, 14, this.makeCreatureFxContext())) {
+        this.emitBattleState(false);
+      }
       if (anyCollapsed) {
         soundEngine.playBuildingCollapse();
         this.checkLandmarkStatus();
@@ -4701,6 +4793,9 @@ export class CityDestructionEngine {
               }
             }
           }
+        }
+        if (this.creatureManager?.damageCreaturesInArea(ac.pos, ac.radius * 0.9, 90, 4, this.makeCreatureFxContext())) {
+          this.emitBattleState(false);
         }
       }
     }

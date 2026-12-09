@@ -10,6 +10,7 @@ import {
   Package,
 } from 'lucide-react';
 import { WEAPON_MAP, WEAPONS } from '../data/weapons';
+import { useViewportLayout } from '../hooks/useViewportLayout';
 import { CameraPreset, CreatureId, EternatusForm, InteractionMode, WeaponId } from '../types/city';
 import { WEAPON_ICON_MAP } from './WeaponInventoryModal';
 
@@ -57,6 +58,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
   const [eternatusMenuOpen, setEternatusMenuOpen] = useState(false);
   const eternatusPickerRef = useRef<HTMLDivElement | null>(null);
   const currentWeaponSpec = WEAPON_MAP[activeWeapon] ?? WEAPONS[0];
+  const viewport = useViewportLayout();
 
   useEffect(() => {
     if (!eternatusMenuOpen) return;
@@ -81,8 +83,8 @@ export const ControlDock: React.FC<ControlDockProps> = ({
 
   return (
     <div
-      className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center pointer-events-none"
-      style={{ maxWidth: 'min(1020px, 96vw)', width: '100%' }}
+      className="fixed bottom-3 sm:bottom-4 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center pointer-events-none"
+      style={{ maxWidth: 'min(1040px, 95vw)', width: '100%' }}
     >
       {/* Collapse / Expand Toggle Handle */}
       <button
@@ -106,7 +108,11 @@ export const ControlDock: React.FC<ControlDockProps> = ({
 
       {/* Main Dock Panel */}
       {!collapsed && (
-        <div className="pointer-events-auto w-full bg-[#0c1322]/94 border border-white/12 rounded-2xl shadow-2xl p-3 flex flex-col gap-2.5">
+        <div
+          className={`pointer-events-auto w-full bg-[#0c1322]/94 border border-white/12 rounded-2xl shadow-2xl flex flex-col max-h-[42dvh] overflow-y-auto custom-scrollbar ${
+            viewport.isShort || viewport.width < 1100 ? 'p-2.5 gap-2' : 'p-3 gap-2.5'
+          }`}
+        >
           {/* Row 1: 7 Customizable Hotbar Weapon Slots + Inventory Button */}
           <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5">
             {hotbarWeapons.map((weaponId, idx) => {

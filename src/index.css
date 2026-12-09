@@ -33,3 +33,40 @@
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.7);
 }
+
+@keyframes introBlackReveal {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes introLogoScale {
+  0% {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-intro-black-reveal {
+  animation: introBlackReveal 0.95s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-intro-logo-scale {
+  animation: introLogoScale 0.95s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-intro-black-reveal,
+  .animate-intro-logo-scale {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+}

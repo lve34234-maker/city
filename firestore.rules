@@ -238,7 +238,7 @@ service cloud.firestore {
 
     match /publicDestructions/{recordId} {
       allow get: if isValidId(recordId)
-        && resource.data.updatedAt >= timestamp.date(2020, 1, 1);
+        && (resource == null || resource.data.updatedAt >= timestamp.date(2020, 1, 1));
       allow list: if request.query.limit != null
         && request.query.limit <= 50
         && resource.data.updatedAt >= timestamp.date(2020, 1, 1);

@@ -22,6 +22,7 @@ interface FighterState {
   knockbackVel: THREE.Vector3;
   meleeCooldown: number;
   hitFlash: number;
+  hitCooldown: number;
 }
 
 const CREATURE_COMBAT_META: Record<
@@ -152,6 +153,7 @@ export class CityCreatureManager {
       knockbackVel: new THREE.Vector3(),
       meleeCooldown: 0.4 + Math.random() * 0.5,
       hitFlash: 0,
+      hitCooldown: 0,
     };
   }
 
@@ -216,6 +218,7 @@ export class CityCreatureManager {
     f.koTimer = 0;
     f.knockbackVel.set(0, 0, 0);
     f.hitFlash = 0;
+    f.hitCooldown = 0;
 
     if (summoned) {
       this.triggerCreature(id);
@@ -262,6 +265,7 @@ export class CityCreatureManager {
       f.knockbackVel.set(0, 0, 0);
       f.meleeCooldown = 0.25 + Math.random() * 0.45;
       f.hitFlash = 0;
+      f.hitCooldown = 0;
 
       const root = this.getRoot(id);
       root.position.y = 0;
@@ -288,6 +292,7 @@ export class CityCreatureManager {
       f.koTimer = 0;
       f.knockbackVel.set(0, 0, 0);
       f.hitFlash = 0;
+      f.hitCooldown = 0;
 
       const root = this.getRoot(id);
       root.position.y = 0;
@@ -387,12 +392,170 @@ export class CityCreatureManager {
     }
   }
 
+  public intersectCreatureRay(
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+    maxDist: number
+  ): { id: CreatureId; dist: number; point: THREE.Vector3 } | null {
+    let bestId: CreatureId | null = null;
+    let bestDist = maxDist;
+
+    for (const id of CREATURE_ORDER) {
+      const f = this.fighters[id];
+      if (!this.activeMap[id] || !f.alive) continue;
+      const root = this.getRoot(id);
+      const radius = this.getHitRadiusFor(id) * 1.1;
+      const topY =
+        id === 'eternatus' && this.eternatus.form === 'eternamax'
+          ? 19.5
+          : CREATURE_COMBAT_META[id].torsoHeight * 2.05;
+
+      // Test ray against stacked vertical torso spheres so tall & short creatures both register reliably
+      const sampleHeights = [
+        Math.min(1.6, topY * 0.25),
+        topY * 0.5,
+        topY * 0.8,
+      ];
+      for (const cy of sampleHeights) {
+        const ocX = origin.x - root.position.x;
+        const ocY = origin.y - cy;
+        const ocZ = origin.z - root.position.z;
+        const b = ocX * dir.x + ocY * dir.y + ocZ * dir.z;
+        const c = ocX * ocX + ocY * ocY + ocZ * ocZ - radius * radius;
+        const disc = b * b - c;
+        if (disc < 0) continue;
+        const t = -b - Math.sqrt(disc);
+        const hitT = t >= 0 ? t : -b + Math.sqrt(disc);
+        if (hitT >= 0.1 && hitT < bestDist) {
+          bestDist = hitT;
+          bestId = id;
+        }
+      }
+    }
+
+    if (!bestId) return null;
+    return {
+      id: bestId,
+      dist: bestDist,
+      point: origin.clone().addScaledVector(dir, bestDist),
+    };
+  }
+
+  public damageCreatureById(
+    id: CreatureId,
+    rawDamage: number,
+    epicenter: THREE.Vector3,
+    impulse: number,
+    ctx?: CreatureVfxContext,
+    respectCooldown = false
+  ): boolean {
+    const f = this.fighters[id];
+    if (!this.activeMap[id] || !f.alive || rawDamage <= 0) return false;
+    if (respectCooldown && f.hitCooldown > 0) return false;
+
+    if (respectCooldown) {
+      f.hitCooldown = 0.15;
+    }
+    const dealt = Math.max(8, Math.min(210, rawDamage));
+    f.hp = Math.max(0, f.hp - dealt);
+    f.hitFlash = 0.26;
+
+    const root = this.getRoot(id);
+    const kbX = root.position.x - epicenter.x;
+    const kbZ = root.position.z - epicenter.z;
+    const kbLen = Math.hypot(kbX, kbZ);
+    const push = Math.min(14, Math.max(1.8, impulse * 0.28));
+    if (kbLen > 0.05) {
+      f.knockbackVel.x += (kbX / kbLen) * push;
+      f.knockbackVel.z += (kbZ / kbLen) * push;
+    }
+
+    if (f.hp <= 0) {
+      f.alive = false;
+      f.koTimer = 0;
+      const koPos = root.position.clone();
+      koPos.y += 3.5;
+      ctx?.onAreaDamage?.(koPos, 11, 0, 28, CREATURE_COMBAT_META[id].accentHex);
+      ctx?.onStepShake?.(1.6);
+    }
+    return true;
+  }
+
+  public damageCreaturesInArea(
+    center: THREE.Vector3,
+    radius: number,
+    rawDamage: number,
+    impulse: number,
+    ctx?: CreatureVfxContext
+  ): boolean {
+    if (rawDamage <= 0) return false;
+    let hitAny = false;
+    for (const id of CREATURE_ORDER) {
+      const f = this.fighters[id];
+      if (!this.activeMap[id] || !f.alive) continue;
+      const root = this.getRoot(id);
+      const hitRadius = this.getHitRadiusFor(id);
+      const maxH =
+        id === 'eternatus' && this.eternatus.form === 'eternamax'
+          ? 18
+          : CREATURE_COMBAT_META[id].torsoHeight * 1.9;
+      const clampedY = THREE.MathUtils.clamp(center.y, 0.4, maxH);
+      const dist = Math.hypot(
+        center.x - root.position.x,
+        center.y - clampedY,
+        center.z - root.position.z
+      );
+      const reach = radius + hitRadius;
+      if (dist <= reach) {
+        const falloff = Math.max(0.28, 1 - dist / Math.max(0.5, reach));
+        // Scale so city-destroying weapons chip boss monsters down over multiple hits
+        const scaled = Math.max(10, Math.min(195, rawDamage * 0.24 * falloff));
+        if (this.damageCreatureById(id, scaled, center, impulse * falloff, ctx, true)) {
+          hitAny = true;
+        }
+      }
+    }
+    return hitAny;
+  }
+
   public update(dt: number, ctx: CreatureVfxContext) {
     this.elapsed += dt;
 
+    // Always step cooldowns, knockback, hit stagger, and KO animations even outside battle mode
+    for (const id of CREATURE_ORDER) {
+      if (!this.activeMap[id]) continue;
+      const f = this.fighters[id];
+      const root = this.getRoot(id);
+      f.hitCooldown = Math.max(0, f.hitCooldown - dt);
+
+      if (!f.alive) {
+        f.koTimer += dt;
+        const collapseT = Math.min(1, f.koTimer / 1.15);
+        root.rotation.z = THREE.MathUtils.lerp(0, Math.PI * 0.47, collapseT);
+        root.position.y = THREE.MathUtils.lerp(0, -1.1, collapseT);
+        const shrink = f.koTimer > 1.8 ? Math.max(0.02, 1 - (f.koTimer - 1.8) / 0.7) : 1;
+        root.scale.setScalar(shrink);
+        root.visible = f.koTimer < 2.5;
+        continue;
+      }
+
+      if (f.knockbackVel.lengthSq() > 0.01) {
+        root.position.x = THREE.MathUtils.clamp(root.position.x + f.knockbackVel.x * dt, -46, 46);
+        root.position.z = THREE.MathUtils.clamp(root.position.z + f.knockbackVel.z * dt, -46, 46);
+        f.knockbackVel.multiplyScalar(Math.exp(-5.8 * dt));
+      }
+      if (f.hitFlash > 0) {
+        f.hitFlash = Math.max(0, f.hitFlash - dt);
+        const tilt = Math.sin(f.hitFlash * 42) * 0.14 * (f.hitFlash / 0.28);
+        root.rotation.x = tilt;
+      } else {
+        root.rotation.x = THREE.MathUtils.damp(root.rotation.x, 0, 10, dt);
+      }
+    }
+
     if (!this.battleActive) {
       for (const id of CREATURE_ORDER) {
-        if (!this.activeMap[id]) continue;
+        if (!this.activeMap[id] || !this.fighters[id].alive) continue;
         this.updateRig(id, dt, ctx);
       }
       return;
@@ -408,32 +571,7 @@ export class CityCreatureManager {
       if (!this.activeMap[id]) continue;
       const f = this.fighters[id];
       const root = this.getRoot(id);
-
-      // Animate KO collapse cleanly
-      if (!f.alive) {
-        f.koTimer += dt;
-        const collapseT = Math.min(1, f.koTimer / 1.15);
-        root.rotation.z = THREE.MathUtils.lerp(0, Math.PI * 0.47, collapseT);
-        root.position.y = THREE.MathUtils.lerp(0, -1.1, collapseT);
-        const shrink = f.koTimer > 1.8 ? Math.max(0.02, 1 - (f.koTimer - 1.8) / 0.7) : 1;
-        root.scale.setScalar(shrink);
-        root.visible = f.koTimer < 2.5;
-        continue;
-      }
-
-      // Apply knockback decay & hit shake
-      if (f.knockbackVel.lengthSq() > 0.01) {
-        root.position.x = THREE.MathUtils.clamp(root.position.x + f.knockbackVel.x * dt, -46, 46);
-        root.position.z = THREE.MathUtils.clamp(root.position.z + f.knockbackVel.z * dt, -46, 46);
-        f.knockbackVel.multiplyScalar(Math.exp(-5.8 * dt));
-      }
-      if (f.hitFlash > 0) {
-        f.hitFlash = Math.max(0, f.hitFlash - dt);
-        const tilt = Math.sin(f.hitFlash * 42) * 0.14 * (f.hitFlash / 0.28);
-        root.rotation.x = tilt;
-      } else {
-        root.rotation.x = THREE.MathUtils.damp(root.rotation.x, 0, 10, dt);
-      }
+      if (!f.alive) continue;
 
       // Find nearest living rival
       let targetId: CreatureId | null = null;

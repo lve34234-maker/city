@@ -50,7 +50,7 @@ export const FpsWeaponInventoryModal: React.FC<FpsWeaponInventoryModalProps> = (
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl max-h-[90vh] bg-[#0c1322] border border-white/15 rounded-2xl shadow-2xl flex flex-col overflow-hidden text-slate-100"
+        className="w-full max-w-4xl max-h-[90dvh] bg-[#0c1322] border border-white/15 rounded-2xl shadow-2xl flex flex-col overflow-hidden text-slate-100"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
