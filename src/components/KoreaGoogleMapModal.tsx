@@ -205,17 +205,495 @@ function buildCitySpecFromServerItem(item: PlaceSearchResultItem): KoreaCitySpec
   };
 }
 
+interface PhotonFeature {
+  geometry?: { coordinates?: [number, number] };
+  properties?: {
+    name?: string;
+    country?: string;
+    state?: string;
+    city?: string;
+    county?: string;
+    district?: string;
+    suburb?: string;
+    locality?: string;
+  };
+}
+
+interface NominatimItem {
+  place_id?: number;
+  lat?: string;
+  lon?: string;
+  display_name?: string;
+  name?: string;
+  address?: {
+    country?: string;
+    state?: string;
+    province?: string;
+    city?: string;
+    town?: string;
+    village?: string;
+    county?: string;
+    city_district?: string;
+    suburb?: string;
+    borough?: string;
+    quarter?: string;
+  };
+}
+
+async function fetchDirectClientPlaceSearch(
+  query: string,
+  signal?: AbortSignal
+): Promise<PlaceSearchResultItem[]> {
+  // 1) Fast CORS-friendly Photon geocoder (Komoot / OSM)
+  try {
+    const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&limit=6`;
+    const pRes = await fetch(photonUrl, { signal });
+    if (pRes.ok) {
+      const pJson = (await pRes.json()) as { features?: PhotonFeature[] };
+      const features = Array.isArray(pJson.features) ? pJson.features : [];
+      if (features.length > 0) {
+        const mapped = features
+          .map((f, idx): PlaceSearchResultItem | null => {
+            const coords = f.geometry?.coordinates;
+            if (!coords || coords.length < 2) return null;
+            const lng = Number(coords[0]);
+            const lat = Number(coords[1]);
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+            const p = f.properties ?? {};
+            const label = p.name || p.city || p.state || p.country || query;
+            const state = p.state || '';
+            const city = p.city || p.county || p.name || '';
+            const district = p.district || p.suburb || p.locality || '';
+            const sublabel = [p.country, state, city !== label ? city : '', district]
+              .filter(Boolean)
+              .filter((v, i, arr) => arr.indexOf(v) === i)
+              .join(' · ');
+            return {
+              id: `photon_${idx}_${lat.toFixed(4)}_${lng.toFixed(4)}`,
+              label,
+              sublabel,
+              lat,
+              lng,
+              country: p.country || '',
+              state,
+              city,
+              district,
+            };
+          })
+          .filter((v): v is PlaceSearchResultItem => v !== null);
+        if (mapped.length > 0) return mapped;
+      }
+    }
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') throw err;
+  }
+
+  // 2) Fallback: Nominatim OSM global search (supports Korean queries directly)
+  const nomUrl =
+    `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&accept-language=ko,en&limit=6&q=${encodeURIComponent(query)}`;
+  const nRes = await fetch(nomUrl, { signal });
+  if (!nRes.ok) {
+    throw new Error(`HTTP_${nRes.status}`);
+  }
+  const nData = (await nRes.json()) as NominatimItem[];
+  if (!Array.isArray(nData)) return [];
+  return nData
+    .map((item, idx): PlaceSearchResultItem | null => {
+      const lat = Number(item.lat);
+      const lng = Number(item.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+      const addr = item.address ?? {};
+      const parts = (item.display_name || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const label = item.name || parts[0] || query;
+      const state = addr.state || addr.province || '';
+      const city = addr.city || addr.town || addr.village || addr.county || label;
+      const district = addr.city_district || addr.suburb || addr.borough || addr.quarter || '';
+      return {
+        id: `nom_${item.place_id ?? idx}_${lat.toFixed(4)}_${lng.toFixed(4)}`,
+        label,
+        sublabel: parts.slice(0, 3).join(', '),
+        lat,
+        lng,
+        country: addr.country || '',
+        state,
+        city,
+        district,
+      };
+    })
+    .filter((v): v is PlaceSearchResultItem => v !== null);
+}
+
 async function fetchServerPlaceSearch(
   query: string,
   signal?: AbortSignal
 ): Promise<PlaceSearchResultItem[]> {
-  const res = await fetch(`/api/place-search?q=${encodeURIComponent(query)}`, { signal });
-  if (!res.ok) {
-    throw new Error(`HTTP_${res.status}`);
+  try {
+    const res = await fetch(`/api/place-search?q=${encodeURIComponent(query)}`, { signal });
+    const ct = res.headers.get('content-type') || '';
+    if (res.ok && ct.includes('application/json')) {
+      const data = (await res.json()) as { results?: PlaceSearchResultItem[] };
+      if (Array.isArray(data.results) && data.results.length > 0) {
+        return data.results;
+      }
+    }
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') throw err;
+    // Static GitHub Pages has no /api/place-search backend; fall through cleanly
   }
-  const data = (await res.json()) as { results?: PlaceSearchResultItem[] };
-  return Array.isArray(data.results) ? data.results : [];
+  return fetchDirectClientPlaceSearch(query, signal);
 }
+
+async function fetchOsmReverseAdmin(
+  lat: number,
+  lng: number
+): Promise<{
+  country: string;
+  province: string;
+  city: string;
+  district: string;
+  displayName: string;
+} | null> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 950);
+  try {
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat.toFixed(6)}&lon=${lng.toFixed(6)}&accept-language=ko,en`;
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return null;
+    const data = (await res.json()) as NominatimItem;
+    const addr = data.address ?? {};
+    return {
+      country: addr.country || '',
+      province: addr.state || addr.province || '',
+      city: addr.city || addr.town || addr.village || addr.county || '',
+      district: addr.city_district || addr.suburb || addr.borough || addr.quarter || '',
+      displayName: data.display_name || '',
+    };
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+const TILE_SIZE = 256;
+
+function clampLat(lat: number): number {
+  return Math.max(-85.05112878, Math.min(85.05112878, lat));
+}
+
+function latLngToWorldPx(lat: number, lng: number, zoom: number): { x: number; y: number } {
+  const scale = TILE_SIZE * Math.pow(2, zoom);
+  const clampedLat = clampLat(lat);
+  const siny = Math.sin((clampedLat * Math.PI) / 180);
+  const x = ((lng + 180) / 360) * scale;
+  const y = (0.5 - Math.log((1 + siny) / (1 - siny)) / (4 * Math.PI)) * scale;
+  return { x, y };
+}
+
+function worldPxToLatLng(x: number, y: number, zoom: number): { lat: number; lng: number } {
+  const scale = TILE_SIZE * Math.pow(2, zoom);
+  const lng = (x / scale) * 360 - 180;
+  const n = Math.PI - (2 * Math.PI * y) / scale;
+  const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+  const normLng = ((((lng + 180) % 360) + 360) % 360) - 180;
+  return { lat: clampLat(lat), lng: normLng };
+}
+
+interface OpenTileFallbackMapProps {
+  focusLat: number;
+  focusLng: number;
+  focusZoom: number;
+  focusSeq: number;
+  mapTypeId: 'roadmap' | 'hybrid';
+  selectedCityId: string;
+  draftCity: KoreaCitySpec;
+  searchPin: { lat: number; lng: number; label: string } | null;
+  onSelectCityMarker: (city: KoreaCitySpec) => void;
+  onClickCoordinates: (lat: number, lng: number) => void;
+}
+
+const OpenTileFallbackMap: React.FC<OpenTileFallbackMapProps> = ({
+  focusLat,
+  focusLng,
+  focusZoom,
+  focusSeq,
+  mapTypeId,
+  selectedCityId,
+  draftCity,
+  searchPin,
+  onSelectCityMarker,
+  onClickCoordinates,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [size, setSize] = useState<{ w: number; h: number }>({ w: 680, h: 420 });
+  const [center, setCenter] = useState<{ lat: number; lng: number }>({
+    lat: focusLat,
+    lng: focusLng,
+  });
+  const [zoom, setZoom] = useState<number>(() => Math.max(2, Math.min(18, focusZoom)));
+
+  const dragRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    moved: boolean;
+  }>({ active: false, startX: 0, startY: 0, lastX: 0, lastY: 0, moved: false });
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setSize({ w: rect.width, h: rect.height });
+      }
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    setCenter({ lat: focusLat, lng: focusLng });
+    setZoom(Math.max(2, Math.min(18, focusZoom)));
+  }, [focusLat, focusLng, focusZoom, focusSeq]);
+
+  const intZoom = Math.round(zoom);
+  const maxTileIdx = Math.pow(2, intZoom);
+  const centerWorld = latLngToWorldPx(center.lat, center.lng, intZoom);
+  const topLeftX = centerWorld.x - size.w * 0.5;
+  const topLeftY = centerWorld.y - size.h * 0.5;
+
+  const minTx = Math.floor(topLeftX / TILE_SIZE);
+  const maxTx = Math.floor((topLeftX + size.w) / TILE_SIZE);
+  const minTy = Math.max(0, Math.floor(topLeftY / TILE_SIZE));
+  const maxTy = Math.min(maxTileIdx - 1, Math.floor((topLeftY + size.h) / TILE_SIZE));
+
+  const tiles: Array<{ key: string; left: number; top: number; url: string; fallbackUrl: string }> = [];
+  for (let tx = minTx; tx <= maxTx; tx++) {
+    const wrappedX = ((tx % maxTileIdx) + maxTileIdx) % maxTileIdx;
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      const left = tx * TILE_SIZE - topLeftX;
+      const top = ty * TILE_SIZE - topLeftY;
+      const url =
+        mapTypeId === 'hybrid'
+          ? `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${intZoom}/${ty}/${wrappedX}`
+          : `https://a.basemaps.cartocdn.com/rastertiles/voyager/${intZoom}/${wrappedX}/${ty}.png`;
+      const fallbackUrl = `https://tile.openstreetmap.org/${intZoom}/${wrappedX}/${ty}.png`;
+      tiles.push({
+        key: `${mapTypeId}_${intZoom}_${tx}_${ty}`,
+        left,
+        top,
+        url,
+        fallbackUrl,
+      });
+    }
+  }
+
+  const projectLatLng = (lat: number, lng: number) => {
+    const pt = latLngToWorldPx(lat, lng, intZoom);
+    const scale = TILE_SIZE * maxTileIdx;
+    let dx = pt.x - centerWorld.x;
+    if (dx > scale * 0.5) dx -= scale;
+    if (dx < -scale * 0.5) dx += scale;
+    return {
+      x: size.w * 0.5 + dx,
+      y: size.h * 0.5 + (pt.y - centerWorld.y),
+    };
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('button')) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      moved: false,
+    };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current.active) return;
+    const dx = e.clientX - dragRef.current.lastX;
+    const dy = e.clientY - dragRef.current.lastY;
+    dragRef.current.lastX = e.clientX;
+    dragRef.current.lastY = e.clientY;
+    if (
+      Math.hypot(e.clientX - dragRef.current.startX, e.clientY - dragRef.current.startY) >= 5
+    ) {
+      dragRef.current.moved = true;
+    }
+    setCenter((prev) => {
+      const curWorld = latLngToWorldPx(prev.lat, prev.lng, intZoom);
+      return worldPxToLatLng(curWorld.x - dx, curWorld.y - dy, intZoom);
+    });
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current.active) return;
+    const wasDrag = dragRef.current.moved;
+    dragRef.current.active = false;
+    if (wasDrag) return;
+    const el = containerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    const clickedWorldX = centerWorld.x + (localX - size.w * 0.5);
+    const clickedWorldY = centerWorld.y + (localY - size.h * 0.5);
+    const coords = worldPxToLatLng(clickedWorldX, clickedWorldY, intZoom);
+    onClickCoordinates(coords.lat, coords.lng);
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 1 : -1;
+    setZoom((prev) => Math.max(2, Math.min(17, prev + delta)));
+  };
+
+  const projectedSearchPin = searchPin ? projectLatLng(searchPin.lat, searchPin.lng) : null;
+
+  return (
+    <div
+      ref={containerRef}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={() => {
+        dragRef.current.active = false;
+      }}
+      onWheel={handleWheel}
+      className="relative w-full h-full overflow-hidden bg-[#0a1426] select-none touch-none cursor-crosshair"
+    >
+      {/* Slippy Web Mercator Tiles */}
+      <div className="absolute inset-0 pointer-events-none">
+        {tiles.map((t) => (
+          <img
+            key={t.key}
+            src={t.url}
+            alt=""
+            draggable={false}
+            onError={(ev) => {
+              const img = ev.currentTarget;
+              if (img.dataset.fallbackApplied === '1') return;
+              img.dataset.fallbackApplied = '1';
+              img.src = t.fallbackUrl;
+            }}
+            style={{
+              position: 'absolute',
+              left: `${Math.round(t.left)}px`,
+              top: `${Math.round(t.top)}px`,
+              width: `${TILE_SIZE}px`,
+              height: `${TILE_SIZE}px`,
+            }}
+          />
+        ))}
+      </div>
+
+      {/* Interactive City Pins */}
+      {ALL_CITIES.map((city) => {
+        const pos = projectLatLng(city.lat, city.lng);
+        if (pos.x < -30 || pos.x > size.w + 30 || pos.y < -30 || pos.y > size.h + 30) {
+          return null;
+        }
+        const active = selectedCityId === city.id;
+        return (
+          <button
+            key={city.id}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectCityMarker(city);
+            }}
+            style={{
+              left: `${pos.x}px`,
+              top: `${pos.y}px`,
+              borderColor: active ? '#fff7ed' : city.accentColor,
+              backgroundColor: active ? '#f97316' : 'rgba(15, 23, 42, 0.92)',
+            }}
+            title={`${city.name} (${city.province}) - 클릭 시 즉시 3D 불러오기`}
+            className={`absolute -translate-x-1/2 -translate-y-full flex items-center gap-1 px-2 py-0.5 rounded-full border-2 shadow-lg text-[10px] font-bold text-white whitespace-nowrap transition-transform hover:scale-110 cursor-pointer z-10 ${
+              active ? 'scale-110 z-20' : ''
+            }`}
+          >
+            <span
+              className="w-2 h-2 rounded-full shrink-0"
+              style={{ backgroundColor: active ? '#ffffff' : city.accentColor }}
+            />
+            <span>{city.name}</span>
+          </button>
+        );
+      })}
+
+      {/* Active Search Pin */}
+      {searchPin && projectedSearchPin && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectCityMarker(draftCity);
+          }}
+          style={{
+            left: `${projectedSearchPin.x}px`,
+            top: `${projectedSearchPin.y}px`,
+          }}
+          title={`${searchPin.label} - 클릭 시 즉시 3D 불러오기`}
+          className="absolute -translate-x-1/2 -translate-y-full flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500 border-2 border-white shadow-2xl text-[11px] font-extrabold text-white whitespace-nowrap cursor-pointer z-20"
+        >
+          <MapPin className="w-3.5 h-3.5" />
+          <span>{searchPin.label}</span>
+        </button>
+      )}
+
+      {/* Subtle Map Guide Overlay */}
+      <div className="absolute top-3 left-3 z-20 pointer-events-none px-2.5 py-1 rounded-lg bg-[#0b1220]/82 border border-white/15 text-[11px] font-medium text-slate-200 shadow-lg">
+        지도 클릭 · 핀 선택 시 실제 3D 건물 즉시 생성 (드래그 이동 / 휠 확대)
+      </div>
+
+      {/* Zoom Controls */}
+      <div className="absolute bottom-7 right-3 z-20 flex flex-col bg-[#0c1424]/92 border border-white/15 rounded-lg overflow-hidden shadow-xl">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setZoom((z) => Math.min(17, z + 1));
+          }}
+          className="w-8 h-8 flex items-center justify-center text-white hover:bg-white/10 text-base font-bold cursor-pointer border-b border-white/10"
+          aria-label="지도 확대"
+        >
+          +
+        </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setZoom((z) => Math.max(2, z - 1));
+          }}
+          className="w-8 h-8 flex items-center justify-center text-white hover:bg-white/10 text-base font-bold cursor-pointer"
+          aria-label="지도 축소"
+        >
+          -
+        </button>
+      </div>
+
+      {/* Tile Attribution */}
+      <div className="absolute bottom-1.5 right-3 z-20 pointer-events-none px-1.5 py-0.5 rounded bg-black/55 text-[10px] text-slate-300">
+        {mapTypeId === 'hybrid'
+          ? 'Tiles © Esri World Imagery'
+          : 'Tiles © OpenStreetMap · CARTO'}
+      </div>
+    </div>
+  );
+};
 
 /** Isolates useMapsLibrary('places') so it only runs inside a mounted <APIProvider> */
 const GooglePlacesBridge: React.FC<{
@@ -527,7 +1005,37 @@ export const KoreaGoogleMapModal: React.FC<KoreaGoogleMapModalProps> = ({
       nearestBase: KoreaCitySpec,
       resolveAdminFromNearby: boolean
     ) => {
-      if (!placesLib || !canUseGooglePlaces || !resolveAdminFromNearby) {
+      if (!resolveAdminFromNearby) {
+        launchCityImmediately(seedCity);
+        return;
+      }
+
+      if (!placesLib || !canUseGooglePlaces) {
+        setLoadingMessage('선택한 위치의 행정구역 확인 중...');
+        setScanError(null);
+        const osmAdmin = await fetchOsmReverseAdmin(seedCity.lat, seedCity.lng);
+        if (osmAdmin) {
+          const inKorea =
+            osmAdmin.country.includes('대한민국') ||
+            osmAdmin.country.includes('Korea') ||
+            isInsideKorea(seedCity.lat, seedCity.lng);
+          const prov = inKorea
+            ? osmAdmin.province || nearestBase.province
+            : osmAdmin.country || osmAdmin.province || '해외';
+          const cityLabel = osmAdmin.city || osmAdmin.province || seedCity.name;
+          const distLabel = osmAdmin.district || seedCity.districtName || '';
+          launchCityImmediately({
+            ...seedCity,
+            name: cityLabel,
+            province: prov,
+            region: inferGlobalRegion(osmAdmin.country, prov, seedCity.lat, seedCity.lng),
+            districtName: distLabel,
+            fullAddress: osmAdmin.displayName || seedCity.fullAddress,
+            landmarks: [],
+            description: `${prov} ${cityLabel} ${distLabel} 실제 3D 건물·도로 지형`,
+          });
+          return;
+        }
         launchCityImmediately(seedCity);
         return;
       }
@@ -1136,25 +1644,20 @@ export const KoreaGoogleMapModal: React.FC<KoreaGoogleMapModalProps> = ({
                   })}
                 </GoogleMap>
               ) : (
-                <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-[#09101d]">
-                  <Globe className="w-10 h-10 text-sky-400 mb-3" />
-                  <h3 className="text-sm font-bold text-white">
-                    {mapApiNotActivated
-                      ? 'Google 지도 타일 비활성 상태 · 실시간 검색/목록 선택 정상 작동'
-                      : '전세계 도시 · 장소 검색 및 우측 목록 선택 가능'}
-                  </h3>
-                  <p className="text-xs text-slate-400 mt-2 max-w-md leading-relaxed">
-                    {mapApiNotActivated
-                      ? '현재 Google Cloud 프로젝트에서 Maps JavaScript API가 아직 활성화되지 않았거나 도메인 제한이 걸려 있습니다. 상단 검색창(실제 전세계 좌표 검색)과 우측 한국·해외 도시/구역 목록으로 모든 실제 3D 건물을 바로 불러올 수 있습니다.'
-                      : '현재 호스팅 환경에 Google Maps API 키가 반영되지 않아 지도 타일만 비활성화되었습니다. 상단 검색창에서 전세계 어디든 검색하거나 우측 도시·구역을 클릭해 실제 3D 건물을 바로 불러올 수 있습니다.'}
-                  </p>
-                  {draftCity && (
-                    <div className="mt-4 px-4 py-2.5 rounded-xl bg-[#111c33] border border-orange-500/40 text-xs text-slate-200">
-                      선택된 좌표: <span className="font-bold text-white">{draftCity.name}</span>{' '}
-                      ({draftCity.coordinates})
-                    </div>
-                  )}
-                </div>
+                <OpenTileFallbackMap
+                  focusLat={focusCoords.lat}
+                  focusLng={focusCoords.lng}
+                  focusZoom={focusCoords.zoom}
+                  focusSeq={focusCoords.seq}
+                  mapTypeId={mapTypeId}
+                  selectedCityId={selectedBaseCity.id}
+                  draftCity={draftCity}
+                  searchPin={searchPin}
+                  onSelectCityMarker={launchCityImmediately}
+                  onClickCoordinates={(lat, lng) =>
+                    handleMapClick({ detail: { latLng: { lat, lng } } })
+                  }
+                />
               )}
             </div>
           </div>

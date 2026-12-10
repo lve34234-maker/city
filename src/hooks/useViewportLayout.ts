@@ -109,7 +109,7 @@ export function useViewportLayout(): ViewportLayoutState {
   const useSidebar =
     preference === 'sidebar' ? true : preference === 'dock' ? false : shouldAutoSidebar;
 
-  const canFitBottomRightEye = !useSidebar && size.width >= 1360;
+  const canFitBottomRightEye = !useSidebar && size.width >= 1400;
 
   return {
     width: size.width,

@@ -213,7 +213,7 @@ export const CompactUiSidebar: React.FC<CompactUiSidebarProps> = ({
       {/* Slide-Over Compact Sidebar Drawer */}
       {isOpen && (
         <div
-          className="fixed inset-0 z-40 flex bg-black/55 backdrop-blur-[1px]"
+          className="fixed inset-0 z-40 flex bg-black/65"
           onClick={onClose}
         >
           <aside

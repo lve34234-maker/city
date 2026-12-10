@@ -4,7 +4,17 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import {
+  CinematicImpactShader,
+  createBlackHoleDiskShaderMaterial,
+  createEnergyBeamShaderMaterial,
+  createFireballShaderMaterial,
+  createShockwaveShaderMaterial,
+  createTornadoFunnelShaderMaterial,
+  createVolumetricParticleMaterial,
+} from './vfxShaders';
 import {
   CameraPreset,
   CityDestructionStats,
@@ -59,7 +69,21 @@ interface ParticleItem {
   vel: THREE.Vector3;
   scale: number;
   growRate: number;
+  r: number;
+  g: number;
+  b: number;
+  kind: number; // 0=fire/plasma, 1=smoke/dust, 2=energy/frost/toxic
+  seed: number;
+  life: number;
+  maxLife: number;
+}
+
+interface SparkItem {
+  active: boolean;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
   color: number;
+  lengthScale: number;
   life: number;
   maxLife: number;
 }
@@ -94,8 +118,10 @@ interface MushroomCloudEntity {
   group: THREE.Group;
   stem: THREE.Mesh;
   cap: THREE.Mesh;
+  upperCap: THREE.Mesh;
   ring: THREE.Mesh;
   wilson: THREE.Mesh;
+  baseGlow: THREE.Mesh;
   age: number;
   duration: number;
 }
@@ -112,6 +138,7 @@ interface EarthquakeWaveEntity {
 interface TornadoEntity {
   group: THREE.Group;
   rings: THREE.Mesh[];
+  funnelMat: THREE.ShaderMaterial;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
   age: number;
@@ -122,6 +149,7 @@ interface TornadoEntity {
 interface BlackHoleEntity {
   group: THREE.Group;
   ring: THREE.Mesh;
+  diskMat: THREE.ShaderMaterial;
   pos: THREE.Vector3;
   radius: number;
   age: number;
@@ -205,8 +233,10 @@ export class CityDestructionEngine {
   private callbacks: EngineCallbacks;
   private isSoftwareGl: boolean;
   private renderer: THREE.WebGLRenderer;
+  private composerTarget: THREE.WebGLRenderTarget | null = null;
   private composer: EffectComposer | null = null;
   private bloomPass: UnrealBloomPass | null = null;
+  private impactPass: ShaderPass | null = null;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private controls: OrbitControls;
@@ -216,6 +246,8 @@ export class CityDestructionEngine {
   private hemiLight!: THREE.HemisphereLight;
   private rimLight!: THREE.DirectionalLight;
   private flashLight!: THREE.PointLight;
+  private flashLightPool: THREE.PointLight[] = [];
+  private flashLightCursor = 0;
   private skyDome!: THREE.Mesh;
   private skyDomeMat!: THREE.MeshBasicMaterial;
   private daySkyTex!: THREE.CanvasTexture;
@@ -250,11 +282,17 @@ export class CityDestructionEngine {
   private isLowFpsProtected = false;
   private lowFpsProtectionUntil = 0;
 
-  // Camera transition & shake
+  // Camera transition, shake & cinematic screen impact
   private camPresetActive = false;
   private camTargetPos = new THREE.Vector3(56, 44, 64);
   private camTargetLook = new THREE.Vector3(0, 4, 0);
   private shakeIntensity = 0;
+  private shakeTime = 0;
+  private vfxClock = 0;
+  private screenImpactPulse = 0;
+  private screenAberration = 0;
+  private screenFlashStrength = 0;
+  private screenFlashColor = new THREE.Color('#fff7ed');
 
   // Aiming & laser drag
   private raycaster = new THREE.Raycaster();
@@ -264,6 +302,7 @@ export class CityDestructionEngine {
   private isLaserFiring = false;
   private laserBeamGroup: THREE.Group;
   private laserShaft!: THREE.Group;
+  private laserBeamShaderMat: THREE.ShaderMaterial | null = null;
   private laserHotspot!: THREE.Mesh;
   private laserRing!: THREE.Mesh;
   private reticleMesh: THREE.Mesh;
@@ -276,10 +315,23 @@ export class CityDestructionEngine {
   private debrisInstanced!: THREE.InstancedMesh;
   private debrisCursor = 0;
 
-  private readonly MAX_PARTICLES = 850;
+  private readonly MAX_PARTICLES = 1500;
   private particlePool: ParticleItem[] = [];
-  private particleInstanced!: THREE.InstancedMesh;
+  private particleGeo!: THREE.BufferGeometry;
+  private particleMat!: THREE.ShaderMaterial;
+  private particlePoints!: THREE.Points;
+  private particlePosArr!: Float32Array;
+  private particleSizeArr!: Float32Array;
+  private particleColorArr!: Float32Array;
+  private particleLifeArr!: Float32Array;
+  private particleKindArr!: Float32Array;
+  private particleSeedArr!: Float32Array;
   private particleCursor = 0;
+
+  private readonly MAX_SPARKS = 1400;
+  private sparkPool: SparkItem[] = [];
+  private sparkInstanced!: THREE.InstancedMesh;
+  private sparkCursor = 0;
 
   private readonly MAX_RUBBLE = 700;
   private rubbleInstanced!: THREE.InstancedMesh;
@@ -455,17 +507,30 @@ export class CityDestructionEngine {
     this.scene.add(this.laserBeamGroup, this.laserRing);
     this.scene.add(this.fxGroup);
 
-    // GPU Post-Processing Bloom pipeline (subtly calibrated to eliminate eye strain / blinding glare)
+    // GPU Post-Processing Bloom + Cinematic Impact pipeline with 4x MSAA HalfFloat render target
     if (!this.isSoftwareGl) {
-      this.composer = new EffectComposer(this.renderer);
+      const pixelRatio = this.renderer.getPixelRatio();
+      this.composerTarget = new THREE.WebGLRenderTarget(
+        Math.max(1, Math.floor(width * pixelRatio)),
+        Math.max(1, Math.floor(height * pixelRatio)),
+        {
+          type: THREE.HalfFloatType,
+          samples: 4,
+        }
+      );
+      this.composer = new EffectComposer(this.renderer, this.composerTarget);
+      this.composer.setPixelRatio(pixelRatio);
+      this.composer.setSize(width, height);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
       this.bloomPass = new UnrealBloomPass(
         new THREE.Vector2(width, height),
-        0.16,
-        0.34,
-        0.95
+        0.22,
+        0.42,
+        0.86
       );
       this.composer.addPass(this.bloomPass);
+      this.impactPass = new ShaderPass(CinematicImpactShader);
+      this.composer.addPass(this.impactPass);
       this.composer.addPass(new OutputPass());
     }
 
@@ -634,86 +699,149 @@ export class CityDestructionEngine {
     this.rimLight.position.set(-60, 38, -54);
     this.scene.add(this.rimLight);
 
-    this.flashLight = new THREE.PointLight('#ff9d42', 0, 115, 1.6);
+    this.flashLight = new THREE.PointLight('#ff9d42', 0, 125, 1.5);
     this.scene.add(this.flashLight);
+    this.flashLightPool.push(this.flashLight);
+    for (let i = 0; i < 3; i++) {
+      const extraFlash = new THREE.PointLight('#ff9d42', 0, 115, 1.5);
+      this.scene.add(extraFlash);
+      this.flashLightPool.push(extraFlash);
+    }
+  }
+
+  private triggerFlashLight(pos: THREE.Vector3, colorHex: string, intensity: number, distance = 120) {
+    const light = this.flashLightPool[this.flashLightCursor] ?? this.flashLight;
+    this.flashLightCursor = (this.flashLightCursor + 1) % this.flashLightPool.length;
+    light.position.set(pos.x, Math.max(4, pos.y + 4), pos.z);
+    light.color.set(colorHex);
+    light.distance = distance;
+    light.intensity = intensity;
+  }
+
+  private triggerScreenImpact(shock = 0.25, flashStrength = 0.16, flashColor = '#fff7ed') {
+    this.screenImpactPulse = Math.min(1, Math.max(this.screenImpactPulse, shock));
+    this.screenAberration = Math.min(1, Math.max(this.screenAberration, shock * 0.95));
+    if (flashStrength > 0.01) {
+      this.screenFlashColor.set(flashColor);
+      this.screenFlashStrength = Math.min(0.6, Math.max(this.screenFlashStrength, flashStrength));
+    }
   }
 
   private setupSkyDome() {
     const buildSkyTex = (night: boolean): THREE.CanvasTexture => {
+      const w = 2048;
+      const h = 1024;
       const c = document.createElement('canvas');
-      c.width = 1024;
-      c.height = 512;
+      c.width = w;
+      c.height = h;
       const ctx = c.getContext('2d')!;
-      const g = ctx.createLinearGradient(0, 0, 0, 512);
+      const g = ctx.createLinearGradient(0, 0, 0, h);
       if (night) {
-        g.addColorStop(0.0, '#040916');
-        g.addColorStop(0.32, '#0a162b');
-        g.addColorStop(0.52, '#132642');
-        g.addColorStop(0.65, '#0b1424');
-        g.addColorStop(1.0, '#060a14');
+        g.addColorStop(0.0, '#030712');
+        g.addColorStop(0.3, '#081326');
+        g.addColorStop(0.49, '#122645');
+        g.addColorStop(0.56, '#1b3152');
+        g.addColorStop(0.68, '#0b1424');
+        g.addColorStop(1.0, '#050811');
       } else {
-        g.addColorStop(0.0, '#2c66a8');
-        g.addColorStop(0.28, '#5390cd');
-        g.addColorStop(0.49, '#9fc3e4');
-        g.addColorStop(0.6, '#b7d2eb');
-        g.addColorStop(1.0, '#6a87a3');
+        g.addColorStop(0.0, '#1e5799');
+        g.addColorStop(0.24, '#3e7ec2');
+        g.addColorStop(0.44, '#8dbce6');
+        g.addColorStop(0.51, '#d7e8f7');
+        g.addColorStop(0.57, '#e2d7ca');
+        g.addColorStop(1.0, '#5a7691');
       }
       ctx.fillStyle = g;
-      ctx.fillRect(0, 0, 1024, 512);
+      ctx.fillRect(0, 0, w, h);
 
       if (night) {
-        // Twinkling starry field across upper sky
         let s = 4219;
         const rnd = () => {
           s = (s * 16807) % 2147483647;
           return (s - 1) / 2147483646;
         };
-        for (let i = 0; i < 420; i++) {
-          const sx = rnd() * 1024;
-          const sy = rnd() * 245;
-          const r = rnd() > 0.9 ? 1.5 : rnd() > 0.6 ? 1.0 : 0.65;
+
+        // Soft Milky Way diagonal atmospheric band
+        ctx.save();
+        ctx.translate(w * 0.45, h * 0.24);
+        ctx.rotate(-0.28);
+        const mwGrad = ctx.createRadialGradient(0, 0, 40, 0, 0, 760);
+        mwGrad.addColorStop(0, 'rgba(96, 165, 250, 0.14)');
+        mwGrad.addColorStop(0.5, 'rgba(129, 140, 248, 0.06)');
+        mwGrad.addColorStop(1, 'rgba(15, 23, 42, 0)');
+        ctx.scale(1.8, 0.26);
+        ctx.fillStyle = mwGrad;
+        ctx.beginPath();
+        ctx.arc(0, 0, 760, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        // Crisp multi-magnitude starry field
+        for (let i = 0; i < 880; i++) {
+          const sx = rnd() * w;
+          const sy = rnd() * (h * 0.48);
+          const r = rnd() > 0.92 ? 2.1 : rnd() > 0.64 ? 1.3 : 0.8;
           const alpha = 0.35 + rnd() * 0.65;
-          ctx.fillStyle = rnd() > 0.85 ? `rgba(191,219,254,${alpha})` : `rgba(255,255,255,${alpha})`;
+          ctx.fillStyle =
+            rnd() > 0.8
+              ? `rgba(186, 230, 253, ${alpha})`
+              : rnd() > 0.6
+                ? `rgba(254, 243, 199, ${alpha})`
+                : `rgba(255, 255, 255, ${alpha})`;
           ctx.beginPath();
           ctx.arc(sx, sy, r, 0, Math.PI * 2);
           ctx.fill();
         }
-        // Subtle glowing crescent/full moon disc
-        const mx = 740;
-        const my = 128;
-        const moonGlow = ctx.createRadialGradient(mx, my, 4, mx, my, 52);
-        moonGlow.addColorStop(0, 'rgba(254, 249, 195, 0.95)');
-        moonGlow.addColorStop(0.22, 'rgba(254, 243, 199, 0.65)');
-        moonGlow.addColorStop(0.55, 'rgba(147, 197, 253, 0.16)');
+
+        // Luminous full moon + halo
+        const mx = 1480;
+        const my = 256;
+        const moonGlow = ctx.createRadialGradient(mx, my, 12, mx, my, 115);
+        moonGlow.addColorStop(0, 'rgba(254, 249, 195, 0.98)');
+        moonGlow.addColorStop(0.18, 'rgba(254, 243, 199, 0.72)');
+        moonGlow.addColorStop(0.5, 'rgba(147, 197, 253, 0.2)');
         moonGlow.addColorStop(1, 'rgba(15, 23, 42, 0)');
         ctx.fillStyle = moonGlow;
         ctx.beginPath();
-        ctx.arc(mx, my, 52, 0, Math.PI * 2);
+        ctx.arc(mx, my, 115, 0, Math.PI * 2);
         ctx.fill();
       } else {
-        // Soft painterly daytime cirrus clouds
+        // Warm solar halo along horizon sun azimuth
+        const sunGlow = ctx.createRadialGradient(w * 0.68, h * 0.45, 24, w * 0.68, h * 0.45, 520);
+        sunGlow.addColorStop(0, 'rgba(255, 247, 224, 0.55)');
+        sunGlow.addColorStop(0.35, 'rgba(253, 224, 172, 0.22)');
+        sunGlow.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        ctx.fillStyle = sunGlow;
+        ctx.fillRect(0, 0, w, h);
+
+        // Multi-puff sunlit cumulus & cirrus cloud banks
         let s = 8911;
         const rnd = () => {
           s = (s * 16807) % 2147483647;
           return (s - 1) / 2147483646;
         };
-        for (let i = 0; i < 55; i++) {
-          const cx = rnd() * 1024;
-          const cy = 75 + rnd() * 155;
-          const rx = 38 + rnd() * 95;
-          const ry = 8 + rnd() * 16;
-          const cg = ctx.createRadialGradient(cx, cy, 2, cx, cy, rx);
-          cg.addColorStop(0, 'rgba(255, 255, 255, 0.24)');
-          cg.addColorStop(0.6, 'rgba(241, 245, 249, 0.1)');
-          cg.addColorStop(1, 'rgba(255, 255, 255, 0)');
-          ctx.save();
-          ctx.translate(cx, cy);
-          ctx.scale(1, ry / rx);
-          ctx.fillStyle = cg;
-          ctx.beginPath();
-          ctx.arc(0, 0, rx, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.restore();
+        for (let i = 0; i < 65; i++) {
+          const cx = rnd() * w;
+          const cy = 150 + rnd() * 290;
+          const puffs = 3 + Math.floor(rnd() * 4);
+          for (let p = 0; p < puffs; p++) {
+            const px = cx + (rnd() - 0.5) * 140;
+            const py = cy + (rnd() - 0.5) * 22;
+            const rx = 68 + rnd() * 140;
+            const ry = 14 + rnd() * 26;
+            const cg = ctx.createRadialGradient(px, py, 4, px, py, rx);
+            cg.addColorStop(0, 'rgba(255, 255, 255, 0.34)');
+            cg.addColorStop(0.55, 'rgba(241, 245, 249, 0.14)');
+            cg.addColorStop(1, 'rgba(255, 255, 255, 0)');
+            ctx.save();
+            ctx.translate(px, py);
+            ctx.scale(1, ry / rx);
+            ctx.fillStyle = cg;
+            ctx.beginPath();
+            ctx.arc(0, 0, rx, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
         }
       }
 
@@ -730,7 +858,7 @@ export class CityDestructionEngine {
       depthWrite: false,
       fog: false,
     });
-    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(360, 32, 20), this.skyDomeMat);
+    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(360, 36, 24), this.skyDomeMat);
     this.scene.add(this.skyDome);
   }
 
@@ -769,36 +897,91 @@ export class CityDestructionEngine {
     if (this.debrisInstanced.instanceColor) this.debrisInstanced.instanceColor.needsUpdate = true;
     this.scene.add(this.debrisInstanced);
 
-    // 2. Fire/smoke/spark particles
-    const partGeo = new THREE.DodecahedronGeometry(1, 0);
-    const partMat = new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      roughness: 0.85,
-      metalness: 0.05,
-    });
-    this.particleInstanced = new THREE.InstancedMesh(partGeo, partMat, this.MAX_PARTICLES);
-    this.particleInstanced.frustumCulled = false;
+    // 2. GPU Volumetric fire/smoke/energy particle cloud Points
+    this.particleGeo = new THREE.BufferGeometry();
+    this.particlePosArr = new Float32Array(this.MAX_PARTICLES * 3);
+    this.particleSizeArr = new Float32Array(this.MAX_PARTICLES);
+    this.particleColorArr = new Float32Array(this.MAX_PARTICLES * 3);
+    this.particleLifeArr = new Float32Array(this.MAX_PARTICLES);
+    this.particleKindArr = new Float32Array(this.MAX_PARTICLES);
+    this.particleSeedArr = new Float32Array(this.MAX_PARTICLES);
 
     for (let i = 0; i < this.MAX_PARTICLES; i++) {
       this.particlePool.push({
         active: false,
-        pos: new THREE.Vector3(),
+        pos: new THREE.Vector3(0, -100, 0),
         vel: new THREE.Vector3(),
         scale: 0,
         growRate: 1,
-        color: 0xff6b35,
+        r: 1,
+        g: 0.45,
+        b: 0.2,
+        kind: 0,
+        seed: Math.random(),
         life: 0,
         maxLife: 1,
+      });
+      this.particlePosArr[i * 3] = 0;
+      this.particlePosArr[i * 3 + 1] = -100;
+      this.particlePosArr[i * 3 + 2] = 0;
+      this.particleSizeArr[i] = 0;
+      this.particleLifeArr[i] = -1;
+    }
+
+    const posAttr = new THREE.BufferAttribute(this.particlePosArr, 3);
+    posAttr.setUsage(THREE.DynamicDrawUsage);
+    const sizeAttr = new THREE.BufferAttribute(this.particleSizeArr, 1);
+    sizeAttr.setUsage(THREE.DynamicDrawUsage);
+    const colAttr = new THREE.BufferAttribute(this.particleColorArr, 3);
+    colAttr.setUsage(THREE.DynamicDrawUsage);
+    const lifeAttr = new THREE.BufferAttribute(this.particleLifeArr, 1);
+    lifeAttr.setUsage(THREE.DynamicDrawUsage);
+    const kindAttr = new THREE.BufferAttribute(this.particleKindArr, 1);
+    kindAttr.setUsage(THREE.DynamicDrawUsage);
+    const seedAttr = new THREE.BufferAttribute(this.particleSeedArr, 1);
+    seedAttr.setUsage(THREE.DynamicDrawUsage);
+
+    this.particleGeo.setAttribute('position', posAttr);
+    this.particleGeo.setAttribute('aSize', sizeAttr);
+    this.particleGeo.setAttribute('aColor', colAttr);
+    this.particleGeo.setAttribute('aLife', lifeAttr);
+    this.particleGeo.setAttribute('aKind', kindAttr);
+    this.particleGeo.setAttribute('aSeed', seedAttr);
+
+    this.particleMat = createVolumetricParticleMaterial();
+    const initH = this.container.clientHeight || window.innerHeight;
+    this.particleMat.uniforms.uViewportScale.value = initH * 0.9;
+    this.particlePoints = new THREE.Points(this.particleGeo, this.particleMat);
+    this.particlePoints.frustumCulled = false;
+    this.scene.add(this.particlePoints);
+
+    // 2b. High-velocity HDR glowing sparks / ember streaks
+    const sparkGeo = new THREE.BoxGeometry(0.08, 0.08, 1);
+    const sparkMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      toneMapped: false,
+    });
+    this.sparkInstanced = new THREE.InstancedMesh(sparkGeo, sparkMat, this.MAX_SPARKS);
+    this.sparkInstanced.frustumCulled = false;
+    for (let i = 0; i < this.MAX_SPARKS; i++) {
+      this.sparkPool.push({
+        active: false,
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        color: 0xfde047,
+        lengthScale: 1,
+        life: 0,
+        maxLife: 0.5,
       });
       _dummy.position.set(0, -100, 0);
       _dummy.scale.set(0, 0, 0);
       _dummy.updateMatrix();
-      this.particleInstanced.setMatrixAt(i, _dummy.matrix);
-      this.particleInstanced.setColorAt(i, _color.setHex(0xff6b35));
+      this.sparkInstanced.setMatrixAt(i, _dummy.matrix);
+      this.sparkInstanced.setColorAt(i, _color.setHex(0xfde047));
     }
-    this.particleInstanced.instanceMatrix.needsUpdate = true;
-    if (this.particleInstanced.instanceColor) this.particleInstanced.instanceColor.needsUpdate = true;
-    this.scene.add(this.particleInstanced);
+    this.sparkInstanced.instanceMatrix.needsUpdate = true;
+    if (this.sparkInstanced.instanceColor) this.sparkInstanced.instanceColor.needsUpdate = true;
+    this.scene.add(this.sparkInstanced);
 
     // 3. Persistent 3D Rubble mounds on collapsed sites
     const rubbleGeo = new THREE.DodecahedronGeometry(1, 0);
@@ -844,42 +1027,39 @@ export class CityDestructionEngine {
     this.laserShaft = new THREE.Group();
 
     // Unit-length cylinders oriented along +Z from z=0 (below player eye-line) to z=1 (target)
-    const coreGeo = new THREE.CylinderGeometry(0.16, 0.34, 1, 12);
+    const coreGeo = new THREE.CylinderGeometry(0.18, 0.36, 1, 12);
     coreGeo.rotateX(Math.PI / 2);
     coreGeo.translate(0, 0, 0.5);
-    const coreMat = new THREE.MeshBasicMaterial({ color: '#fff1f2' });
+    const coreMat = new THREE.MeshBasicMaterial({ color: '#fff1f2', toneMapped: false });
     const core = new THREE.Mesh(coreGeo, coreMat);
 
-    const midGeo = new THREE.CylinderGeometry(0.42, 0.85, 1, 14);
+    const midGeo = new THREE.CylinderGeometry(0.55, 1.05, 1, 16, 1, true);
     midGeo.rotateX(Math.PI / 2);
     midGeo.translate(0, 0, 0.5);
-    const midMat = new THREE.MeshBasicMaterial({
-      color: '#ef4444',
-      transparent: true,
-      opacity: 0.72,
-      depthWrite: false,
-    });
-    const mid = new THREE.Mesh(midGeo, midMat);
+    this.laserBeamShaderMat = createEnergyBeamShaderMaterial('#ef4444', 12.0, 22.0);
+    const mid = new THREE.Mesh(midGeo, this.laserBeamShaderMat);
 
-    const outerGeo = new THREE.CylinderGeometry(0.85, 1.45, 1, 14);
+    const outerGeo = new THREE.CylinderGeometry(0.95, 1.65, 1, 14);
     outerGeo.rotateX(Math.PI / 2);
     outerGeo.translate(0, 0, 0.5);
     const outerMat = new THREE.MeshBasicMaterial({
       color: '#dc2626',
       transparent: true,
-      opacity: 0.32,
+      opacity: 0.28,
       depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
     });
     const outer = new THREE.Mesh(outerGeo, outerMat);
 
     this.laserShaft.add(core, mid, outer);
 
     this.laserHotspot = new THREE.Mesh(
-      new THREE.SphereGeometry(1.45, 14, 14),
-      new THREE.MeshBasicMaterial({ color: '#fecaca', transparent: true, opacity: 0.92 })
+      new THREE.SphereGeometry(1.55, 14, 14),
+      new THREE.MeshBasicMaterial({ color: '#fecaca', transparent: true, opacity: 0.95, toneMapped: false })
     );
 
-    const ringGeo = new THREE.RingGeometry(1.3, 3.6, 28);
+    const ringGeo = new THREE.RingGeometry(1.3, 3.8, 28);
     ringGeo.rotateX(-Math.PI / 2);
     const ringMat = new THREE.MeshBasicMaterial({
       color: '#f87171',
@@ -887,6 +1067,8 @@ export class CityDestructionEngine {
       opacity: 0.88,
       side: THREE.DoubleSide,
       depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
     });
     this.laserRing = new THREE.Mesh(ringGeo, ringMat);
 
@@ -1109,9 +1291,9 @@ export class CityDestructionEngine {
 
   private applyAtmosphere() {
     if (this.playMode === 'backrooms' || this.playMode === 'backrooms_dead') return;
-    const bgHex = this.isNight ? '#0a1426' : '#9fc3e4';
+    const bgHex = this.isNight ? '#091224' : '#96bce0';
     this.scene.background = new THREE.Color(bgHex);
-    this.scene.fog = new THREE.FogExp2(bgHex, this.isNight ? 0.0028 : 0.0021);
+    this.scene.fog = new THREE.FogExp2(bgHex, this.isNight ? 0.0027 : 0.002);
     if (this.skyDomeMat) {
       this.skyDomeMat.map = this.isNight ? this.nightSkyTex : this.daySkyTex;
       this.skyDomeMat.needsUpdate = true;
@@ -1123,26 +1305,26 @@ export class CityDestructionEngine {
     const refl = this.reflectionIntensity;
     if (this.isNight) {
       this.keyLight.color.set('#b8d4ff');
-      this.keyLight.intensity = 0.88 + refl * 0.14;
+      this.keyLight.intensity = 0.92 + refl * 0.15;
       this.hemiLight.color.set('#2c4770');
-      this.hemiLight.groundColor.set('#0f141e');
-      this.hemiLight.intensity = 0.56;
+      this.hemiLight.groundColor.set('#0e141f');
+      this.hemiLight.intensity = 0.58;
       this.rimLight.color.set('#60a5fa');
-      this.rimLight.intensity = 0.42 + refl * 0.22;
-      this.scene.environmentIntensity = 0.42 * refl;
-      this.renderer.toneMappingExposure = 0.9 + refl * 0.08;
-      if (this.bloomPass) this.bloomPass.strength = 0.28 * refl;
+      this.rimLight.intensity = 0.46 + refl * 0.24;
+      this.scene.environmentIntensity = 0.45 * refl;
+      this.renderer.toneMappingExposure = 0.92 + refl * 0.08;
+      if (this.bloomPass) this.bloomPass.strength = 0.3 * refl;
     } else {
-      this.keyLight.color.set('#fff4e4');
-      this.keyLight.intensity = 1.42 + refl * 0.24;
-      this.hemiLight.color.set('#bce0ff');
-      this.hemiLight.groundColor.set('#3f3932');
+      this.keyLight.color.set('#fff1d8');
+      this.keyLight.intensity = 1.48 + refl * 0.24;
+      this.hemiLight.color.set('#b8ddff');
+      this.hemiLight.groundColor.set('#362f29');
       this.hemiLight.intensity = 0.78;
       this.rimLight.color.set('#93c5fd');
-      this.rimLight.intensity = 0.34 + refl * 0.18;
-      this.scene.environmentIntensity = 0.52 * refl;
-      this.renderer.toneMappingExposure = 0.9 + refl * 0.08;
-      if (this.bloomPass) this.bloomPass.strength = 0.2 * refl;
+      this.rimLight.intensity = 0.38 + refl * 0.18;
+      this.scene.environmentIntensity = 0.54 * refl;
+      this.renderer.toneMappingExposure = 0.92 + refl * 0.07;
+      if (this.bloomPass) this.bloomPass.strength = 0.21 * refl;
     }
   }
 
@@ -1330,12 +1512,20 @@ export class CityDestructionEngine {
 
     for (let i = 0; i < this.MAX_PARTICLES; i++) {
       this.particlePool[i].active = false;
+      this.particleLifeArr[i] = -1;
+      this.particleSizeArr[i] = 0;
+    }
+    this.particleGeo.attributes.aLife.needsUpdate = true;
+    this.particleGeo.attributes.aSize.needsUpdate = true;
+
+    for (let i = 0; i < this.MAX_SPARKS; i++) {
+      this.sparkPool[i].active = false;
       _dummy.position.set(0, -100, 0);
       _dummy.scale.set(0, 0, 0);
       _dummy.updateMatrix();
-      this.particleInstanced.setMatrixAt(i, _dummy.matrix);
+      this.sparkInstanced.setMatrixAt(i, _dummy.matrix);
     }
-    this.particleInstanced.instanceMatrix.needsUpdate = true;
+    this.sparkInstanced.instanceMatrix.needsUpdate = true;
 
     for (let i = 0; i < this.MAX_RUBBLE; i++) {
       _dummy.position.set(0, -100, 0);
@@ -1655,13 +1845,13 @@ export class CityDestructionEngine {
     } else if (spec.id === 'laser') {
       this.aimLaserAt(target);
       this.applyExplosionDamage(target, 5.2, spec.damage, spec.impulse, '#ef4444', false);
-      this.spawnFlashCore(target, 3.2, '#fecaca', 0.14);
-      this.spawnParticles(target, 7, 0xef4444, 9, 1.0);
-      this.flashLight.position.set(target.x, Math.max(3, target.y + 3), target.z);
-      this.flashLight.color.set('#ef4444');
-      this.flashLight.intensity = 16;
+      this.spawnFlashCore(target, 3.4, '#fecaca', 0.16);
+      this.spawnParticles(target, 10, 0xef4444, 10, 1.35, 0);
+      this.spawnSparks(target, 12, 0xfef08a, 24, 1.25);
+      this.triggerFlashLight(target, '#ef4444', 20);
+      this.triggerScreenImpact(0.16, 0.12, '#fecaca');
       if (target.y < 1.2) this.addScorchCrater(target, 3.8);
-      this.shakeIntensity = Math.max(this.shakeIntensity, 0.35);
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.42);
     } else if (spec.id === 'nuke') {
       const strikePt = new THREE.Vector3(target.x, Math.max(0, target.y), target.z);
       const startPt = new THREE.Vector3(target.x, Math.max(82, target.y + 58), target.z + 10);
@@ -1833,13 +2023,8 @@ export class CityDestructionEngine {
         (oldest.mesh.material as THREE.Material).dispose();
       }
     }
-    const geo = new THREE.SphereGeometry(1, 14, 12);
-    const mat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      transparent: true,
-      opacity: 0.72,
-      depthWrite: false,
-    });
+    const geo = new THREE.SphereGeometry(1, 18, 14);
+    const mat = createFireballShaderMaterial(colorHex);
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.copy(pos);
     mesh.scale.setScalar(0.35);
@@ -1847,8 +2032,14 @@ export class CityDestructionEngine {
     this.flashCores.push({ mesh, maxScale, age: 0, duration });
   }
 
-  private spawnShockwave(pos: THREE.Vector3, maxRadius: number, colorHex: string, duration = 0.65) {
-    if (this.shockwaves.length >= 26) {
+  private spawnShockwave(
+    pos: THREE.Vector3,
+    maxRadius: number,
+    colorHex: string,
+    duration = 0.65,
+    isDustRing = false
+  ) {
+    if (this.shockwaves.length >= 28) {
       const oldest = this.shockwaves.shift();
       if (oldest) {
         this.fxGroup.remove(oldest.mesh);
@@ -1856,17 +2047,11 @@ export class CityDestructionEngine {
         (oldest.mesh.material as THREE.Material).dispose();
       }
     }
-    const geo = new THREE.RingGeometry(0.75, 1.28, 40);
+    const geo = new THREE.PlaneGeometry(2.2, 2.2);
     geo.rotateX(-Math.PI / 2);
-    const mat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      transparent: true,
-      opacity: 0.92,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
+    const mat = createShockwaveShaderMaterial(colorHex, isDustRing);
     const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.set(pos.x, Math.max(0.22, pos.y), pos.z);
+    mesh.position.set(pos.x, Math.max(0.24, pos.y), pos.z);
     this.fxGroup.add(mesh);
     this.shockwaves.push({
       mesh,
@@ -1886,8 +2071,8 @@ export class CityDestructionEngine {
     group.position.set(pos.x, Math.max(0, pos.y * 0.3), pos.z);
 
     const stemMat = new THREE.MeshStandardMaterial({
-      color: '#f97316',
-      emissive: '#ea580c',
+      color: '#ea580c',
+      emissive: '#c2410c',
       emissiveIntensity: 1.15,
       roughness: 0.9,
       transparent: true,
@@ -1895,38 +2080,64 @@ export class CityDestructionEngine {
     });
     const capMat = new THREE.MeshStandardMaterial({
       color: '#fb923c',
-      emissive: '#f59e0b',
-      emissiveIntensity: 1.35,
-      roughness: 0.85,
+      emissive: '#f97316',
+      emissiveIntensity: 1.55,
+      roughness: 0.8,
       transparent: true,
       opacity: 0.96,
     });
-    const ringMat = new THREE.MeshStandardMaterial({
-      color: '#f1f5f9',
-      roughness: 0.95,
+    const upperCapMat = new THREE.MeshStandardMaterial({
+      color: '#fdba74',
+      emissive: '#f59e0b',
+      emissiveIntensity: 1.75,
+      roughness: 0.72,
       transparent: true,
-      opacity: 0.78,
+      opacity: 0.92,
+    });
+    const ringMat = new THREE.MeshStandardMaterial({
+      color: '#f8fafc',
+      roughness: 0.92,
+      transparent: true,
+      opacity: 0.82,
     });
     const wilsonMat = new THREE.MeshBasicMaterial({
       color: '#fef3c7',
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.48,
       side: THREE.DoubleSide,
       depthWrite: false,
+      toneMapped: false,
+    });
+    const baseGlowMat = new THREE.MeshBasicMaterial({
+      color: '#fb923c',
+      transparent: true,
+      opacity: 0.65,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
     });
 
-    const stem = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 4.2, 23, 16), stemMat);
-    stem.position.y = 11.5;
-    const cap = new THREE.Mesh(new THREE.SphereGeometry(9.0, 18, 14), capMat);
-    cap.scale.set(1.38, 0.68, 1.38);
-    cap.position.y = 23;
-    const ring = new THREE.Mesh(new THREE.TorusGeometry(7.2, 1.7, 10, 24), ringMat);
+    const stem = new THREE.Mesh(new THREE.CylinderGeometry(2.1, 4.6, 25, 18), stemMat);
+    stem.position.y = 12.5;
+    const cap = new THREE.Mesh(new THREE.SphereGeometry(9.6, 20, 14), capMat);
+    cap.scale.set(1.42, 0.66, 1.42);
+    cap.position.y = 23.5;
+    const upperCap = new THREE.Mesh(new THREE.SphereGeometry(6.8, 18, 12), upperCapMat);
+    upperCap.scale.set(1.3, 0.72, 1.3);
+    upperCap.position.y = 26.8;
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(7.8, 1.85, 10, 26), ringMat);
     ring.rotation.x = Math.PI / 2;
-    ring.position.y = 14.5;
-    const wilson = new THREE.Mesh(new THREE.SphereGeometry(14, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.45), wilsonMat);
+    ring.position.y = 15.0;
+    const wilson = new THREE.Mesh(
+      new THREE.SphereGeometry(15.5, 20, 12, 0, Math.PI * 2, 0, Math.PI * 0.45),
+      wilsonMat
+    );
     wilson.position.y = 0;
+    const baseGlow = new THREE.Mesh(new THREE.SphereGeometry(5.6, 14, 12), baseGlowMat);
+    baseGlow.scale.set(1.35, 0.6, 1.35);
+    baseGlow.position.y = 2.0;
 
-    group.add(stem, cap, ring, wilson);
+    group.add(stem, cap, upperCap, ring, wilson, baseGlow);
     group.scale.setScalar(0.2);
     this.fxGroup.add(group);
 
@@ -1934,29 +2145,30 @@ export class CityDestructionEngine {
       group,
       stem,
       cap,
+      upperCap,
       ring,
       wilson,
+      baseGlow,
       age: 0,
-      duration: 5.8,
+      duration: 6.0,
     });
   }
 
   private spawnEarthquake(origin: THREE.Vector3, maxRadius: number) {
-    const geo = new THREE.RingGeometry(0.5, 2.4, 38);
+    const geo = new THREE.PlaneGeometry(2.2, 2.2);
     geo.rotateX(-Math.PI / 2);
-    const mat = new THREE.MeshBasicMaterial({
-      color: '#a855f7',
-      transparent: true,
-      opacity: 0.88,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
+    const mat = createShockwaveShaderMaterial('#a855f7', false);
     const ringMesh = new THREE.Mesh(geo, mat);
     ringMesh.position.set(origin.x, 0.25, origin.z);
     this.fxGroup.add(ringMesh);
 
+    this.spawnParticles(origin, 28, 0x64748b, 12, 2.2, 1);
+    this.spawnSparks(origin, 20, 0xc084fc, 22, 1.4);
+    this.triggerFlashLight(origin, '#a855f7', 22);
+    this.triggerScreenImpact(0.65, 0.28, '#c084fc');
+
     // Jagged tectonic fault lines on ground
-    for (let f = 0; f < 5; f++) {
+    for (let f = 0; f < 6; f++) {
       if (this.fissures.length > 35) {
         const old = this.fissures.shift();
         if (old) {
@@ -1965,17 +2177,17 @@ export class CityDestructionEngine {
           (old.material as THREE.Material).dispose();
         }
       }
-      const len = 14 + Math.random() * 20;
-      const fGeo = new THREE.PlaneGeometry(len, 0.85);
+      const len = 14 + Math.random() * 22;
+      const fGeo = new THREE.PlaneGeometry(len, 0.95);
       fGeo.rotateX(-Math.PI / 2);
       const fMat = new THREE.MeshBasicMaterial({
-        color: '#1c1026',
+        color: f % 2 === 0 ? '#1c1026' : '#581c87',
         transparent: true,
-        opacity: 0.88,
+        opacity: 0.9,
         depthWrite: false,
       });
       const fissure = new THREE.Mesh(fGeo, fMat);
-      const ang = (f / 5) * Math.PI * 2 + (Math.random() - 0.5) * 0.5;
+      const ang = (f / 6) * Math.PI * 2 + (Math.random() - 0.5) * 0.5;
       fissure.position.set(
         origin.x + Math.cos(ang) * len * 0.42,
         0.09,
@@ -2002,18 +2214,24 @@ export class CityDestructionEngine {
     group.position.set(pos.x, 0, pos.z);
     const rings: THREE.Mesh[] = [];
 
-    for (let i = 0; i < 9; i++) {
-      const r = 1.4 + i * 0.95;
-      const ringGeo = new THREE.TorusGeometry(r, 0.65 + i * 0.14, 8, 20);
+    const funnelGeo = new THREE.CylinderGeometry(11.5, 1.8, 30, 24, 16, true);
+    funnelGeo.translate(0, 15, 0);
+    const funnelMat = createTornadoFunnelShaderMaterial();
+    const funnel = new THREE.Mesh(funnelGeo, funnelMat);
+    group.add(funnel);
+
+    for (let i = 0; i < 8; i++) {
+      const r = 1.6 + i * 1.1;
+      const ringGeo = new THREE.TorusGeometry(r, 0.55 + i * 0.12, 8, 20);
       ringGeo.rotateX(Math.PI / 2);
       const ringMat = new THREE.MeshStandardMaterial({
         color: i % 2 === 0 ? '#5eead4' : '#94a3b8',
         transparent: true,
-        opacity: 0.44,
+        opacity: 0.34,
         roughness: 0.9,
       });
       const ring = new THREE.Mesh(ringGeo, ringMat);
-      ring.position.y = 1.2 + i * 3.0;
+      ring.position.y = 1.4 + i * 3.2;
       group.add(ring);
       rings.push(ring);
     }
@@ -2023,6 +2241,7 @@ export class CityDestructionEngine {
     this.tornadoes.push({
       group,
       rings,
+      funnelMat,
       pos: pos.clone(),
       vel: new THREE.Vector3(Math.cos(angle) * 9.5, 0, Math.sin(angle) * 9.5),
       age: 0,
@@ -2057,11 +2276,11 @@ export class CityDestructionEngine {
     if (!this.builtCity) return;
     this.spawnShockwave(center, radius * 1.1, '#4ade80', 0.7);
     this.spawnFlashCore(center, 4.4, '#a3e635', 0.25);
-    this.spawnParticles(center, 20, 0x22c55e, 10, 1.8);
-    this.spawnParticles(center, 12, 0xa855f7, 7, 1.4);
-    this.flashLight.position.set(center.x, Math.max(4, center.y + 4), center.z);
-    this.flashLight.color.set('#4ade80');
-    this.flashLight.intensity = 18;
+    this.spawnParticles(center, 24, 0x22c55e, 10, 1.9, 2);
+    this.spawnParticles(center, 14, 0xa855f7, 7, 1.5, 2);
+    this.spawnSparks(center, 16, 0xa3e635, 18, 1.2);
+    this.triggerFlashLight(center, '#4ade80', 22);
+    this.triggerScreenImpact(0.35, 0.22, '#a3e635');
     this.shakeIntensity = Math.max(this.shakeIntensity, 0.55);
 
     // Infect nearby sidewalk pedestrians into shambling green zombies!
@@ -2119,42 +2338,50 @@ export class CityDestructionEngine {
     group.position.copy(pos);
 
     const core = new THREE.Mesh(
-      new THREE.SphereGeometry(2.1, 18, 16),
-      new THREE.MeshBasicMaterial({ color: '#05030a' })
+      new THREE.SphereGeometry(2.1, 20, 18),
+      new THREE.MeshBasicMaterial({ color: '#030107' })
     );
     const halo = new THREE.Mesh(
-      new THREE.SphereGeometry(2.85, 16, 14),
+      new THREE.SphereGeometry(3.0, 18, 16),
       new THREE.MeshBasicMaterial({
         color: '#8b5cf6',
         transparent: true,
-        opacity: 0.38,
+        opacity: 0.42,
         side: THREE.BackSide,
+        toneMapped: false,
       })
     );
     const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(4.4, 0.48, 10, 32),
+      new THREE.TorusGeometry(4.4, 0.42, 10, 34),
       new THREE.MeshBasicMaterial({
         color: '#c084fc',
         transparent: true,
         opacity: 0.85,
+        toneMapped: false,
       })
     );
     ring.rotation.x = Math.PI * 0.42;
-    group.add(core, halo, ring);
+
+    const diskGeo = new THREE.PlaneGeometry(13.5, 13.5);
+    diskGeo.rotateX(-Math.PI * 0.42);
+    const diskMat = createBlackHoleDiskShaderMaterial();
+    const disk = new THREE.Mesh(diskGeo, diskMat);
+
+    group.add(core, halo, ring, disk);
     this.fxGroup.add(group);
 
     this.blackholes.push({
       group,
       ring,
+      diskMat,
       pos: pos.clone(),
       radius,
       age: 0,
       duration: 2.1,
       detonated: false,
     });
-    this.flashLight.position.copy(pos);
-    this.flashLight.color.set('#8b5cf6');
-    this.flashLight.intensity = 20;
+    this.triggerFlashLight(pos, '#8b5cf6', 24);
+    this.triggerScreenImpact(0.45, 0.25, '#8b5cf6');
   }
 
   private spawnBlizzard(center: THREE.Vector3, radius: number, damage: number, impulse: number) {
@@ -2165,6 +2392,7 @@ export class CityDestructionEngine {
       opacity: 0.36,
       side: THREE.DoubleSide,
       depthWrite: false,
+      toneMapped: false,
     });
     const dome = new THREE.Mesh(domeGeo, domeMat);
     dome.position.set(center.x, 0.1, center.z);
@@ -2172,8 +2400,11 @@ export class CityDestructionEngine {
     this.transientFx.push({ obj: dome, age: 0, duration: 1.3, kind: 'dome' });
 
     this.spawnShockwave(center, radius, '#38bdf8', 0.75);
-    this.spawnParticles(center, 36, 0xe0f2fe, 14, 1.9);
-    this.spawnParticles(center, 18, 0x38bdf8, 11, 2.2);
+    this.spawnParticles(center, 36, 0xe0f2fe, 14, 2.0, 2);
+    this.spawnParticles(center, 20, 0x38bdf8, 11, 2.3, 2);
+    this.spawnSparks(center, 24, 0xbae6fd, 22, 1.3);
+    this.triggerFlashLight(center, '#38bdf8', 22);
+    this.triggerScreenImpact(0.42, 0.24, '#e0f2fe');
 
     if (this.builtCity) {
       const rSq = radius * radius;
@@ -2212,31 +2443,32 @@ export class CityDestructionEngine {
     const coreGeo = new THREE.CylinderGeometry(0.24, 0.24, dist, 10);
     coreGeo.rotateX(Math.PI / 2);
     coreGeo.translate(0, 0, dist * 0.5);
-    const core = new THREE.Mesh(coreGeo, new THREE.MeshBasicMaterial({ color: '#ecfeff' }));
+    const core = new THREE.Mesh(
+      coreGeo,
+      new THREE.MeshBasicMaterial({ color: '#ecfeff', toneMapped: false })
+    );
 
-    const outerGeo = new THREE.CylinderGeometry(0.85, 0.85, dist, 12);
+    const outerGeo = new THREE.CylinderGeometry(0.95, 0.95, dist, 14, 1, true);
     outerGeo.rotateX(Math.PI / 2);
     outerGeo.translate(0, 0, dist * 0.5);
     const outer = new THREE.Mesh(
       outerGeo,
-      new THREE.MeshBasicMaterial({
-        color: '#06b6d4',
-        transparent: true,
-        opacity: 0.62,
-        depthWrite: false,
-      })
+      createEnergyBeamShaderMaterial('#06b6d4', 18.0, 26.0)
     );
     beamGroup.add(core, outer);
     beamGroup.position.copy(origin);
     beamGroup.lookAt(target);
     this.fxGroup.add(beamGroup);
-    this.transientFx.push({ obj: beamGroup, age: 0, duration: 0.36, kind: 'beam' });
+    this.transientFx.push({ obj: beamGroup, age: 0, duration: 0.4, kind: 'beam' });
 
-    this.spawnFlashCore(target, 6.2, '#cffafe', 0.24);
+    this.spawnFlashCore(target, 6.4, '#cffafe', 0.24);
     this.spawnShockwave(target, radius * 1.4, '#06b6d4', 0.45);
-    this.spawnParticles(target, 24, 0x22d3ee, 18, 1.8);
+    this.spawnParticles(target, 24, 0x22d3ee, 18, 1.9, 2);
+    this.spawnSparks(target, 32, 0x67e8f9, 32, 1.8);
+    this.triggerFlashLight(target, '#06b6d4', 28);
+    this.triggerScreenImpact(0.65, 0.34, '#cffafe');
     this.applyExplosionDamage(target, radius, damage, impulse, '#06b6d4', true);
-    this.shakeIntensity = Math.max(this.shakeIntensity, 1.6);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 1.65);
   }
 
   private fireCarpetBomb(target: THREE.Vector3, damage: number, impulse: number) {
@@ -2281,7 +2513,7 @@ export class CityDestructionEngine {
         target.z + Math.sin(ang) * dist
       );
 
-      // Jagged multi-segment lightning bolt from sky
+      // Jagged multi-segment HDR lightning bolt + forked side arcs from sky
       const boltGroup = new THREE.Group();
       const segs = 6;
       let curX = pt.x + (Math.random() - 0.5) * 8;
@@ -2289,31 +2521,55 @@ export class CityDestructionEngine {
       let curZ = pt.z + (Math.random() - 0.5) * 8;
       for (let s = 1; s <= segs; s++) {
         const t = s / segs;
-        const nextX = THREE.MathUtils.lerp(curX, pt.x, t) + (s === segs ? 0 : (Math.random() - 0.5) * 4.2);
+        const nextX = THREE.MathUtils.lerp(curX, pt.x, t) + (s === segs ? 0 : (Math.random() - 0.5) * 4.5);
         const nextY = THREE.MathUtils.lerp(72, pt.y, t);
-        const nextZ = THREE.MathUtils.lerp(curZ, pt.z, t) + (s === segs ? 0 : (Math.random() - 0.5) * 4.2);
+        const nextZ = THREE.MathUtils.lerp(curZ, pt.z, t) + (s === segs ? 0 : (Math.random() - 0.5) * 4.5);
         const segLen = Math.hypot(nextX - curX, nextY - curY, nextZ - curZ);
-        const cylGeo = new THREE.CylinderGeometry(0.28, 0.36, segLen, 6);
+        const cylGeo = new THREE.CylinderGeometry(0.28, 0.38, segLen, 6);
         cylGeo.rotateX(Math.PI / 2);
         const cyl = new THREE.Mesh(
           cylGeo,
-          new THREE.MeshBasicMaterial({ color: s % 2 === 0 ? '#fef08a' : '#facc15' })
+          new THREE.MeshBasicMaterial({
+            color: s % 2 === 0 ? '#fef9c3' : '#facc15',
+            toneMapped: false,
+          })
         );
         cyl.position.set((curX + nextX) * 0.5, (curY + nextY) * 0.5, (curZ + nextZ) * 0.5);
         cyl.lookAt(nextX, nextY, nextZ);
         boltGroup.add(cyl);
+
+        // Side fork branch
+        if (s >= 2 && s <= 4 && Math.random() > 0.35) {
+          const bx = nextX + (Math.random() - 0.5) * 9;
+          const by = nextY - 5 - Math.random() * 6;
+          const bz = nextZ + (Math.random() - 0.5) * 9;
+          const bLen = Math.hypot(bx - nextX, by - nextY, bz - nextZ);
+          const bGeo = new THREE.CylinderGeometry(0.11, 0.18, bLen, 5);
+          bGeo.rotateX(Math.PI / 2);
+          const bMesh = new THREE.Mesh(
+            bGeo,
+            new THREE.MeshBasicMaterial({ color: '#fef08a', transparent: true, opacity: 0.85, toneMapped: false })
+          );
+          bMesh.position.set((nextX + bx) * 0.5, (nextY + by) * 0.5, (nextZ + bz) * 0.5);
+          bMesh.lookAt(bx, by, bz);
+          boltGroup.add(bMesh);
+        }
+
         curX = nextX;
         curY = nextY;
         curZ = nextZ;
       }
       this.fxGroup.add(boltGroup);
-      this.transientFx.push({ obj: boltGroup, age: 0, duration: 0.32 + i * 0.04, kind: 'bolt' });
+      this.transientFx.push({ obj: boltGroup, age: 0, duration: 0.34 + i * 0.04, kind: 'bolt' });
 
-      this.spawnFlashCore(pt, 4.2, '#fef9c3', 0.22);
-      this.spawnParticles(pt, 10, 0xfacc15, 13, 1.5);
+      this.spawnFlashCore(pt, 4.4, '#fef9c3', 0.24);
+      this.spawnParticles(pt, 10, 0xfacc15, 14, 1.6, 2);
+      this.spawnSparks(pt, 14, 0xfef08a, 28, 1.5);
       this.applyExplosionDamage(pt, 7.2, damage * 0.72, impulse, '#facc15', i === 0);
     }
-    this.shakeIntensity = Math.max(this.shakeIntensity, 1.75);
+    this.triggerFlashLight(target, '#fef08a', 32);
+    this.triggerScreenImpact(0.7, 0.42, '#fef9c3');
+    this.shakeIntensity = Math.max(this.shakeIntensity, 1.85);
   }
 
   private spawnAntiGravity(origin: THREE.Vector3, radius: number) {
@@ -2327,6 +2583,7 @@ export class CityDestructionEngine {
         opacity: 0.48,
         side: THREE.DoubleSide,
         depthWrite: false,
+        toneMapped: false,
       })
     );
     ring.position.copy(origin);
@@ -2340,17 +2597,23 @@ export class CityDestructionEngine {
       duration: 1.25,
       slammed: false,
     });
-    this.spawnParticles(origin, 22, 0xc084fc, 12, 1.7);
+    this.spawnParticles(origin, 24, 0xc084fc, 12, 1.8, 2);
+    this.spawnSparks(origin, 16, 0xe9d5ff, 18, 1.2);
+    this.triggerFlashLight(origin, '#c084fc', 20);
   }
 
   private fireVolcano(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
     const base = new THREE.Vector3(target.x, 0.2, target.z);
-    this.spawnFlashCore(base, 7.5, '#fb923c', 0.34);
+    this.spawnFlashCore(base, 7.8, '#fb923c', 0.36);
     this.spawnShockwave(base, radius, '#ea580c', 0.75);
-    this.spawnParticles(base, 36, 0xf97316, 18, 2.5);
+    this.spawnShockwave(base, radius * 0.65, '#475569', 0.9, true);
+    this.spawnParticles(base, 36, 0xf97316, 18, 2.6, 0);
+    this.spawnSparks(base, 38, 0xfb923c, 32, 1.7);
+    this.triggerFlashLight(base, '#f97316', 28);
+    this.triggerScreenImpact(0.75, 0.32, '#fed7aa');
     this.addScorchCrater(base, 9.5);
     this.applyExplosionDamage(base, radius * 0.78, damage, impulse, '#ea580c', true);
-    this.shakeIntensity = Math.max(this.shakeIntensity, 2.1);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 2.15);
 
     for (let i = 0; i < 12; i++) {
       const ang = (i / 12) * Math.PI * 2 + Math.random() * 0.4;
@@ -2368,8 +2631,10 @@ export class CityDestructionEngine {
 
   private fireClusterBomb(target: THREE.Vector3, damage: number, impulse: number) {
     const airBurstPt = new THREE.Vector3(target.x, Math.max(16, target.y + 14), target.z);
-    this.spawnFlashCore(airBurstPt, 5.2, '#fda4af', 0.24);
-    this.spawnParticles(airBurstPt, 18, 0xf43f5e, 14, 1.6);
+    this.spawnFlashCore(airBurstPt, 5.4, '#fda4af', 0.26);
+    this.spawnParticles(airBurstPt, 20, 0xf43f5e, 14, 1.7, 0);
+    this.spawnSparks(airBurstPt, 22, 0xfda4af, 26, 1.4);
+    this.triggerFlashLight(airBurstPt, '#f43f5e', 20);
 
     for (let i = 0; i < 8; i++) {
       const ang = (i / 8) * Math.PI * 2;
@@ -2387,73 +2652,87 @@ export class CityDestructionEngine {
   private fireSonicBoom(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
     this.spawnShockwave(target, radius * 1.18, '#22d3ee', 0.45);
     this.spawnShockwave(new THREE.Vector3(target.x, target.y + 3, target.z), radius * 0.85, '#e0f2fe', 0.35);
+    this.spawnShockwave(target, radius * 0.95, '#94a3b8', 0.68, true);
     this.spawnFlashCore(target, 5.2, '#cffafe', 0.18);
-    this.spawnParticles(target, 24, 0x22d3ee, 20, 1.8);
+    this.spawnParticles(target, 24, 0x22d3ee, 20, 1.9, 2);
+    this.spawnSparks(target, 26, 0xa5f3fc, 34, 1.5);
+    this.triggerFlashLight(target, '#22d3ee', 26);
+    this.triggerScreenImpact(0.85, 0.22, '#cffafe');
     this.applyExplosionDamage(target, radius, damage, impulse, '#22d3ee', true);
-    this.shakeIntensity = Math.max(this.shakeIntensity, 1.85);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 1.9);
   }
 
   private fireSolarFlare(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
-    const colGeo = new THREE.CylinderGeometry(4.2, 5.4, 96, 18);
-    const colMat = new THREE.MeshBasicMaterial({
-      color: '#fde047',
-      transparent: true,
-      opacity: 0.78,
-      depthWrite: false,
-    });
+    const colGeo = new THREE.CylinderGeometry(4.4, 5.8, 98, 22, 1, true);
+    const colMat = createEnergyBeamShaderMaterial('#fbbf24', 10.0, 14.0);
     const pillar = new THREE.Mesh(colGeo, colMat);
-    pillar.position.set(target.x, 48, target.z);
+    pillar.position.set(target.x, 49, target.z);
     this.fxGroup.add(pillar);
-    this.transientFx.push({ obj: pillar, age: 0, duration: 0.65, kind: 'pillar' });
+    this.transientFx.push({ obj: pillar, age: 0, duration: 0.7, kind: 'pillar' });
 
-    this.spawnFlashCore(target, 9.5, '#fffbeb', 0.32);
+    this.spawnFlashCore(target, 9.8, '#fffbeb', 0.34);
     this.spawnShockwave(target, radius * 1.15, '#fbbf24', 0.7);
-    this.spawnParticles(target, 34, 0xfbbf24, 18, 2.6);
+    this.spawnParticles(target, 34, 0xfbbf24, 18, 2.7, 0);
+    this.spawnSparks(target, 42, 0xfef08a, 34, 1.9);
+    this.triggerFlashLight(target, '#fbbf24', 36);
+    this.triggerScreenImpact(0.88, 0.45, '#fef3c7');
     this.addScorchCrater(new THREE.Vector3(target.x, 0, target.z), 11);
     this.applyExplosionDamage(target, radius, damage, impulse, '#fbbf24', true);
-    this.shakeIntensity = Math.max(this.shakeIntensity, 2.4);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 2.45);
   }
 
   private fireEmpStorm(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
-    this.spawnShockwave(target, radius * 1.22, '#60a5fa', 0.62);
-    this.spawnFlashCore(target, 7.0, '#dbeafe', 0.24);
-    this.spawnParticles(target, 32, 0x60a5fa, 18, 2.0);
+    this.spawnShockwave(target, radius * 1.25, '#60a5fa', 0.62);
+    this.spawnFlashCore(target, 7.2, '#dbeafe', 0.26);
+    this.spawnParticles(target, 32, 0x60a5fa, 18, 2.1, 2);
+    this.spawnSparks(target, 36, 0x93c5fd, 32, 1.8);
+    this.triggerFlashLight(target, '#60a5fa', 30);
+    this.triggerScreenImpact(0.75, 0.36, '#dbeafe');
     this.applyExplosionDamage(target, radius, damage, impulse, '#60a5fa', true);
     this.flingCarsNear(target, radius * 1.65, impulse * 1.35);
     this.builtCity?.pedestrianSystem?.flingNear(target, radius * 1.5, impulse);
-    this.shakeIntensity = Math.max(this.shakeIntensity, 1.5);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 1.6);
   }
 
   private fireOrbitalCannon(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
     const group = new THREE.Group();
     const core = new THREE.Mesh(
-      new THREE.CylinderGeometry(1.4, 2.2, 110, 16),
-      new THREE.MeshBasicMaterial({ color: '#e0f2fe', transparent: true, opacity: 0.88, depthWrite: false })
+      new THREE.CylinderGeometry(1.5, 2.3, 110, 18),
+      new THREE.MeshBasicMaterial({
+        color: '#e0f2fe',
+        transparent: true,
+        opacity: 0.92,
+        depthWrite: false,
+        toneMapped: false,
+      })
     );
     core.position.y = 55;
     const outer = new THREE.Mesh(
-      new THREE.CylinderGeometry(3.6, 5.2, 110, 18),
-      new THREE.MeshBasicMaterial({ color: '#0284c7', transparent: true, opacity: 0.42, depthWrite: false })
+      new THREE.CylinderGeometry(4.0, 5.8, 110, 22, 1, true),
+      createEnergyBeamShaderMaterial('#38bdf8', 15.0, 20.0)
     );
     outer.position.y = 55;
     const haloRing = new THREE.Mesh(
-      new THREE.TorusGeometry(6.5, 0.45, 8, 28),
-      new THREE.MeshBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.78 })
+      new THREE.TorusGeometry(6.8, 0.45, 8, 28),
+      new THREE.MeshBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.85, toneMapped: false })
     );
     haloRing.rotation.x = Math.PI / 2;
     haloRing.position.y = 14;
     group.add(core, outer, haloRing);
     group.position.set(target.x, 0, target.z);
     this.fxGroup.add(group);
-    this.transientFx.push({ obj: group, age: 0, duration: 0.85, kind: 'pillar' });
+    this.transientFx.push({ obj: group, age: 0, duration: 0.9, kind: 'pillar' });
 
-    this.spawnFlashCore(target, 8.8, '#bae6fd', 0.28);
-    this.spawnShockwave(target, radius * 1.25, '#38bdf8', 0.72);
-    this.spawnShockwave(new THREE.Vector3(target.x, 0.35, target.z), radius * 0.7, '#e0f2fe', 0.5);
-    this.spawnParticles(target, 32, 0x38bdf8, 20, 2.4);
+    this.spawnFlashCore(target, 9.2, '#bae6fd', 0.32);
+    this.spawnShockwave(target, radius * 1.28, '#38bdf8', 0.72);
+    this.spawnShockwave(new THREE.Vector3(target.x, 0.35, target.z), radius * 0.75, '#e0f2fe', 0.5);
+    this.spawnParticles(target, 36, 0x38bdf8, 20, 2.5, 2);
+    this.spawnSparks(target, 46, 0xbae6fd, 36, 2.0);
+    this.triggerFlashLight(target, '#38bdf8', 38);
+    this.triggerScreenImpact(0.95, 0.48, '#e0f2fe');
     this.addScorchCrater(new THREE.Vector3(target.x, 0, target.z), 12);
     this.applyExplosionDamage(target, radius, damage, impulse, '#38bdf8', true);
-    this.shakeIntensity = Math.max(this.shakeIntensity, 2.5);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 2.6);
   }
 
   private spawnTsunami(target: THREE.Vector3) {
@@ -2586,25 +2865,34 @@ export class CityDestructionEngine {
   private firePlasmaNova(target: THREE.Vector3, radius: number, damage: number, impulse: number) {
     const orbGroup = new THREE.Group();
     const inner = new THREE.Mesh(
-      new THREE.SphereGeometry(2.4, 18, 14),
-      new THREE.MeshBasicMaterial({ color: '#fbcfe8', transparent: true, opacity: 0.86 })
+      new THREE.SphereGeometry(2.6, 18, 14),
+      new THREE.MeshBasicMaterial({ color: '#fbcfe8', transparent: true, opacity: 0.9, toneMapped: false })
     );
     const outer = new THREE.Mesh(
-      new THREE.IcosahedronGeometry(5.5, 1),
-      new THREE.MeshBasicMaterial({ color: '#ec4899', wireframe: true, transparent: true, opacity: 0.72 })
+      new THREE.IcosahedronGeometry(5.8, 1),
+      new THREE.MeshBasicMaterial({
+        color: '#ec4899',
+        wireframe: true,
+        transparent: true,
+        opacity: 0.78,
+        toneMapped: false,
+      })
     );
     orbGroup.add(inner, outer);
     orbGroup.position.set(target.x, Math.max(3.5, target.y + 3), target.z);
     this.fxGroup.add(orbGroup);
-    this.transientFx.push({ obj: orbGroup, age: 0, duration: 0.7, kind: 'dome' });
+    this.transientFx.push({ obj: orbGroup, age: 0, duration: 0.72, kind: 'dome' });
 
-    this.spawnFlashCore(orbGroup.position, 10.5, '#f9a8d4', 0.32);
+    this.spawnFlashCore(orbGroup.position, 10.8, '#f9a8d4', 0.34);
     this.spawnShockwave(target, radius * 1.15, '#ec4899', 0.75);
-    this.spawnShockwave(new THREE.Vector3(target.x, target.y + 4, target.z), radius * 0.8, '#a855f7', 0.6);
-    this.spawnParticles(orbGroup.position, 36, 0xec4899, 22, 2.5);
+    this.spawnShockwave(new THREE.Vector3(target.x, target.y + 4, target.z), radius * 0.85, '#a855f7', 0.6);
+    this.spawnParticles(orbGroup.position, 38, 0xec4899, 22, 2.6, 2);
+    this.spawnSparks(orbGroup.position, 42, 0xf9a8d4, 34, 1.9);
+    this.triggerFlashLight(orbGroup.position, '#ec4899', 34);
+    this.triggerScreenImpact(0.92, 0.44, '#fbcfe8');
     this.addScorchCrater(new THREE.Vector3(target.x, 0, target.z), 13);
     this.applyExplosionDamage(target, radius, damage, impulse, '#ec4899', true);
-    this.shakeIntensity = Math.max(this.shakeIntensity, 2.6);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 2.65);
   }
 
   private fireNapalmStrike(target: THREE.Vector3, damage: number, impulse: number) {
@@ -2750,25 +3038,97 @@ export class CityDestructionEngine {
     item.maxLife = maxLife;
   }
 
-  private spawnParticles(origin: THREE.Vector3, count: number, colorHex: number, speed: number, baseScale = 1.4) {
+  private spawnParticles(
+    origin: THREE.Vector3,
+    count: number,
+    colorHex: number,
+    speed: number,
+    baseScale = 1.4,
+    kind = 0
+  ) {
+    _color.setHex(colorHex);
+    const cr = _color.r;
+    const cg = _color.g;
+    const cb = _color.b;
+
     for (let i = 0; i < count; i++) {
-      const p = this.particlePool[this.particleCursor];
+      const idx = this.particleCursor;
+      const p = this.particlePool[idx];
       this.particleCursor = (this.particleCursor + 1) % this.MAX_PARTICLES;
 
       p.active = true;
       p.pos.set(
-        origin.x + (Math.random() - 0.5) * 1.6,
-        Math.max(0.3, origin.y + (Math.random() - 0.5) * 1.4),
-        origin.z + (Math.random() - 0.5) * 1.6
+        origin.x + (Math.random() - 0.5) * 1.8,
+        Math.max(0.3, origin.y + (Math.random() - 0.5) * 1.5),
+        origin.z + (Math.random() - 0.5) * 1.8
       );
       const angle = Math.random() * Math.PI * 2;
-      const horiz = Math.random() * speed * 0.6;
-      p.vel.set(Math.cos(angle) * horiz, speed * (0.32 + Math.random() * 0.85), Math.sin(angle) * horiz);
-      p.scale = baseScale * (0.6 + Math.random() * 0.8);
-      p.growRate = 1.6 + Math.random() * 1.8;
-      p.color = colorHex;
+      const horiz = Math.random() * speed * 0.62;
+      p.vel.set(
+        Math.cos(angle) * horiz,
+        speed * (0.28 + Math.random() * 0.88),
+        Math.sin(angle) * horiz
+      );
+      p.scale = baseScale * (0.85 + Math.random() * 0.95);
+      p.growRate = kind === 1 ? 2.4 + Math.random() * 1.8 : 1.5 + Math.random() * 1.5;
+      p.r = cr;
+      p.g = cg;
+      p.b = cb;
+      p.kind = kind;
+      p.seed = Math.random();
       p.life = 0;
-      p.maxLife = 0.6 + Math.random() * 0.9;
+      p.maxLife = kind === 1 ? 1.15 + Math.random() * 1.25 : 0.65 + Math.random() * 0.85;
+
+      const i3 = idx * 3;
+      this.particlePosArr[i3] = p.pos.x;
+      this.particlePosArr[i3 + 1] = p.pos.y;
+      this.particlePosArr[i3 + 2] = p.pos.z;
+      this.particleSizeArr[idx] = p.scale;
+      this.particleColorArr[i3] = p.r;
+      this.particleColorArr[i3 + 1] = p.g;
+      this.particleColorArr[i3 + 2] = p.b;
+      this.particleLifeArr[idx] = 0.01;
+      this.particleKindArr[idx] = p.kind;
+      this.particleSeedArr[idx] = p.seed;
+    }
+
+    this.particleGeo.attributes.position.needsUpdate = true;
+    this.particleGeo.attributes.aSize.needsUpdate = true;
+    this.particleGeo.attributes.aColor.needsUpdate = true;
+    this.particleGeo.attributes.aLife.needsUpdate = true;
+    this.particleGeo.attributes.aKind.needsUpdate = true;
+    this.particleGeo.attributes.aSeed.needsUpdate = true;
+  }
+
+  private spawnSparks(
+    origin: THREE.Vector3,
+    count: number,
+    colorHex: number,
+    speed: number,
+    lengthScale = 1.0
+  ) {
+    const cap = this.isLowFpsProtected ? Math.max(2, Math.floor(count * 0.4)) : count;
+    for (let i = 0; i < cap; i++) {
+      const s = this.sparkPool[this.sparkCursor];
+      this.sparkCursor = (this.sparkCursor + 1) % this.MAX_SPARKS;
+
+      s.active = true;
+      s.pos.set(
+        origin.x + (Math.random() - 0.5) * 1.2,
+        Math.max(0.25, origin.y + (Math.random() - 0.5) * 1.0),
+        origin.z + (Math.random() - 0.5) * 1.2
+      );
+      const theta = Math.random() * Math.PI * 2;
+      const spd = speed * (0.45 + Math.random() * 0.85);
+      s.vel.set(
+        Math.cos(theta) * spd * (0.45 + Math.random() * 0.55),
+        spd * (0.35 + Math.random() * 0.85),
+        Math.sin(theta) * spd * (0.45 + Math.random() * 0.55)
+      );
+      s.color = colorHex;
+      s.lengthScale = lengthScale * (0.65 + Math.random() * 0.85);
+      s.life = 0;
+      s.maxLife = 0.28 + Math.random() * 0.44;
     }
   }
 
@@ -2789,10 +3149,11 @@ export class CityDestructionEngine {
     if (!this.builtCity) return;
 
     if (spawnWave) {
-      this.spawnShockwave(center, radius * 1.12, shockwaveColor, 0.55);
-      this.flashLight.position.set(center.x, Math.max(4, center.y + 4), center.z);
-      this.flashLight.color.set(shockwaveColor);
-      this.flashLight.intensity = 12.5;
+      this.spawnShockwave(center, radius * 1.15, shockwaveColor, 0.58);
+      if (radius >= 8) {
+        this.spawnShockwave(center, radius * 0.9, '#64748b', 0.85, true);
+      }
+      this.triggerFlashLight(center, shockwaveColor, Math.min(34, 10 + radius * 0.85));
     }
 
     let anyCollapsed = false;
@@ -2939,8 +3300,9 @@ export class CityDestructionEngine {
 
       seg.mesh.getWorldPosition(_v1);
       this.spawnDebrisBurst(_v1, 10, seg.debrisColor, impulse);
-      this.spawnParticles(_v1, 5, 0xf97316, 8.5, 1.45);
-      this.spawnParticles(_v1, 5, 0x475569, 5.2, 2.0);
+      this.spawnParticles(_v1, 5, 0xf97316, 8.5, 1.55, 0);
+      this.spawnParticles(_v1, 6, 0x475569, 5.2, 2.15, 1);
+      this.spawnSparks(_v1, 8, 0xfbbf24, 18, 1.2);
       if (seg.floorIndex <= 1) {
         this.spawnRubbleMound(new THREE.Vector3(_v1.x, 0, _v1.z), seg.debrisColor, 3);
       }
@@ -2983,8 +3345,12 @@ export class CityDestructionEngine {
     return {
       isSoftwareGl: this.isSoftwareGl,
       onAreaDamage: (center: THREE.Vector3, radius: number, damage: number, impulse: number, colorHex: string) => {
+        const hexNum = _color.set(colorHex).getHex();
         this.applyExplosionDamage(center, radius, damage, impulse, colorHex, true, true);
-        this.spawnParticles(center, 10, new THREE.Color(colorHex).getHex(), 11, 1.5);
+        this.spawnParticles(center, 12, hexNum, 12, 1.75, 2);
+        this.spawnSparks(center, 14, hexNum, 24, 1.4);
+        this.triggerScreenImpact(0.32, 0.16, colorHex);
+        soundEngine.playCreatureAttack(colorHex);
         soundEngine.playBuildingCollapse();
       },
       onStepShake: (intensity: number) => {
@@ -3092,6 +3458,11 @@ export class CityDestructionEngine {
     }
 
     const dt = Math.min(this.clock.getDelta(), 0.05);
+    this.vfxClock += dt;
+    this.particleMat.uniforms.uTime.value = this.vfxClock;
+    if (this.laserBeamShaderMat) {
+      this.laserBeamShaderMat.uniforms.uTime.value = this.vfxClock;
+    }
 
     if (this.crashFlashTimer > 0) {
       this.crashFlashTimer = Math.max(0, this.crashFlashTimer - dt);
@@ -3122,13 +3493,14 @@ export class CityDestructionEngine {
       this.updateDelayedStrikes(dt);
       this.updateInfectedSegments(dt);
       this.updateFallingSegmentsAndSmoke(dt);
+      this.matLib?.update(dt);
       this.updateTraffic(dt);
       this.builtCity?.pedestrianSystem?.update(
         dt,
         this.currentCity?.terrain === 'river',
         this.playMode === 'fps' ? this.fpsPos : null,
         (pos) => {
-          this.spawnParticles(pos, 5, 0x4ade80, 4.2, 0.85);
+          this.spawnParticles(pos, 5, 0x4ade80, 4.2, 0.85, 2);
           soundEngine.playZombieInfect();
         }
       );
@@ -3139,6 +3511,7 @@ export class CityDestructionEngine {
       this.emitBattleState(false);
       this.updateDebris(dt);
       this.updateParticles(dt);
+      this.updateSparks(dt);
     }
 
     if (this.flashLight.intensity > 0.05) {
@@ -3146,11 +3519,63 @@ export class CityDestructionEngine {
     } else {
       this.flashLight.intensity = 0;
     }
+    for (let i = 0; i < this.flashLightPool.length; i++) {
+      const fl = this.flashLightPool[i];
+      if (fl.intensity > 0.05) {
+        fl.intensity = THREE.MathUtils.damp(fl.intensity, 0, 9.5, dt);
+      } else {
+        fl.intensity = 0;
+      }
+    }
+
+    // Decay post-processing screen impact pulses cleanly
+    this.screenImpactPulse = Math.max(0, THREE.MathUtils.damp(this.screenImpactPulse, 0, 7.5, dt));
+    this.screenAberration = Math.max(0, THREE.MathUtils.damp(this.screenAberration, 0, 8.5, dt));
+    this.screenFlashStrength = Math.max(0, THREE.MathUtils.damp(this.screenFlashStrength, 0, 12.0, dt));
+    if (this.screenImpactPulse < 0.002) this.screenImpactPulse = 0;
+    if (this.screenAberration < 0.002) this.screenAberration = 0;
+    if (this.screenFlashStrength < 0.002) this.screenFlashStrength = 0;
+
+    let backroomsFear = 0;
+    if (this.playMode === 'backrooms') {
+      backroomsFear = THREE.MathUtils.clamp(1 - this.backroomsMonsterDist / 16, 0, 1);
+    } else if (this.playMode === 'backrooms_dead') {
+      backroomsFear = 0.85;
+    }
+
+    const scopeVignette =
+      this.playMode === 'fps' && this.fpsAiming && this.isSniperClassWeapon()
+        ? 0.42
+        : this.playMode === 'fps'
+          ? 0.14
+          : 0.08;
+
+    if (this.impactPass) {
+      const u = this.impactPass.uniforms;
+      u.uTime.value = this.vfxClock;
+      u.uImpactPulse.value = this.screenImpactPulse;
+      u.uAberration.value = this.screenAberration;
+      u.uFlashStrength.value = this.screenFlashStrength;
+      u.uFlashColor.value.copy(this.screenFlashColor);
+      u.uVignette.value = scopeVignette;
+      u.uFearPulse.value = backroomsFear;
+    }
+
+    const wantBloom = this.bloomEnabled && this.reflectionIntensity > 0.04;
+    if (this.bloomPass) {
+      this.bloomPass.enabled = wantBloom;
+    }
+    const hasScreenFx =
+      this.screenImpactPulse > 0.005 ||
+      this.screenAberration > 0.005 ||
+      this.screenFlashStrength > 0.005 ||
+      backroomsFear > 0.01 ||
+      (this.playMode === 'fps' && this.fpsAiming);
 
     this.emitStats(false);
     this.emitHudState(false);
 
-    if (!this.isSoftwareGl && this.composer && this.bloomEnabled && this.reflectionIntensity > 0.04) {
+    if (!this.isSoftwareGl && this.composer && (wantBloom || hasScreenFx)) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
@@ -3517,7 +3942,7 @@ export class CityDestructionEngine {
       hitDist = camPos.distanceTo(pedHit.hitPos);
       impactPt = pedHit.hitPos.clone();
       this.gtaHits += 1;
-      this.spawnParticles(pedHit.hitPos, 5, pedHit.wasZombie ? 0x4ade80 : 0xef4444, 5.5, 0.55);
+      this.spawnParticles(pedHit.hitPos, 5, pedHit.wasZombie ? 0x4ade80 : 0xef4444, 5.5, 0.65, 2);
       soundEngine.playGtaPunch(true);
     } else if (creatureHit && this.creatureManager) {
       hitDist = creatureHit.dist;
@@ -3531,8 +3956,10 @@ export class CityDestructionEngine {
         this.makeCreatureFxContext(),
         false
       );
-      this.spawnParticles(impactPt, 7, 0xfbbf24, 7.5, 0.85);
+      this.spawnParticles(impactPt, 7, 0xfbbf24, 7.5, 0.9, 0);
+      this.spawnSparks(impactPt, 12, 0xfde047, 20, 1.3);
       this.spawnFlashCore(impactPt, 1.8, '#fde047', 0.11);
+      soundEngine.playBulletImpact('metal');
       soundEngine.playGtaPunch(true);
       this.emitBattleState(true);
     } else if (carHit) {
@@ -3544,16 +3971,20 @@ export class CityDestructionEngine {
       car.respawnTimer = 4.5;
       car.vel.set(rayDir.x * 11, 8.8, rayDir.z * 11);
       car.angVel.set((Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14);
+      soundEngine.playBulletImpact('metal');
       soundEngine.playVehicleCrashImpact();
-      this.spawnParticles(impactPt, 8, 0xfbbf24, 7, 0.85);
+      this.spawnParticles(impactPt, 8, 0xfbbf24, 7, 0.9, 0);
+      this.spawnSparks(impactPt, 14, 0xfef08a, 24, 1.4);
       this.spawnFlashCore(impactPt, 2.2, '#fde047', 0.14);
     } else if (envHit) {
       hitDist = envHit.distance;
       const hitObj = envHit.object;
       impactPt = envHit.point.clone();
-      this.spawnParticles(impactPt, 4, tracerColor, 4.8, 0.5);
+      this.spawnParticles(impactPt, 4, 0x94a3b8, 5.2, 0.65, 1);
+      this.spawnSparks(impactPt, 8, tracerColor, 18, 1.1);
       const hitSeg = this.builtCity.segments.find((s) => s.mesh === hitObj);
       if (hitSeg && !hitSeg.destroyed) {
+        soundEngine.playBulletImpact(Math.random() > 0.55 ? 'glass' : 'concrete');
         this.damageSegment(hitSeg, damage, impactPt, 10);
         if (hitSeg.destroyed) {
           this.updateUnsupportedSettling(new Set([hitSeg.buildingId]));
@@ -3561,6 +3992,8 @@ export class CityDestructionEngine {
           this.checkLandmarkStatus();
         }
         this.statsDirty = true;
+      } else {
+        soundEngine.playBulletImpact('concrete');
       }
     }
 
@@ -3570,7 +4003,12 @@ export class CityDestructionEngine {
     tracerGeo.rotateX(Math.PI / 2);
     const tracer = new THREE.Mesh(
       tracerGeo,
-      new THREE.MeshBasicMaterial({ color: tracerColor, transparent: true, opacity: 0.92 })
+      new THREE.MeshBasicMaterial({
+        color: tracerColor,
+        transparent: true,
+        opacity: 0.95,
+        toneMapped: false,
+      })
     );
     tracer.position.copy(muzzleWorld).lerp(tracerEnd, 0.5);
     tracer.lookAt(tracerEnd);
@@ -3727,7 +4165,7 @@ export class CityDestructionEngine {
       return;
     }
 
-    // Eject brass shell casing for ballistic firearms
+    // Eject brass shell casing for ballistic firearms + shell clink audio
     const casingPos = camPos
       .clone()
       .addScaledVector(camFwd, 0.34)
@@ -3747,10 +4185,14 @@ export class CityDestructionEngine {
       this.fpsWeapon === 'shotgun' ? 0xdc2626 : 0xfacc15,
       1.2
     );
+    if (this.fpsWeapon !== 'minigun' || Math.random() < 0.35) {
+      soundEngine.playShellCasing(this.fpsWeapon === 'shotgun');
+    }
 
     if (this.fpsWeapon === 'shotgun') {
       this.fpsShotgunPumpAnim = 0.36;
-      this.shakeIntensity = Math.max(this.shakeIntensity, 0.26);
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.28);
+      this.triggerScreenImpact(0.18, 0.14, '#fed7aa');
       for (let p = 0; p < 7; p++) {
         const spreadDir = camFwd
           .clone()
@@ -3760,7 +4202,8 @@ export class CityDestructionEngine {
         this.fireSingleBulletRay(camPos, spreadDir, muzzleWorld, 36, 48, 0xfb923c);
       }
     } else if (this.fpsWeapon === 'sniper') {
-      this.shakeIntensity = Math.max(this.shakeIntensity, this.fpsAiming ? 0.22 : 0.3);
+      this.shakeIntensity = Math.max(this.shakeIntensity, this.fpsAiming ? 0.22 : 0.32);
+      this.triggerScreenImpact(0.24, 0.2, '#e0f2fe');
       const sniperRange = this.fpsAiming ? 185 : 130;
       const sniperDmg = this.fpsAiming ? 290 : 230;
       const res = this.fireSingleBulletRay(camPos, camFwd, muzzleWorld, sniperDmg, 220, 0x22d3ee, sniperRange, 0.028, 1.0);
@@ -4404,10 +4847,15 @@ export class CityDestructionEngine {
 
     this.controls.update();
 
-    if (this.shakeIntensity > 0.02) {
-      this.camera.position.x += (Math.random() - 0.5) * this.shakeIntensity;
-      this.camera.position.y += (Math.random() - 0.5) * this.shakeIntensity * 0.7;
-      this.camera.position.z += (Math.random() - 0.5) * this.shakeIntensity;
+    if (this.shakeIntensity > 0.015) {
+      this.shakeTime += dt;
+      const amp = this.shakeIntensity;
+      this.camera.position.x +=
+        (Math.sin(this.shakeTime * 53.0) * 0.55 + Math.cos(this.shakeTime * 31.7) * 0.45) * amp;
+      this.camera.position.y +=
+        (Math.cos(this.shakeTime * 47.3) * 0.6 + Math.sin(this.shakeTime * 23.1) * 0.4) * amp * 0.72;
+      this.camera.position.z +=
+        (Math.sin(this.shakeTime * 41.9) * 0.55 - Math.cos(this.shakeTime * 29.3) * 0.45) * amp;
       this.shakeIntensity = THREE.MathUtils.damp(this.shakeIntensity, 0, 5.5, dt);
     } else {
       this.shakeIntensity = 0;
@@ -4434,7 +4882,8 @@ export class CityDestructionEngine {
               : p.kind === 'missile' || p.kind === 'carpet'
                 ? 0xe2e8f0
                 : 0xfacc15;
-        this.spawnParticles(p.pos, 1, trailCol, 2.2, p.kind === 'meteor' ? 2.1 : 0.9);
+        const trailKind = p.kind === 'missile' || p.kind === 'carpet' || p.kind === 'rpg_rocket' ? 1 : 0;
+        this.spawnParticles(p.pos, 1, trailCol, 2.2, p.kind === 'meteor' ? 2.2 : 1.0, trailKind);
       }
 
       // Check direct surface hit with intact segments OR reaching target 3D point / ground
@@ -4470,55 +4919,72 @@ export class CityDestructionEngine {
         if (p.kind === 'grenade_40mm') {
           soundEngine.playGtaRpgExplosion();
           this.applyExplosionDamage(impactPoint, 8.6, 215, 28, '#f97316', true);
-          this.spawnFlashCore(impactPoint, 4.8, '#ffedd5', 0.22);
-          this.spawnParticles(impactPoint, 20, 0xf97316, 14, 1.8);
+          this.spawnFlashCore(impactPoint, 4.8, '#ffedd5', 0.24);
+          this.spawnParticles(impactPoint, 20, 0xf97316, 14, 1.85, 0);
+          this.spawnSparks(impactPoint, 24, 0xfef08a, 28, 1.5);
+          this.triggerScreenImpact(0.36, 0.16, '#ffedd5');
           if (impactPoint.y < 2.2) this.addScorchCrater(impactPoint, 5.6);
           this.shakeIntensity = Math.max(this.shakeIntensity, 1.25);
           this.gtaHits += 1;
         } else if (p.kind === 'rpg_rocket') {
           soundEngine.playGtaRpgExplosion();
           this.applyExplosionDamage(impactPoint, 11.5, 290, 34, '#f97316', true);
-          this.spawnFlashCore(impactPoint, 6.2, '#fff7ed', 0.24);
-          this.spawnParticles(impactPoint, 24, 0xfb923c, 16, 2.0);
+          this.spawnFlashCore(impactPoint, 6.2, '#fff7ed', 0.26);
+          this.spawnParticles(impactPoint, 24, 0xfb923c, 16, 2.1, 0);
+          this.spawnParticles(impactPoint, 10, 0x475569, 9, 2.5, 1);
+          this.spawnSparks(impactPoint, 28, 0xfef08a, 30, 1.65);
+          this.triggerScreenImpact(0.5, 0.22, '#fff7ed');
           if (impactPoint.y < 2.2) this.addScorchCrater(impactPoint, 7.2);
           this.shakeIntensity = Math.max(this.shakeIntensity, 1.65);
           this.gtaHits += 2;
         } else if (p.kind === 'missile') {
           this.applyExplosionDamage(impactPoint, 6.2, 135, 19, '#f97316', true);
-          this.spawnFlashCore(impactPoint, 4.5, '#fff7ed', 0.2);
-          this.spawnParticles(impactPoint, 16, 0xfb923c, 13, 1.7);
+          this.spawnFlashCore(impactPoint, 4.6, '#fff7ed', 0.22);
+          this.spawnParticles(impactPoint, 16, 0xfb923c, 13, 1.75, 0);
+          this.spawnSparks(impactPoint, 18, 0xfde047, 25, 1.4);
+          this.triggerScreenImpact(0.28, 0.14, '#fff7ed');
           if (impactPoint.y < 1.8) this.addScorchCrater(impactPoint, 4.8);
           this.shakeIntensity = Math.max(this.shakeIntensity, 0.9);
         } else if (p.kind === 'carpet') {
           this.applyExplosionDamage(impactPoint, 7.2, 145, 22, '#fb923c', true);
-          this.spawnFlashCore(impactPoint, 4.8, '#ffedd5', 0.22);
-          this.spawnParticles(impactPoint, 14, 0xf97316, 12, 1.6);
+          this.spawnFlashCore(impactPoint, 4.9, '#ffedd5', 0.24);
+          this.spawnParticles(impactPoint, 14, 0xf97316, 12, 1.65, 0);
+          this.spawnSparks(impactPoint, 18, 0xfef08a, 24, 1.35);
           if (impactPoint.y < 2.0) this.addScorchCrater(impactPoint, 5.2);
           this.shakeIntensity = Math.max(this.shakeIntensity, 0.85);
         } else if (p.kind === 'submunition') {
           this.applyExplosionDamage(impactPoint, 6.8, 130, 21, '#f43f5e', true);
-          this.spawnFlashCore(impactPoint, 4.2, '#ffe4e6', 0.2);
-          this.spawnParticles(impactPoint, 12, 0xf43f5e, 12, 1.5);
+          this.spawnFlashCore(impactPoint, 4.3, '#ffe4e6', 0.22);
+          this.spawnParticles(impactPoint, 12, 0xf43f5e, 12, 1.55, 0);
+          this.spawnSparks(impactPoint, 16, 0xfda4af, 24, 1.3);
           if (impactPoint.y < 2.0) this.addScorchCrater(impactPoint, 4.2);
           this.shakeIntensity = Math.max(this.shakeIntensity, 0.7);
         } else if (p.kind === 'lava') {
           this.applyExplosionDamage(impactPoint, 7.6, 155, 22, '#ea580c', true);
-          this.spawnFlashCore(impactPoint, 4.5, '#fed7aa', 0.22);
-          this.spawnParticles(impactPoint, 14, 0xea580c, 11, 1.6);
+          this.spawnFlashCore(impactPoint, 4.6, '#fed7aa', 0.24);
+          this.spawnParticles(impactPoint, 14, 0xea580c, 11, 1.65, 0);
+          this.spawnSparks(impactPoint, 16, 0xfb923c, 22, 1.35);
           if (impactPoint.y < 2.0) this.addScorchCrater(impactPoint, 4.5);
           this.shakeIntensity = Math.max(this.shakeIntensity, 0.65);
         } else if (p.kind === 'meteor') {
           this.applyExplosionDamage(impactPoint, 13.5, 240, 32, '#ef4444', true);
-          this.spawnFlashCore(impactPoint, 8.2, '#ffedd5', 0.26);
-          this.spawnParticles(impactPoint, 30, 0xf97316, 18, 2.7);
+          this.spawnFlashCore(impactPoint, 8.6, '#ffedd5', 0.3);
+          this.spawnParticles(impactPoint, 32, 0xf97316, 18, 2.8, 0);
+          this.spawnParticles(impactPoint, 14, 0x334155, 11, 3.0, 1);
+          this.spawnSparks(impactPoint, 38, 0xfef08a, 34, 1.85);
+          this.triggerScreenImpact(0.75, 0.34, '#fed7aa');
           if (impactPoint.y < 3.0) this.addScorchCrater(impactPoint, 10.5);
-          this.shakeIntensity = Math.max(this.shakeIntensity, 2.2);
+          this.shakeIntensity = Math.max(this.shakeIntensity, 2.25);
         } else {
           // Tactical Nuke!
           this.applyExplosionDamage(impactPoint, 28, 480, 48, '#fde047', true);
-          this.spawnFlashCore(impactPoint, 14.0, '#ffffff', 0.34);
+          this.spawnFlashCore(impactPoint, 15.0, '#ffffff', 0.38);
           this.spawnMushroomCloud(impactPoint);
-          this.spawnParticles(impactPoint, 44, 0xfacc15, 23, 3.4);
+          this.spawnParticles(impactPoint, 46, 0xfacc15, 23, 3.5, 0);
+          this.spawnParticles(impactPoint, 20, 0x475569, 14, 3.8, 1);
+          this.spawnSparks(impactPoint, 56, 0xfef9c3, 40, 2.2);
+          this.triggerFlashLight(impactPoint, '#fef08a', 45);
+          this.triggerScreenImpact(1.0, 0.68, '#ffffff');
           this.addScorchCrater(new THREE.Vector3(impactPoint.x, 0, impactPoint.z), 17.5);
           this.shakeIntensity = Math.max(this.shakeIntensity, 3.8);
         }
@@ -4552,7 +5018,13 @@ export class CityDestructionEngine {
       } else {
         const radius = THREE.MathUtils.lerp(1, s.maxRadius, 1 - Math.pow(1 - t, 3));
         s.mesh.scale.setScalar(radius);
-        (s.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.88;
+        const mat = s.mesh.material as THREE.ShaderMaterial;
+        if (mat.uniforms?.uProgress) {
+          mat.uniforms.uProgress.value = t;
+          mat.uniforms.uTime.value = this.vfxClock;
+        } else {
+          (s.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.88;
+        }
       }
     }
   }
@@ -4570,7 +5042,13 @@ export class CityDestructionEngine {
       } else {
         const scale = THREE.MathUtils.lerp(0.4, f.maxScale, 1 - Math.pow(1 - t, 2));
         f.mesh.scale.setScalar(scale);
-        (f.mesh.material as THREE.MeshBasicMaterial).opacity = Math.pow(1 - t, 1.8) * 0.72;
+        const mat = f.mesh.material as THREE.ShaderMaterial;
+        if (mat.uniforms?.uProgress) {
+          mat.uniforms.uProgress.value = t;
+          mat.uniforms.uTime.value = this.vfxClock;
+        } else {
+          (f.mesh.material as THREE.MeshBasicMaterial).opacity = Math.pow(1 - t, 1.8) * 0.72;
+        }
       }
     }
   }
@@ -4585,15 +5063,18 @@ export class CityDestructionEngine {
         this.mushroomClouds.splice(i, 1);
       } else {
         const grow = Math.min(1, t * 3.5);
-        const s = THREE.MathUtils.lerp(0.2, 1.38, 1 - Math.pow(1 - grow, 3));
+        const s = THREE.MathUtils.lerp(0.2, 1.42, 1 - Math.pow(1 - grow, 3));
         m.group.scale.setScalar(s);
         m.ring.position.y = 10 + t * 15;
         m.cap.rotation.y += dt * 0.45;
-        m.wilson.scale.setScalar(1 + t * 1.4);
-        (m.wilson.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 0.44 * (1 - t * 2.2));
+        m.upperCap.rotation.y -= dt * 0.35;
+        m.wilson.scale.setScalar(1 + t * 1.45);
+        (m.wilson.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 0.48 * (1 - t * 2.1));
+        (m.baseGlow.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 0.65 * (1 - t * 1.6));
         const alpha = t > 0.55 ? 1 - (t - 0.55) / 0.45 : 1;
         (m.stem.material as THREE.MeshStandardMaterial).opacity = alpha * 0.92;
         (m.cap.material as THREE.MeshStandardMaterial).opacity = alpha * 0.95;
+        (m.upperCap.material as THREE.MeshStandardMaterial).opacity = alpha * 0.9;
         (m.ring.material as THREE.MeshStandardMaterial).opacity = alpha * 0.72;
       }
     }
@@ -4623,7 +5104,13 @@ export class CityDestructionEngine {
 
       const waveRadius = t * eq.maxRadius;
       eq.ringMesh.scale.setScalar(Math.max(1, waveRadius));
-      (eq.ringMesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.85;
+      const eqMat = eq.ringMesh.material as THREE.ShaderMaterial;
+      if (eqMat.uniforms?.uProgress) {
+        eqMat.uniforms.uProgress.value = t;
+        eqMat.uniforms.uTime.value = this.vfxClock;
+      } else {
+        (eq.ringMesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.85;
+      }
 
       let anyCollapsed = false;
       const collapsedBuildingIds = new Set<string>();
@@ -4674,9 +5161,14 @@ export class CityDestructionEngine {
       tor.age += dt;
       if (tor.age >= tor.duration) {
         this.fxGroup.remove(tor.group);
+        tor.funnelMat.dispose();
         this.tornadoes.splice(i, 1);
         continue;
       }
+
+      const fade = tor.age > tor.duration - 0.8 ? (tor.duration - tor.age) / 0.8 : 1;
+      tor.funnelMat.uniforms.uTime.value = this.vfxClock;
+      tor.funnelMat.uniforms.uOpacity.value = 0.72 * Math.max(0, fade);
 
       tor.vel.applyAxisAngle(_v1.set(0, 1, 0), dt * 0.55);
       tor.pos.addScaledVector(tor.vel, dt);
@@ -4710,7 +5202,7 @@ export class CityDestructionEngine {
         tor.damageTimer = 0;
         // Tornado swirls upward along a vertical column along its center
         this.applyExplosionDamage(new THREE.Vector3(tor.pos.x, 8, tor.pos.z), 10.5, 95, 22, '#2dd4bf', false);
-        this.spawnParticles(tor.pos, 3, 0x94a3b8, 9, 1.8);
+        this.spawnParticles(tor.pos, 3, 0x94a3b8, 9, 1.9, 1);
       }
     }
   }
@@ -4721,6 +5213,7 @@ export class CityDestructionEngine {
       const bh = this.blackholes[i];
       bh.age += dt;
       bh.ring.rotation.z += dt * 7.5;
+      bh.diskMat.uniforms.uTime.value = this.vfxClock;
       const pullPulse = 0.92 + Math.sin(bh.age * 10) * 0.12;
       bh.group.scale.setScalar(pullPulse);
 
@@ -4743,13 +5236,17 @@ export class CityDestructionEngine {
         bh.detonated = true;
         soundEngine.playImpact('blackhole');
         this.applyExplosionDamage(bh.pos, bh.radius, 340, 38, '#8b5cf6', true);
-        this.spawnFlashCore(bh.pos, 10.5, '#ede9fe', 0.3);
-        this.spawnParticles(bh.pos, 34, 0x8b5cf6, 20, 2.5);
-        this.shakeIntensity = Math.max(this.shakeIntensity, 2.5);
+        this.spawnFlashCore(bh.pos, 11.2, '#ede9fe', 0.32);
+        this.spawnParticles(bh.pos, 36, 0x8b5cf6, 20, 2.6, 2);
+        this.spawnSparks(bh.pos, 40, 0xd8b4fe, 34, 1.9);
+        this.triggerFlashLight(bh.pos, '#c084fc', 36);
+        this.triggerScreenImpact(0.9, 0.45, '#ede9fe');
+        this.shakeIntensity = Math.max(this.shakeIntensity, 2.6);
       }
 
       if (bh.age >= bh.duration) {
         this.fxGroup.remove(bh.group);
+        bh.diskMat.dispose();
         this.blackholes.splice(i, 1);
       }
     }
@@ -4879,7 +5376,9 @@ export class CityDestructionEngine {
       if (!hd.hitDone && t >= 0.38) {
         hd.hitDone = true;
         this.applyExplosionDamage(new THREE.Vector3(hd.pos.x, 8, hd.pos.z), 13.5, 340, 36, '#f59e0b', true);
-        this.spawnParticles(hd.pos, 28, 0xf59e0b, 19, 2.2);
+        this.spawnParticles(hd.pos, 30, 0xf59e0b, 19, 2.3, 0);
+        this.spawnSparks(hd.pos, 32, 0xfef08a, 30, 1.7);
+        this.triggerScreenImpact(0.7, 0.25, '#fde68a');
         this.addScorchCrater(hd.pos, 8.5);
         soundEngine.playImpact('hyper_drill');
       }
@@ -4903,7 +5402,8 @@ export class CityDestructionEngine {
       np.burnTimer -= dt;
       if (np.burnTimer <= 0) {
         np.burnTimer = 0.28;
-        this.spawnParticles(np.pos, 2, Math.random() > 0.4 ? 0xf97316 : 0xef4444, 6.5, 1.5);
+        this.spawnParticles(np.pos, 2, Math.random() > 0.4 ? 0xf97316 : 0xef4444, 6.5, 1.6, 0);
+        this.spawnSparks(np.pos, 3, 0xfbbf24, 14, 1.1);
         this.applyExplosionDamage(np.pos, np.radius, 65, 6, '#dc2626', false);
       }
     }
@@ -4916,14 +5416,33 @@ export class CityDestructionEngine {
       const t = fx.age / fx.duration;
       if (t >= 1) {
         this.fxGroup.remove(fx.obj);
+        fx.obj.traverse((child) => {
+          if ((child as THREE.Mesh).isMesh) {
+            const m = child as THREE.Mesh;
+            m.geometry?.dispose();
+            const mat = m.material;
+            if (Array.isArray(mat)) {
+              mat.forEach((entry) => entry.dispose());
+            } else {
+              mat?.dispose();
+            }
+          }
+        });
         this.transientFx.splice(i, 1);
       } else {
         if (fx.kind === 'dome' || fx.kind === 'pillar' || fx.kind === 'beam') {
           fx.obj.traverse((child) => {
             if ((child as THREE.Mesh).isMesh) {
-              const mat = (child as THREE.Mesh).material as THREE.MeshBasicMaterial;
-              if (mat && mat.transparent) {
-                mat.opacity = Math.max(0, (1 - t) * 0.72);
+              const rawMat = (child as THREE.Mesh).material;
+              const shaderMat = rawMat as THREE.ShaderMaterial;
+              if (shaderMat?.uniforms?.uOpacity) {
+                shaderMat.uniforms.uTime.value = this.vfxClock;
+                shaderMat.uniforms.uOpacity.value = Math.max(0, (1 - t) * 0.95);
+              } else {
+                const mat = rawMat as THREE.MeshBasicMaterial;
+                if (mat && mat.transparent) {
+                  mat.opacity = Math.max(0, (1 - t) * 0.72);
+                }
               }
             }
           });
@@ -4938,7 +5457,8 @@ export class CityDestructionEngine {
       ds.delay -= dt;
       if (ds.delay <= 0) {
         this.delayedStrikes.splice(i, 1);
-        this.spawnParticles(ds.pos, 6, 0xfb923c, 10, 1.3);
+        this.spawnParticles(ds.pos, 6, 0xfb923c, 10, 1.4, 0);
+        this.spawnSparks(ds.pos, 10, 0xfef08a, 20, 1.3);
       }
     }
   }
@@ -5319,29 +5839,84 @@ export class CityDestructionEngine {
       p.life += dt;
       if (p.life >= p.maxLife) {
         p.active = false;
-        _dummy.position.set(0, -100, 0);
-        _dummy.scale.set(0, 0, 0);
-        _dummy.updateMatrix();
-        this.particleInstanced.setMatrixAt(i, _dummy.matrix);
+        this.particleLifeArr[i] = -1;
+        this.particleSizeArr[i] = 0;
         continue;
       }
 
       p.pos.addScaledVector(p.vel, dt);
       p.vel.multiplyScalar(0.96);
+      if (p.kind === 1) {
+        // Smoke slowly buoys upward
+        p.vel.y += 2.2 * dt;
+      }
       const t = p.life / p.maxLife;
-      const curScale = p.scale * (1 + p.growRate * t) * (1 - Math.pow(t, 2));
+      const curScale = p.scale * (1 + p.growRate * t);
 
-      _dummy.position.copy(p.pos);
-      _dummy.rotation.set(t * 2, t * 3, 0);
-      _dummy.scale.setScalar(Math.max(0.01, curScale));
-      _dummy.updateMatrix();
-      this.particleInstanced.setMatrixAt(i, _dummy.matrix);
-      this.particleInstanced.setColorAt(i, _color.setHex(p.color));
+      const i3 = i * 3;
+      this.particlePosArr[i3] = p.pos.x;
+      this.particlePosArr[i3 + 1] = p.pos.y;
+      this.particlePosArr[i3 + 2] = p.pos.z;
+      this.particleSizeArr[i] = Math.max(0.05, curScale);
+      this.particleLifeArr[i] = Math.max(0.001, Math.min(0.999, t));
     }
 
     if (anyUpdated) {
-      this.particleInstanced.instanceMatrix.needsUpdate = true;
-      if (this.particleInstanced.instanceColor) this.particleInstanced.instanceColor.needsUpdate = true;
+      this.particleGeo.attributes.position.needsUpdate = true;
+      this.particleGeo.attributes.aSize.needsUpdate = true;
+      this.particleGeo.attributes.aLife.needsUpdate = true;
+    }
+  }
+
+  private updateSparks(dt: number) {
+    let anyUpdated = false;
+    for (let i = 0; i < this.MAX_SPARKS; i++) {
+      const s = this.sparkPool[i];
+      if (!s.active) continue;
+      anyUpdated = true;
+      s.life += dt;
+      if (s.life >= s.maxLife) {
+        s.active = false;
+        _dummy.position.set(0, -100, 0);
+        _dummy.scale.set(0, 0, 0);
+        _dummy.updateMatrix();
+        this.sparkInstanced.setMatrixAt(i, _dummy.matrix);
+        continue;
+      }
+
+      s.vel.y -= 26 * dt;
+      s.pos.addScaledVector(s.vel, dt);
+      if (s.pos.y < 0.08) {
+        s.pos.y = 0.08;
+        s.vel.y = Math.abs(s.vel.y) * 0.45;
+        s.vel.x *= 0.72;
+        s.vel.z *= 0.72;
+      }
+
+      const spd = s.vel.length();
+      const t = s.life / s.maxLife;
+      const fade = 1 - t;
+      const stretch = Math.max(0.18, Math.min(2.6, spd * 0.065) * s.lengthScale * fade);
+
+      if (spd > 0.05) {
+        _v1.copy(s.vel).multiplyScalar(1 / spd);
+        _v2.set(0, 0, 1);
+        _quat.setFromUnitVectors(_v2, _v1);
+        _dummy.quaternion.copy(_quat);
+      }
+      _dummy.position.copy(s.pos);
+      _dummy.scale.set(Math.max(0.3, fade), Math.max(0.3, fade), stretch);
+      _dummy.updateMatrix();
+      this.sparkInstanced.setMatrixAt(i, _dummy.matrix);
+      _color.setHex(s.color).multiplyScalar(1.35 * (0.4 + fade * 0.6));
+      this.sparkInstanced.setColorAt(i, _color);
+    }
+
+    if (anyUpdated) {
+      this.sparkInstanced.instanceMatrix.needsUpdate = true;
+      if (this.sparkInstanced.instanceColor) {
+        this.sparkInstanced.instanceColor.needsUpdate = true;
+      }
     }
   }
 
@@ -5352,7 +5927,9 @@ export class CityDestructionEngine {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
+    this.particleMat.uniforms.uViewportScale.value = height * 0.9;
     if (this.composer) {
+      this.composer.setPixelRatio(this.renderer.getPixelRatio());
       this.composer.setSize(width, height);
     }
     if (this.bloomPass) {
@@ -5394,10 +5971,14 @@ export class CityDestructionEngine {
     this.skyDomeMat?.dispose();
     this.debrisInstanced.geometry.dispose();
     (this.debrisInstanced.material as THREE.Material).dispose();
-    this.particleInstanced.geometry.dispose();
-    (this.particleInstanced.material as THREE.Material).dispose();
+    this.particleGeo.dispose();
+    this.particleMat.dispose();
+    this.sparkInstanced.geometry.dispose();
+    (this.sparkInstanced.material as THREE.Material).dispose();
+    this.laserBeamShaderMat?.dispose();
     this.rubbleInstanced.geometry.dispose();
     (this.rubbleInstanced.material as THREE.Material).dispose();
+    this.composerTarget?.dispose();
     this.composer?.dispose();
     this.controls.dispose();
     this.renderer.dispose();

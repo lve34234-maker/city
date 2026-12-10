@@ -7,12 +7,14 @@ import {
   Globe,
   LogIn,
   LogOut,
+  MapPin,
   Play,
   RefreshCw,
   Settings,
   User as UserIcon,
   UserPlus,
 } from 'lucide-react';
+import heroSkylineImg from '../assets/images/seoul_skyline_panorama_1796881728586.jpg';
 import { DestroyedCityEntry } from '../types/city';
 import { useViewportLayout } from '../hooks/useViewportLayout';
 
@@ -86,9 +88,8 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
     for (const pub of publicDestroyedCities) {
       const key = pub.recordId || `${pub.ownerId || 'other'}_${pub.cityId}`;
       if (pub.isMine) {
-        // Avoid duplicating my own city already represented in destroyedCities
         const alreadyMine = merged.some(
-          (m) => m.isMine && (m.cityId === pub.cityId || m.cityName === pub.cityName && m.districtName === pub.districtName)
+          (m) => m.isMine && (m.cityId === pub.cityId || (m.cityName === pub.cityName && m.districtName === pub.districtName))
         );
         if (alreadyMine) continue;
       }
@@ -116,17 +117,17 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 z-40 flex flex-col bg-slate-100 text-slate-900 dark:bg-[#050608] dark:text-white transition-colors select-none ${
+      className={`fixed inset-0 z-40 flex flex-col bg-slate-100 text-slate-900 dark:bg-[#06080d] dark:text-white transition-colors select-none ${
         isCompactLobby ? 'overflow-y-auto' : 'overflow-hidden'
       }`}
     >
       {/* Top Bar */}
-      <header className="shrink-0 h-13 sm:h-14 px-3 sm:px-6 bg-white border-b border-slate-200 dark:bg-[#050608] dark:border-white/10">
+      <header className="shrink-0 h-13 sm:h-14 px-3 sm:px-6 bg-white border-b border-slate-200/90 dark:bg-[#080b12] dark:border-white/10">
         <div className="h-full max-w-[1520px] mx-auto flex items-center justify-between gap-2">
           <button
             type="button"
             onClick={onOpenPatchNotes}
-            className="flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1.5 rounded-lg text-xs sm:text-base font-medium text-slate-700 hover:text-slate-950 hover:bg-slate-100 dark:text-slate-100 dark:hover:text-white dark:hover:bg-white/10 transition-colors whitespace-nowrap cursor-pointer"
+            className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs sm:text-sm font-semibold text-slate-700 hover:text-slate-950 hover:bg-slate-100 dark:text-slate-200 dark:hover:text-white dark:hover:bg-white/8 transition-colors whitespace-nowrap cursor-pointer"
           >
             <FileText className="w-4 h-4 text-orange-500 shrink-0" />
             <span>Patch notes</span>
@@ -165,10 +166,10 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                       setNickDraft(playerName);
                       setEditingNick(true);
                     }}
-                    className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#141923] dark:hover:bg-[#1c2331] border border-slate-200 dark:border-white/10 text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100 max-w-[130px] sm:max-w-[200px] cursor-pointer"
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-[#131824] dark:hover:bg-[#1a2233] border border-slate-200 dark:border-white/10 text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100 max-w-[140px] sm:max-w-[210px] cursor-pointer"
                     title="닉네임 변경"
                   >
-                    <span className="w-2 h-2 rounded-sm bg-emerald-500 shrink-0" />
+                    <UserIcon className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
                     <span className="truncate">{playerName}</span>
                     <Edit3 className="w-3 h-3 text-slate-400 shrink-0" />
                   </button>
@@ -177,19 +178,19 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                 <button
                   type="button"
                   onClick={onLogout}
-                  className="flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium text-slate-600 hover:text-slate-950 hover:bg-slate-100 dark:text-slate-300 dark:hover:text-white dark:hover:bg-white/10 transition-colors whitespace-nowrap cursor-pointer"
+                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium text-slate-600 hover:text-slate-950 hover:bg-slate-100 dark:text-slate-300 dark:hover:text-white dark:hover:bg-white/8 transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <LogOut className="w-3.5 h-3.5" />
                   <span className="hidden xs:inline sm:inline">Log out</span>
                 </button>
               </div>
             ) : (
-              <div className="flex items-center gap-1 sm:gap-3">
+              <div className="flex items-center gap-1 sm:gap-2">
                 <button
                   type="button"
                   disabled={authLoading}
                   onClick={onLogin}
-                  className="flex items-center gap-1 px-2 sm:px-3 py-1.5 rounded-lg text-xs sm:text-base font-medium text-slate-700 hover:text-slate-950 hover:bg-slate-100 dark:text-slate-100 dark:hover:text-white dark:hover:bg-white/10 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+                  className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs sm:text-sm font-semibold text-slate-700 hover:text-slate-950 hover:bg-slate-100 dark:text-slate-200 dark:hover:text-white dark:hover:bg-white/8 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <LogIn className="w-4 h-4 text-sky-500 shrink-0" />
                   <span>Log in</span>
@@ -198,10 +199,10 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                   type="button"
                   disabled={authLoading}
                   onClick={onSignUp}
-                  className="flex items-center gap-1 px-2 sm:px-3 py-1.5 rounded-lg text-xs sm:text-base font-medium text-slate-700 hover:text-slate-950 hover:bg-slate-100 dark:text-slate-100 dark:hover:text-white dark:hover:bg-white/10 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+                  className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs sm:text-sm font-semibold text-slate-700 hover:text-slate-950 hover:bg-slate-100 dark:text-slate-200 dark:hover:text-white dark:hover:bg-white/8 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <UserPlus className="w-4 h-4 text-orange-500 shrink-0" />
-                  <span>sign up</span>
+                  <span>Sign up</span>
                 </button>
               </div>
             )}
@@ -229,22 +230,22 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         </div>
       )}
 
-      {/* Center Wide Panoramic 3D City Showcase Banner (adapts dynamically to viewport aspect ratio) */}
+      {/* Center Wide Panoramic 3D City Showcase Banner */}
       <div
-        className={`relative w-full shrink-0 overflow-hidden bg-slate-200 dark:bg-[#0d1320] border-b border-slate-200 dark:border-white/10 ${
+        className={`relative w-full shrink-0 overflow-hidden bg-[#0a0f1a] border-b border-slate-200/80 dark:border-white/10 ${
           viewport.isShort
-            ? 'h-[120px] sm:h-[22dvh] min-h-[112px] max-h-[180px]'
+            ? 'h-[132px] sm:h-[24dvh] min-h-[120px] max-h-[195px]'
             : viewport.orientation === 'portrait'
-              ? 'h-[21dvh] min-h-[130px] max-h-[220px]'
-              : 'h-[28dvh] sm:h-[34dvh] min-h-[170px] max-h-[340px]'
+              ? 'h-[23dvh] min-h-[145px] max-h-[240px]'
+              : 'h-[31dvh] sm:h-[37dvh] min-h-[195px] max-h-[380px]'
         }`}
       >
         {!imgFailed ? (
           <img
-            src="/assets/aistudio/image_eedae33c.png"
-            alt="대한민국 3D 도시 파괴 시뮬레이터 전경"
+            src={heroSkylineImg}
+            alt="대한민국 서울 한강 스카이라인 전경"
             onError={() => setImgFailed(true)}
-            className="w-full h-full object-cover object-center"
+            className="w-full h-full object-cover object-center scale-[1.01]"
           />
         ) : (
           <div className="w-full h-full bg-gradient-to-br from-slate-800 via-sky-900 to-slate-950 flex items-center justify-center">
@@ -252,30 +253,34 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
           </div>
         )}
 
-        <div className="absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-black/70 via-black/30 to-transparent pointer-events-none" />
-        <div className="absolute bottom-2.5 sm:bottom-3 left-0 right-0 px-3 sm:px-6 pointer-events-none">
-          <div className="max-w-[1520px] mx-auto flex flex-wrap items-end justify-between gap-2">
+        {/* Multi-stop Contrast Scrim */}
+        <div className="absolute inset-0 bg-gradient-to-t from-[#05070c] via-[#05070c]/45 to-black/25 pointer-events-none" />
+        <div className="absolute inset-y-0 left-0 w-2/3 bg-gradient-to-r from-[#05070c]/70 via-[#05070c]/20 to-transparent pointer-events-none" />
+
+        <div className="absolute bottom-3 sm:bottom-5 left-0 right-0 px-3 sm:px-6 pointer-events-none">
+          <div className="max-w-[1520px] mx-auto flex flex-wrap items-end justify-between gap-3">
             <div>
-              <p className="text-[10px] sm:text-[11px] font-semibold uppercase tracking-wider text-orange-300">
-                3D City Destruction Simulator
+              <p className="text-[10px] sm:text-xs font-semibold uppercase tracking-[0.18em] text-amber-300/95">
+                Interactive 3D Urban Destruction
               </p>
-              <h1 className="text-base sm:text-2xl font-extrabold text-white tracking-tight">
+              <h1 className="text-lg sm:text-3xl font-extrabold text-white tracking-tight leading-tight mt-0.5 drop-shadow-sm">
                 대한민국 · 세계 3D 도시 파괴 시뮬레이터
               </h1>
             </div>
-            <div className="flex items-center gap-2">
-              <span className="px-2.5 py-1 rounded-lg bg-black/70 border border-white/15 text-[11px] sm:text-xs font-semibold text-slate-100">
-                선택 도시: {currentCityName}
-              </span>
+            <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-slate-200">
+              <MapPin className="w-3.5 h-3.5 text-orange-400 shrink-0" />
+              <span className="text-slate-300 font-normal">선택 도시</span>
+              <span className="text-slate-500">·</span>
+              <span className="text-white font-bold">{currentCityName}</span>
             </div>
           </div>
         </div>
       </div>
 
       {/* Bottom Split Area */}
-      <div className="flex-1 min-h-0 px-3 sm:px-6 py-3 sm:py-5 bg-slate-50 dark:bg-[#050608]">
+      <div className="flex-1 min-h-0 px-3 sm:px-6 py-3 sm:py-5 bg-slate-50 dark:bg-[#06080d]">
         <div
-          className={`h-full max-w-[1520px] mx-auto flex gap-4 sm:gap-6 ${
+          className={`h-full max-w-[1520px] mx-auto flex gap-4 sm:gap-7 ${
             isCompactLobby ? 'flex-col' : 'flex-row'
           }`}
         >
@@ -284,177 +289,184 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
             className={`shrink-0 flex ${
               isCompactLobby
                 ? 'flex-row items-center justify-between gap-3'
-                : 'w-56 lg:w-64 flex-col justify-end items-start gap-2.5 pb-1'
+                : 'w-56 lg:w-64 flex-col justify-end items-stretch gap-3 pb-1'
             }`}
           >
             <button
               type="button"
               onClick={onOpenSettings}
-              className="group flex items-center gap-2 px-3 py-2 rounded-xl text-left text-base sm:text-2xl font-bold text-slate-800 hover:text-orange-600 dark:text-slate-100 dark:hover:text-orange-400 hover:bg-slate-200/70 dark:hover:bg-white/5 transition-colors whitespace-nowrap cursor-pointer"
+              className="group flex items-center gap-2.5 px-4 py-2.5 rounded-xl text-left text-base sm:text-xl font-bold text-slate-700 hover:text-slate-950 dark:text-slate-200 dark:hover:text-white bg-white hover:bg-slate-100 dark:bg-[#0f131d] dark:hover:bg-[#171d2b] border border-slate-200 dark:border-white/10 transition-colors whitespace-nowrap cursor-pointer"
             >
-              <Settings className="w-5 h-5 text-slate-500 group-hover:text-orange-500 transition-colors" />
+              <Settings className="w-5 h-5 text-slate-400 group-hover:text-orange-400 transition-colors" />
               <span>Settings</span>
             </button>
 
             <button
               type="button"
               onClick={() => onStartGame()}
-              className="group flex items-center gap-2 px-4 sm:px-5 py-2 sm:py-2.5 rounded-xl text-left text-xl sm:text-4xl font-extrabold tracking-tight bg-orange-500 hover:bg-orange-400 text-white shadow-lg shadow-orange-500/20 transition-colors whitespace-nowrap cursor-pointer"
+              className="group flex items-center justify-between gap-3 px-5 py-3 sm:py-3.5 rounded-xl text-left text-xl sm:text-3xl font-extrabold tracking-tight bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-400 hover:to-amber-400 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_10px_24px_rgba(249,115,22,0.26)] transition-all whitespace-nowrap cursor-pointer"
             >
-              <Play className="w-5 h-5 sm:w-7 sm:h-7 fill-current" />
-              <span>start</span>
+              <span className="flex items-center gap-2.5">
+                <Play className="w-5 h-5 sm:w-6 sm:h-6 fill-current" />
+                <span>start</span>
+              </span>
+              <span className="text-[11px] font-bold uppercase tracking-wider text-white/85 hidden sm:inline">
+                진입
+              </span>
             </button>
           </nav>
 
-        {/* Bottom-Right Destroyed Places Record Panel (Me + All Players) */}
-        <section className="flex-1 min-h-0 flex flex-col">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-2 px-1">
-            <div className="flex items-center gap-2.5">
-              <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white tracking-tight">
-                지금까지 파괴된 곳
-              </h2>
-              <div className="flex items-center rounded-lg bg-slate-200 dark:bg-[#14171f] p-0.5 text-[11px] font-bold">
-                <button
-                  type="button"
-                  onClick={() => setRecordFilter('all')}
-                  className={`flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer transition-colors ${
-                    recordFilter === 'all'
-                      ? 'bg-white dark:bg-[#252b3b] text-slate-900 dark:text-white shadow-sm'
-                      : 'text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  <Globe className="w-3 h-3 text-sky-500" />
-                  <span>전체 ({allCombinedRecords.length})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRecordFilter('mine')}
-                  className={`flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer transition-colors ${
-                    recordFilter === 'mine'
-                      ? 'bg-white dark:bg-[#252b3b] text-slate-900 dark:text-white shadow-sm'
-                      : 'text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  <UserIcon className="w-3 h-3 text-orange-500" />
-                  <span>내 기록 ({allCombinedRecords.filter((r) => r.isMine).length})</span>
-                </button>
+          {/* Bottom-Right Destroyed Places Record Panel (Me + All Players) */}
+          <section className="flex-1 min-h-0 flex flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 px-1">
+              <div className="flex items-center gap-3">
+                <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white tracking-tight">
+                  지금까지 파괴된 곳
+                </h2>
+                <div className="flex items-center rounded-lg bg-slate-200/80 dark:bg-[#111520] border border-slate-300/60 dark:border-white/8 p-0.5 text-[11px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setRecordFilter('all')}
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded-md cursor-pointer transition-colors font-mono-tabular ${
+                      recordFilter === 'all'
+                        ? 'bg-white dark:bg-[#222938] text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Globe className="w-3 h-3 text-sky-500" />
+                    <span>전체 ({allCombinedRecords.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRecordFilter('mine')}
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded-md cursor-pointer transition-colors font-mono-tabular ${
+                      recordFilter === 'mine'
+                        ? 'bg-white dark:bg-[#222938] text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <UserIcon className="w-3 h-3 text-orange-500" />
+                    <span>내 기록 ({allCombinedRecords.filter((r) => r.isMine).length})</span>
+                  </button>
+                </div>
               </div>
-            </div>
 
-            <div className="flex items-center gap-2 text-xs sm:text-sm font-bold">
-              {onRefreshPublicRecords && (
-                <button
-                  type="button"
-                  disabled={publicRecordsLoading}
-                  onClick={onRefreshPublicRecords}
-                  className="p-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 dark:bg-[#1a1d24] dark:hover:bg-[#252b3b] text-slate-700 dark:text-slate-300 disabled:opacity-50 transition-colors cursor-pointer"
-                  title="파괴 기록 새로고침"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${publicRecordsLoading ? 'animate-spin' : ''}`} />
-                </button>
-              )}
-              <span className="text-slate-500 dark:text-slate-400">내 계정:</span>
-              <span
-                className={`px-2.5 py-0.5 rounded-md border ${
-                  isAuthenticated
-                    ? 'bg-orange-500/15 border-orange-500/40 text-orange-700 dark:text-orange-300'
-                    : 'bg-slate-200 border-slate-300 text-slate-700 dark:bg-[#1a1d24] dark:border-white/15 dark:text-slate-300'
-                }`}
-              >
-                {displayLabel}
-              </span>
-            </div>
-          </div>
-
-          <div className="flex-1 min-h-[220px] rounded-2xl bg-white border border-slate-200 dark:bg-[#16171a] dark:border-white/10 p-3.5 sm:p-4 overflow-y-auto custom-scrollbar shadow-inner">
-            {publicRecordsError && (
-              <div className="mb-3 px-3 py-2 rounded-xl bg-red-500/10 border border-red-500/30 flex items-center justify-between gap-2 text-xs text-red-600 dark:text-red-300">
-                <span>{publicRecordsError}</span>
+              <div className="flex items-center gap-2 text-xs sm:text-sm">
                 {onRefreshPublicRecords && (
                   <button
                     type="button"
+                    disabled={publicRecordsLoading}
                     onClick={onRefreshPublicRecords}
-                    className="px-2 py-1 rounded bg-red-500 text-white font-bold cursor-pointer shrink-0"
+                    className="p-1.5 rounded-lg bg-slate-200/80 hover:bg-slate-300 dark:bg-[#141925] dark:hover:bg-[#1d2536] border border-slate-300/50 dark:border-white/10 text-slate-700 dark:text-slate-300 disabled:opacity-50 transition-colors cursor-pointer"
+                    title="파괴 기록 새로고침"
                   >
-                    다시 시도
+                    <RefreshCw className={`w-3.5 h-3.5 ${publicRecordsLoading ? 'animate-spin' : ''}`} />
                   </button>
                 )}
+                <span className="text-slate-500 dark:text-slate-400 font-medium">내 계정</span>
+                <span className="text-slate-400 dark:text-slate-600">·</span>
+                <span
+                  className={`font-bold ${
+                    isAuthenticated
+                      ? 'text-orange-600 dark:text-orange-300'
+                      : 'text-slate-700 dark:text-slate-200'
+                  }`}
+                >
+                  {displayLabel}
+                </span>
               </div>
-            )}
-            {visibleRecords.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center text-center py-6 px-4">
-                <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">
-                  {publicRecordsLoading
-                    ? '파괴 기록을 불러오는 중입니다...'
-                    : recordFilter === 'mine'
-                      ? `아직 내 파괴 기록이 없습니다 (${displayLabel})`
-                      : '아직 등록된 파괴 기록이 없습니다'}
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  좌측 <span className="font-bold text-orange-500">start</span> 버튼을 눌러 도시를 파괴하면 나와 다른 플레이어의 기록이 이곳에 누적 표시됩니다.
-                </p>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {visibleRecords.map((item, idx) => {
-                  const ownerLabel = item.playerName || (item.isMine ? displayLabel : '플레이어');
-                  return (
+            </div>
+
+            <div className="flex-1 min-h-[220px] rounded-2xl bg-white border border-slate-200/90 dark:bg-[#0e1118] dark:border-white/10 p-3.5 sm:p-4 overflow-y-auto custom-scrollbar">
+              {publicRecordsError && (
+                <div className="mb-3 px-3 py-2 rounded-xl bg-red-500/10 border border-red-500/30 flex items-center justify-between gap-2 text-xs text-red-600 dark:text-red-300">
+                  <span>{publicRecordsError}</span>
+                  {onRefreshPublicRecords && (
                     <button
-                      key={item.recordId || `${item.cityId}-${idx}`}
                       type="button"
-                      onClick={() => onStartGame(item)}
-                      className={`text-left rounded-xl p-3 border transition-colors cursor-pointer ${
-                        item.isMine
-                          ? 'bg-orange-500/5 hover:bg-orange-500/10 border-orange-400/45 dark:bg-[#231d19] dark:hover:bg-[#2c231c] dark:border-orange-500/45'
-                          : 'bg-slate-50 hover:bg-slate-100 border-slate-200 hover:border-sky-400/60 dark:bg-[#1f2127] dark:hover:bg-[#262a33] dark:border-white/10 dark:hover:border-sky-500/60'
-                      }`}
+                      onClick={onRefreshPublicRecords}
+                      className="px-2 py-1 rounded bg-red-500 text-white font-bold cursor-pointer shrink-0"
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                            {item.cityName}
-                            {item.districtName ? ` · ${item.districtName}` : ''}
-                          </div>
-                          <div className="flex items-center gap-1.5 mt-1">
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold truncate max-w-[120px] ${
-                                item.isMine
-                                  ? 'bg-orange-500/20 text-orange-700 dark:text-orange-300'
-                                  : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                              }`}
-                            >
-                              {item.isMine ? `내 기록 · ${ownerLabel}` : ownerLabel}
-                            </span>
-                            <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                              {item.province}
-                            </span>
-                          </div>
-                        </div>
-                        <span className="font-mono-tabular text-sm font-extrabold text-orange-600 dark:text-orange-400 shrink-0">
-                          {item.destructionPercent.toFixed(1)}%
-                        </span>
-                      </div>
-
-                      <div className="mt-2 h-1.5 w-full rounded-sm bg-slate-200 dark:bg-black/40 overflow-hidden">
-                        <div
-                          className={`h-full ${item.isMine ? 'bg-orange-500' : 'bg-sky-500'}`}
-                          style={{ width: `${Math.min(100, Math.max(2, item.destructionPercent))}%` }}
-                        />
-                      </div>
-
-                      <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-mono-tabular">
-                        <span>
-                          붕괴 {item.destroyedBuildings} / {item.totalBuildings}동
-                        </span>
-                        <span>타격 {item.shotsFired}회</span>
-                      </div>
+                      다시 시도
                     </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </section>
+                  )}
+                </div>
+              )}
+              {visibleRecords.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center text-center py-6 px-4">
+                  <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">
+                    {publicRecordsLoading
+                      ? '파괴 기록을 불러오는 중입니다...'
+                      : recordFilter === 'mine'
+                        ? `아직 내 파괴 기록이 없습니다 (${displayLabel})`
+                        : '아직 등록된 파괴 기록이 없습니다'}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    좌측 <span className="font-bold text-orange-500">start</span> 버튼을 눌러 도시를 파괴하면 나와 다른 플레이어의 기록이 이곳에 누적 표시됩니다.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {visibleRecords.map((item, idx) => {
+                    const ownerLabel = item.playerName || (item.isMine ? displayLabel : '플레이어');
+                    return (
+                      <button
+                        key={item.recordId || `${item.cityId}-${idx}`}
+                        type="button"
+                        onClick={() => onStartGame(item)}
+                        className={`text-left rounded-xl p-3.5 border transition-colors cursor-pointer ${
+                          item.isMine
+                            ? 'bg-orange-500/[0.04] hover:bg-orange-500/[0.09] border-orange-400/40 dark:bg-[#181412] dark:hover:bg-[#221a15] dark:border-orange-500/40'
+                            : 'bg-slate-50 hover:bg-slate-100 border-slate-200 hover:border-sky-400/60 dark:bg-[#141822] dark:hover:bg-[#1b2130] dark:border-white/8 dark:hover:border-sky-400/50'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                              {item.cityName}
+                              {item.districtName ? ` · ${item.districtName}` : ''}
+                            </div>
+                            <div className="flex items-center gap-1.5 mt-0.5 text-[11px] truncate">
+                              <span
+                                className={`font-semibold truncate max-w-[130px] ${
+                                  item.isMine
+                                    ? 'text-orange-600 dark:text-orange-300'
+                                    : 'text-sky-600 dark:text-sky-300'
+                                }`}
+                              >
+                                {item.isMine ? `내 기록 · ${ownerLabel}` : ownerLabel}
+                              </span>
+                              <span className="text-slate-400 dark:text-slate-600">·</span>
+                              <span className="text-slate-500 dark:text-slate-400 truncate">
+                                {item.province}
+                              </span>
+                            </div>
+                          </div>
+                          <span className="font-mono-tabular text-sm font-extrabold text-orange-600 dark:text-orange-400 shrink-0">
+                            {item.destructionPercent.toFixed(1)}%
+                          </span>
+                        </div>
+
+                        <div className="mt-2.5 h-1.5 w-full rounded-sm bg-slate-200 dark:bg-black/50 overflow-hidden">
+                          <div
+                            className={`h-full ${item.isMine ? 'bg-orange-500' : 'bg-sky-500'}`}
+                            style={{ width: `${Math.min(100, Math.max(2, item.destructionPercent))}%` }}
+                          />
+                        </div>
+
+                        <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-mono-tabular">
+                          <span>
+                            붕괴 {item.destroyedBuildings} / {item.totalBuildings}동
+                          </span>
+                          <span>타격 {item.shotsFired}회</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
         </div>
       </div>
     </div>

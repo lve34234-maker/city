@@ -163,16 +163,8 @@ export function buildRealCityScene(
     cityGroup.add(parkMesh);
   }
 
-  // 3. Real Lakes, Rivers & Waterways (softened reflection glare)
-  const waterMat = trackMat(
-    new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color(isNight ? '#0a2138' : '#155e8a'),
-      roughness: 0.32,
-      metalness: 0.24,
-      clearcoat: 0.36,
-      clearcoatRoughness: 0.28,
-    })
-  );
+  // 3. Real Lakes, Rivers & Waterways (animated normal-mapped PBR water)
+  const waterMat = trackMat(mats.createWaterMaterial(isNight));
 
   for (const wp of geoData.waterPolygons) {
     if (wp.points.length < 3) continue;
@@ -341,9 +333,18 @@ export function buildRealCityScene(
   });
   cityGroup.add(mountainRange);
 
-  // 6. Real-Coordinate Hero Korean Landmarks (placed accurately if within loaded bounds)
+  // 6. Real-Coordinate Hero Korean & Global Landmarks (with preset fallback when viewing city center)
   const landmarkClearZones: Array<{ x: number; z: number; r: number }> = [];
-  geoData.matchedLandmarks.forEach((lm) => {
+  const landmarksToPlace = [...geoData.matchedLandmarks];
+  if (
+    landmarksToPlace.length === 0 &&
+    city.landmarks.length > 0 &&
+    Math.hypot(geoData.centerLat - city.lat, geoData.centerLng - city.lng) < 0.018
+  ) {
+    landmarksToPlace.push(...city.landmarks);
+  }
+
+  landmarksToPlace.forEach((lm) => {
     const { group, building } = buildKoreaLandmark(lm, mats, isNight, isSoftwareGl);
     cityGroup.add(group);
     buildings.push(building);
@@ -351,7 +352,22 @@ export function buildRealCityScene(
       geometries.push(seg.mesh.geometry);
       segments.push(seg);
     });
-    const r = lm.type.includes('bridge') ? 14 : lm.type === 'lotte_tower' ? 9 : 7.5;
+    const r =
+      lm.type.includes('bridge') ||
+      lm.type === 'golden_gate' ||
+      lm.type === 'harbour_bridge' ||
+      lm.type === 'tower_bridge'
+        ? 14
+        : lm.type === 'marina_bay_sands' ||
+            lm.type === 'colosseum' ||
+            lm.type === 'bulguksa' ||
+            lm.type === 'suwon_hwaseong' ||
+            lm.type === 'st_peters_basilica' ||
+            lm.type === 'sydney_opera'
+          ? 12
+          : lm.type === 'lotte_tower' || lm.type === 'burj_khalifa'
+            ? 9.5
+            : 8.0;
     landmarkClearZones.push({ x: lm.position[0], z: lm.position[1], r });
   });
 
@@ -365,6 +381,15 @@ export function buildRealCityScene(
   // 7. Real-World Extruded Polygon Buildings (Stacked Story-by-Story for Localized Destruction)
   const glassMat = isNight ? mats.glassTowerNight : mats.glassTowerDay;
   const unitCylGeo = trackGeo(new THREE.CylinderGeometry(0.5, 0.5, 1, 10));
+  const unitBoxGeo = trackGeo(new THREE.BoxGeometry(1, 1, 1));
+  const hospitalCrossMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xef4444,
+      emissive: 0xdc2626,
+      emissiveIntensity: 0.65,
+      roughness: 0.3,
+    })
+  );
   const colorMatCache = new Map<number, THREE.MeshStandardMaterial>();
   const getTintedFacadeMat = (hex: number): THREE.MeshStandardMaterial => {
     const existing = colorMatCache.get(hex);
@@ -436,6 +461,38 @@ export function buildRealCityScene(
       mainMat = mats.stoneFortress;
       podiumMat = mats.stoneFortress;
       debrisColor = 0x9ca3af;
+    } else if (b.style === 'school') {
+      mainMat = mats.terracottaBrick;
+      podiumMat = mats.stoneFortress;
+      debrisColor = 0xa44d3a;
+    } else if (b.style === 'hospital') {
+      mainMat = mats.whiteFacadeMat;
+      podiumMat = mats.commercialStone;
+      debrisColor = 0xe2e8f0;
+    } else if (b.style === 'church') {
+      mainMat = b.baseColorHex ? getTintedFacadeMat(b.baseColorHex) : mats.terracottaBrick;
+      podiumMat = mats.stoneFortress;
+      debrisColor = 0x9f4a3c;
+    } else if (b.style === 'temple') {
+      mainMat = isKoreaLoc ? mats.brickCathedral : mats.hanokWall;
+      podiumMat = mats.stoneFortress;
+      debrisColor = 0xb91c1c;
+    } else if (b.style === 'mall') {
+      mainMat = glassMat;
+      podiumMat = mats.commercialStone;
+      debrisColor = 0x38bdf8;
+    } else if (b.style === 'stadium') {
+      mainMat = mats.whiteFacadeMat;
+      podiumMat = mats.stoneFortress;
+      debrisColor = 0xcbd5e1;
+    } else if (b.style === 'civic') {
+      mainMat = mats.whiteFacadeMat;
+      podiumMat = mats.stoneFortress;
+      debrisColor = 0xd6d3d1;
+    } else if (b.style === 'hotel') {
+      mainMat = mats.goldGlassTower;
+      podiumMat = mats.commercialStone;
+      debrisColor = 0xfbbf24;
     } else if (b.style === 'glass') {
       mainMat = glassMat;
       podiumMat = mats.commercialStone;
@@ -503,9 +560,55 @@ export function buildRealCityScene(
       });
     }
 
-    // Add pitched giwa roof on Hanoks & Korean castles (ONLY inside Korea), spires on foreign castles, or beacons on skyscrapers
-    if (b.style === 'hanok' || (b.style === 'korean_castle' && isKoreaLoc)) {
-      const roofH = b.style === 'korean_castle' ? 1.15 : 0.72;
+    const pushRoofAddon = (
+      addonSuffix: string,
+      geo: THREE.BufferGeometry,
+      mat: THREE.Material,
+      x: number,
+      y: number,
+      z: number,
+      sx: number,
+      sy: number,
+      sz: number,
+      hpVal: number,
+      col: number,
+      ry = rotY
+    ) => {
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(x, y, z);
+      m.scale.set(sx, sy, sz);
+      m.rotation.y = ry;
+      m.castShadow = !isSoftwareGl;
+      m.receiveShadow = true;
+      cityGroup.add(m);
+      bSegs.push({
+        id: `${bId}_${addonSuffix}`,
+        buildingId: bId,
+        floorIndex: stories,
+        mesh: m,
+        worldPos: new THREE.Vector3(x, y, z),
+        halfExtents: new THREE.Vector3(sx * 0.5, sy * 0.5, sz * 0.5),
+        hp: hpVal,
+        maxHp: hpVal,
+        destroyed: false,
+        debrisColor: col,
+        materialCloned: false,
+        tiltAxis: new THREE.Vector3(rand() - 0.5, 0, rand() - 0.5).normalize(),
+        basePosition: new THREE.Vector3(x, y, z),
+        baseRotation: new THREE.Euler(0, ry, 0),
+        falling: false,
+        fallVelY: 0,
+        targetY: y,
+        fallTiltSpeed: (rand() - 0.5) * 1.1,
+        fallDirX: (rand() - 0.5) * 1.5,
+        fallDirZ: (rand() - 0.5) * 1.5,
+        smokeTimer: 0.25,
+      });
+    };
+
+    // Add distinct superstructures per real-world building style!
+    if (b.style === 'hanok' || b.style === 'temple' || (b.style === 'korean_castle' && isKoreaLoc)) {
+      const roofH = b.style === 'korean_castle' ? 1.15 : b.style === 'temple' ? 1.0 : 0.72;
       const roofGeo = trackGeo(
         new THREE.ExtrudeGeometry(shape, {
           depth: roofH,
@@ -552,6 +655,10 @@ export function buildRealCityScene(
         fallDirZ: (rand() - 0.5) * 1.6,
         smokeTimer: rand() * 0.4,
       });
+
+      if (b.style === 'temple') {
+        pushRoofAddon('finial', unitCylGeo, mats.goldOrnament, b.cx, b.minY + b.height + roofH + 0.55, b.cz, 0.35, 1.1, 0.35, 24, 0xfbbf24);
+      }
 
       if (b.style === 'korean_castle') {
         // Crenellated granite castle battlements + corner watchtower finials
@@ -600,7 +707,7 @@ export function buildRealCityScene(
         });
       }
     } else if (b.style === 'foreign_castle') {
-      // Non-Korean stone turrets on corners (NEVER Korean giwa/dancheong outside Korea)
+      // Non-Korean stone turrets on corners
       const cornerR = Math.max(1.2, b.radius * 0.72);
       const turretGeo = trackGeo(new THREE.CylinderGeometry(0.65, 0.72, b.height + 1.4, 10));
       const coneGeo = trackGeo(new THREE.ConeGeometry(0.8, 1.3, 10));
@@ -612,7 +719,7 @@ export function buildRealCityScene(
         tMesh.position.set(tx, b.minY + (b.height + 1.4) * 0.5, tz);
         cityGroup.add(tMesh);
 
-        const cMesh = new THREE.Mesh(coneGeo, mats.hanokRoof);
+        const cMesh = new THREE.Mesh(coneGeo, mats.roofSlate);
         cMesh.position.set(tx, b.minY + b.height + 2.0, tz);
         cityGroup.add(cMesh);
 
@@ -640,36 +747,64 @@ export function buildRealCityScene(
           smokeTimer: 0.2,
         });
       });
+    } else if (b.style === 'hospital') {
+      // Rooftop helipad pad + illuminated red medical cross emblem
+      const topY = b.minY + b.height;
+      const padR = Math.min(2.0, Math.max(0.95, b.radius * 0.52));
+      pushRoofAddon('helipad', unitCylGeo, mats.bridgeDeck, b.cx, topY + 0.14, b.cz, padR * 2, 0.28, padR * 2, 32, 0x475569);
+      pushRoofAddon('cross1', unitBoxGeo, hospitalCrossMat, b.cx, topY + 0.34, b.cz, padR * 1.15, 0.16, padR * 0.38, 18, 0xef4444);
+      pushRoofAddon('cross2', unitBoxGeo, hospitalCrossMat, b.cx, topY + 0.34, b.cz, padR * 0.38, 0.16, padR * 1.15, 18, 0xef4444);
+    } else if (b.style === 'church') {
+      // Gothic steeple bell tower + slate spire + gold cross finial
+      const topY = b.minY + b.height;
+      const coneGeo = trackGeo(new THREE.ConeGeometry(0.55, 1.0, 4));
+      pushRoofAddon('steeple', unitBoxGeo, mats.terracottaBrick, b.cx, topY + 0.9, b.cz, 0.95, 1.8, 0.95, 36, 0xa44d3a);
+      pushRoofAddon('spire', coneGeo, mats.roofSlate, b.cx, topY + 2.55, b.cz, 1.15, 1.5, 1.15, 24, 0x3b4252, rotY + Math.PI / 4);
+      pushRoofAddon('cross_v', unitBoxGeo, mats.goldOrnament, b.cx, topY + 3.65, b.cz, 0.12, 0.75, 0.12, 12, 0xfbbf24);
+    } else if (b.style === 'school') {
+      // Clock/flag penthouse + rooftop sports fence trim
+      const topY = b.minY + b.height;
+      pushRoofAddon('clock', unitBoxGeo, mats.whiteFacadeMat, b.cx, topY + 0.45, b.cz, 1.2, 0.9, 1.2, 32, 0xe2e8f0);
+      pushRoofAddon('flag', unitCylGeo, mats.steelTruss, b.cx, topY + 1.65, b.cz, 0.14, 1.5, 0.14, 14, 0x94a3b8);
+    } else if (b.style === 'civic') {
+      // Classical verdigris copper dome on top
+      const topY = b.minY + b.height;
+      const domeGeo = trackGeo(new THREE.SphereGeometry(0.5, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.5));
+      const domeR = Math.min(2.2, Math.max(0.95, b.radius * 0.5));
+      pushRoofAddon('drum', unitCylGeo, mats.whiteFacadeMat, b.cx, topY + 0.35, b.cz, domeR * 1.9, 0.7, domeR * 1.9, 34, 0xe2e8f0);
+      pushRoofAddon('dome', domeGeo, mats.copperVerdigris, b.cx, topY + 0.7, b.cz, domeR * 1.85, domeR * 1.4, domeR * 1.85, 28, 0x4a9d86);
+    } else if (b.style === 'mall') {
+      // Illuminated skylight atrium + neon rooftop fascia ring
+      const topY = b.minY + b.height;
+      const skylightW = Math.min(3.0, Math.max(1.2, b.radius * 0.72));
+      pushRoofAddon('skylight', unitBoxGeo, glassMat, b.cx, topY + 0.4, b.cz, skylightW, 0.8, skylightW * 0.85, 30, 0x38bdf8);
+      pushRoofAddon('sign', unitBoxGeo, mats.neonSignMat, b.cx, topY + 0.88, b.cz, skylightW * 0.85, 0.24, 0.24, 18, 0x0ea5e9);
+    } else if (b.style === 'stadium') {
+      // Stadium bowl turf floor + corner floodlight masts
+      pushRoofAddon('turf', unitCylGeo, mats.stadiumTurf, b.cx, b.minY + 0.2, b.cz, b.radius * 1.25, 0.25, b.radius * 1.25, 60, 0x1f7a3e);
+      const floodR = Math.max(1.8, b.radius * 0.78);
+      [0.25, 0.75, 1.25, 1.75].forEach((mult, fi) => {
+        const ang = Math.PI * mult;
+        pushRoofAddon(`flood_${fi}`, unitCylGeo, mats.steelTruss, b.cx + Math.cos(ang) * floodR, b.minY + b.height + 1.2, b.cz + Math.sin(ang) * floodR, 0.24, 2.4, 0.24, 22, 0xe2e8f0);
+      });
+    } else if (b.style === 'industrial') {
+      // Industrial rooftop smokestacks / cylindrical vents
+      const topY = b.minY + b.height;
+      pushRoofAddon('stack1', unitCylGeo, mats.craneAccent, b.cx - 0.35, topY + 0.85, b.cz, 0.36, 1.7, 0.36, 26, 0xf97316);
+      pushRoofAddon('stack2', unitCylGeo, mats.industrialTank, b.cx + 0.45, topY + 0.55, b.cz + 0.25, 0.48, 1.1, 0.48, 26, 0xcbd5e1);
+    } else if (b.style === 'house') {
+      // Pitched slate roof cap + brick chimney
+      const topY = b.minY + b.height;
+      const capGeo = trackGeo(new THREE.ConeGeometry(0.7, 1.0, 4));
+      const rSpan = Math.min(2.6, Math.max(1.0, b.radius * 1.18));
+      pushRoofAddon('gable', capGeo, mats.roofSlate, b.cx, topY + 0.38, b.cz, rSpan, 0.78, rSpan * 0.9, 24, 0x3b4252, rotY + Math.PI / 4);
+    } else if (b.style === 'apartment') {
+      // Rooftop elevator penthouse + water tank
+      const topY = b.minY + b.height;
+      pushRoofAddon('elev', unitBoxGeo, mats.stoneFortress, b.cx, topY + 0.4, b.cz, Math.min(1.6, b.radius * 0.55), 0.8, Math.min(1.2, b.radius * 0.42), 26, 0x94a3b8);
     } else if (b.height > 12) {
       const cy = b.minY + b.height + 0.9;
-      const beacon = new THREE.Mesh(unitCylGeo, mats.beaconRed);
-      beacon.position.set(b.cx, cy, b.cz);
-      beacon.scale.set(0.24, 1.8, 0.24);
-      cityGroup.add(beacon);
-
-      bSegs.push({
-        id: `${bId}_beacon`,
-        buildingId: bId,
-        floorIndex: stories,
-        mesh: beacon,
-        worldPos: new THREE.Vector3(b.cx, cy, b.cz),
-        halfExtents: new THREE.Vector3(0.15, 0.9, 0.15),
-        hp: 18,
-        maxHp: 18,
-        destroyed: false,
-        debrisColor: 0xef4444,
-        materialCloned: false,
-        tiltAxis: new THREE.Vector3(0.6, 0, 0.8),
-        basePosition: new THREE.Vector3(b.cx, cy, b.cz),
-        baseRotation: new THREE.Euler(0, 0, 0),
-        falling: false,
-        fallVelY: 0,
-        targetY: cy,
-        fallTiltSpeed: (rand() - 0.5) * 1.2,
-        fallDirX: (rand() - 0.5) * 1.4,
-        fallDirZ: (rand() - 0.5) * 1.4,
-        smokeTimer: 0.2,
-      });
+      pushRoofAddon('beacon', unitCylGeo, mats.beaconRed, b.cx, cy, b.cz, 0.24, 1.8, 0.24, 18, 0xef4444);
     }
 
     buildings.push({

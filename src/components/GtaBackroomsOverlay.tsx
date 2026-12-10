@@ -78,7 +78,7 @@ export const GtaBackroomsOverlay: React.FC<GtaBackroomsOverlayProps> = ({
   const [sprintLocked, setSprintLocked] = useState(false);
   const [fpsDrawerOpen, setFpsDrawerOpen] = useState(false);
   const viewport = useViewportLayout();
-  const compactFps = viewport.width < 880 || viewport.height < 580;
+  const compactFps = viewport.width < 1160 || viewport.height < 580;
 
   const stopRapidFire = () => {
     if (fireTimerRef.current !== null) {
@@ -317,7 +317,11 @@ export const GtaBackroomsOverlay: React.FC<GtaBackroomsOverlayProps> = ({
       <div className="fixed top-3 sm:top-4 left-3 sm:left-4 right-3 sm:right-4 z-30 flex flex-wrap items-start justify-between gap-2 pointer-events-none">
         {playMode === 'fps' ? (
           <>
-            <div className="pointer-events-auto bg-[#0b1221]/92 border border-white/15 rounded-xl px-3 sm:px-3.5 py-2 sm:py-2.5 shadow-xl flex items-center gap-2.5 sm:gap-3 max-w-[calc(100vw-130px)]">
+            <div
+              className={`pointer-events-auto bg-[#0b1221]/92 border border-white/15 rounded-xl px-3 sm:px-3.5 py-2 sm:py-2.5 shadow-xl flex items-center gap-2.5 sm:gap-3 ${
+                compactFps ? 'max-w-[calc(100vw-130px)]' : 'max-w-[calc(100vw-215px)]'
+              }`}
+            >
               <div className="min-w-0">
                 <div className="flex items-center gap-2 whitespace-nowrap">
                   <span className="text-xs font-bold text-amber-300 tracking-tight">

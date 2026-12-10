@@ -27,14 +27,17 @@ export const KOREA_CITIES: KoreaCitySpec[] = [
       { type: 'lotte_tower', name: '롯데월드타워', position: [36, -15], scale: 1.05 },
       { type: 'namsan_tower', name: '남산서울타워', position: [-14, -15], scale: 1.0 },
       { type: 'gyeongbokgung', name: '경복궁 근정전', position: [-36, 15], scale: 1.0 },
+      { type: 'sungnyemun', name: '숭례문 (남대문)', position: [-16, 16], scale: 1.0 },
+      { type: '63_building', name: '63스퀘어 (63빌딩)', position: [-40, -34], scale: 1.0 },
+      { type: 'ddp_seoul', name: '동대문디자인플라자(DDP)', position: [34, 16], scale: 1.0 },
       { type: 'han_bridge', name: '한강대교', position: [0, 0], rotationY: Math.PI / 2, scale: 1.0 },
     ],
     districts: [
       { name: '종로구', lat: 37.573, lng: 126.9794, hanokRatio: 0.25, maxHeightBoost: -3 },
       { name: '중구', lat: 37.5641, lng: 126.9979, densityBoost: 0.05 },
-      { name: '강남구', lat: 37.5172, lng: 127.0473, maxHeightBoost: 6, densityBoost: 0.05 },
-      { name: '송파구', lat: 37.5145, lng: 127.1059, maxHeightBoost: 5 },
-      { name: '영등포구(여의도)', lat: 37.5264, lng: 126.9328, maxHeightBoost: 4, terrainOverride: 'river' },
+      { name: '강남구 (코엑스)', lat: 37.5111, lng: 127.0613, maxHeightBoost: 6, densityBoost: 0.05 },
+      { name: '송파구 (잠실)', lat: 37.5125, lng: 127.1025, maxHeightBoost: 5 },
+      { name: '영등포구(여의도)', lat: 37.5196, lng: 126.9403, maxHeightBoost: 4, terrainOverride: 'river' },
       { name: '마포구', lat: 37.5663, lng: 126.9019 },
     ],
   },
@@ -135,8 +138,9 @@ export const KOREA_CITIES: KoreaCitySpec[] = [
     districts: [
       { name: '중구(동성로)', lat: 35.8693, lng: 128.6062 },
       { name: '수성구', lat: 35.8582, lng: 128.6306, maxHeightBoost: 3 },
-      { name: '달서구', lat: 35.8299, lng: 128.5327 },
-      { name: '동구(혁신도시)', lat: 35.8866, lng: 128.6356 },
+      { name: '달서구(83타워)', lat: 35.8533, lng: 128.5666 },
+      { name: '경주 첨성대·대릉원', lat: 35.8347, lng: 129.219, hanokRatio: 0.45 },
+      { name: '경주 불국사', lat: 35.79, lng: 129.3321, hanokRatio: 0.45 },
     ],
   },
   {
@@ -417,8 +421,11 @@ export const WORLD_CITIES: KoreaCitySpec[] = [
     accentColor: '#f43f5e',
     groundTint: '#242934',
     estimatedValueTrillionKRW: 720.0,
-    description: '시부야 스크램블 교차로, 신주쿠 초고층 빌딩군과 도쿄 타워가 밀집한 일본의 수도',
-    landmarks: [],
+    description: '시부야 스크램블 교차로, 신주쿠 초고층 빌딩군과 도쿄 타워, 스카이트리가 밀집한 일본의 수도',
+    landmarks: [
+      { type: 'tokyo_tower', name: '도쿄 타워', position: [-14, 14], scale: 1.05 },
+      { type: 'tokyo_skytree', name: '도쿄 스카이트리', position: [36, -16], scale: 1.05 },
+    ],
     districts: [
       { name: '시부야 스크램블', lat: 35.6595, lng: 139.7004 },
       { name: '신주쿠 도청·가부키초', lat: 35.6896, lng: 139.6917 },
@@ -447,8 +454,10 @@ export const WORLD_CITIES: KoreaCitySpec[] = [
     accentColor: '#fb7185',
     groundTint: '#262b35',
     estimatedValueTrillionKRW: 340.0,
-    description: '도톤보리 운하와 난바 번화가, 우메다 스카이빌딩이 어우러진 간사이 경제 중심지',
-    landmarks: [],
+    description: '도톤보리 운하와 난바 번화가, 오사카성 천수각과 우메다 스카이빌딩이 어우러진 간사이 경제 중심지',
+    landmarks: [
+      { type: 'osaka_castle', name: '오사카성 천수각', position: [14, -14], scale: 1.05 },
+    ],
     districts: [
       { name: '도톤보리 · 난바', lat: 34.6687, lng: 135.5013 },
       { name: '우메다 · 오사카역', lat: 34.7025, lng: 135.4959 },
@@ -476,7 +485,9 @@ export const WORLD_CITIES: KoreaCitySpec[] = [
     groundTint: '#242d2f',
     estimatedValueTrillionKRW: 260.0,
     description: '타이베이 101 마천루와 신이 상업지구, 시먼딩 야시장 거리가 펼쳐진 대만의 수도',
-    landmarks: [],
+    landmarks: [
+      { type: 'taipei_101', name: '타이베이 101', position: [14, -14], scale: 1.05 },
+    ],
     districts: [
       { name: '타이베이 101 · 신이구', lat: 25.0339, lng: 121.5645 },
       { name: '시먼딩 · 타이베이역', lat: 25.0422, lng: 121.5081 },
@@ -504,7 +515,9 @@ export const WORLD_CITIES: KoreaCitySpec[] = [
     groundTint: '#222c34',
     estimatedValueTrillionKRW: 410.0,
     description: '마리나 베이 샌즈와 가든스 바이 더 베이, 금융 중심지 마천루가 해안가를 수놓는 도시국가',
-    landmarks: [],
+    landmarks: [
+      { type: 'marina_bay_sands', name: '마리나 베이 샌즈', position: [12, 16], scale: 1.05 },
+    ],
     districts: [
       { name: '마리나 베이 샌즈', lat: 1.2834, lng: 103.8607 },
       { name: '라플스 플레이스 금융가', lat: 1.284, lng: 103.8515 },
@@ -532,7 +545,9 @@ export const WORLD_CITIES: KoreaCitySpec[] = [
     groundTint: '#2a2b28',
     estimatedValueTrillionKRW: 220.0,
     description: '짜오프라야 강과 시암 스퀘어, 픽셀 타워 킹파워 마하나콘이 어우러진 동남아 대도시',
-    landmarks: [],
+    landmarks: [
+      { type: 'mahanakhon', name: '킹파워 마하나콘', position: [-14, 14], scale: 1.05 },
+    ],
     districts: [
       { name: '시암 · 센트럴월드', lat: 13.7465, lng: 100.5347 },
       { name: '킹파워 마하나콘 · 실롬', lat: 13.7235, lng: 100.5284 },
@@ -559,8 +574,12 @@ export const WORLD_CITIES: KoreaCitySpec[] = [
     accentColor: '#facc15',
     groundTint: '#232832',
     estimatedValueTrillionKRW: 1250.0,
-    description: '타임스퀘어와 엠파이어 스테이트 빌딩, 허드슨강과 격자형 마천루 숲이 펼쳐진 세계 경제 중심지',
-    landmarks: [],
+    description: '타임스퀘어와 엠파이어 스테이트 빌딩, 자유의 여신상과 마천루 숲이 펼쳐진 세계 경제 중심지',
+    landmarks: [
+      { type: 'empire_state', name: '엠파이어 스테이트 빌딩', position: [14, -14], scale: 1.05 },
+      { type: 'one_world_trade', name: '원 월드 트레이드 센터', position: [-14, 14], scale: 1.05 },
+      { type: 'statue_of_liberty', name: '자유의 여신상', position: [-38, 16], scale: 1.05 },
+    ],
     districts: [
       { name: '타임스퀘어 · 미드타운', lat: 40.758, lng: -73.9855 },
       { name: '엠파이어 스테이트 빌딩', lat: 40.7484, lng: -73.9857 },
@@ -589,8 +608,11 @@ export const WORLD_CITIES: KoreaCitySpec[] = [
     accentColor: '#fb923c',
     groundTint: '#262b33',
     estimatedValueTrillionKRW: 540.0,
-    description: '트랜스아메리카 피라미드와 세일즈포스 타워가 베이 브리지를 마주한 미국 서부 항구 도시',
-    landmarks: [],
+    description: '트랜스아메리카 피라미드와 금문교가 베이 브리지를 마주한 미국 서부 항구 도시',
+    landmarks: [
+      { type: 'transamerica_pyramid', name: '트랜스아메리카 피라미드', position: [-14, -14], scale: 1.05 },
+      { type: 'golden_gate', name: '금문교 (Golden Gate)', position: [36, 12], rotationY: Math.PI / 2, scale: 1.0 },
+    ],
     districts: [
       { name: '다운타운 · 세일즈포스', lat: 37.7897, lng: -122.4014 },
       { name: '피셔맨즈 워프', lat: 37.808, lng: -122.4177 },
@@ -616,8 +638,12 @@ export const WORLD_CITIES: KoreaCitySpec[] = [
     accentColor: '#60a5fa',
     groundTint: '#252a30',
     estimatedValueTrillionKRW: 680.0,
-    description: '템스강 변의 빅벤·국회의사당, 더 샤드와 시티 오브 런던 마천루가 공존하는 영국의 수도',
-    landmarks: [],
+    description: '템스강 변의 빅벤·국회의사당, 더 샤드와 타워 브리지가 공존하는 영국의 수도',
+    landmarks: [
+      { type: 'big_ben', name: '빅벤 (엘리자베스 타워)', position: [-16, -14], scale: 1.05 },
+      { type: 'the_shard', name: '더 샤드 (The Shard)', position: [16, 14], scale: 1.05 },
+      { type: 'tower_bridge', name: '런던 타워 브리지', position: [0, 0], scale: 1.0 },
+    ],
     districts: [
       { name: '빅벤 · 웨스트민스터', lat: 51.5007, lng: -0.1246 },
       { name: '더 샤드 · 타워브리지', lat: 51.5045, lng: -0.0865 },
@@ -644,8 +670,12 @@ export const WORLD_CITIES: KoreaCitySpec[] = [
     accentColor: '#a78bfa',
     groundTint: '#2b2928',
     estimatedValueTrillionKRW: 640.0,
-    description: '센강과 에펠탑, 방사형 오스만 석조 건물과 개선문이 우아하게 펼쳐진 예술의 도시',
-    landmarks: [],
+    description: '센강과 에펠탑, 루브르 유리 피라미드와 개선문이 우아하게 펼쳐진 예술의 도시',
+    landmarks: [
+      { type: 'eiffel_tower', name: '에펠탑 (Eiffel Tower)', position: [-14, 14], scale: 1.08 },
+      { type: 'arc_de_triomphe', name: '파리 개선문', position: [-36, -14], scale: 1.05 },
+      { type: 'louvre_pyramid', name: '루브르 유리 피라미드', position: [14, -14], scale: 1.05 },
+    ],
     districts: [
       { name: '에펠탑 · 트로카데로', lat: 48.8584, lng: 2.2945 },
       { name: '개선문 · 샹젤리제', lat: 48.8738, lng: 2.295 },
@@ -674,7 +704,10 @@ export const WORLD_CITIES: KoreaCitySpec[] = [
     groundTint: '#302b25',
     estimatedValueTrillionKRW: 310.0,
     description: '고대 콜로세움과 포로 로마노, 바티칸 성 베드로 대성당이 자리한 영원의 도시',
-    landmarks: [],
+    landmarks: [
+      { type: 'colosseum', name: '로마 콜로세움', position: [14, 14], scale: 1.08 },
+      { type: 'st_peters_basilica', name: '바티칸 성 베드로 대성당', position: [-16, -14], scale: 1.05 },
+    ],
     districts: [
       { name: '콜로세움 · 포로 로마노', lat: 41.8902, lng: 12.4922 },
       { name: '바티칸 시국', lat: 41.9022, lng: 12.4539 },
@@ -702,7 +735,9 @@ export const WORLD_CITIES: KoreaCitySpec[] = [
     groundTint: '#332f28',
     estimatedValueTrillionKRW: 520.0,
     description: '세계 최고층 부르즈 칼리파와 두바이 몰 분수, 초고층 마천루가 사막 해안에 솟은 미래 도시',
-    landmarks: [],
+    landmarks: [
+      { type: 'burj_khalifa', name: '부르즈 칼리파', position: [12, -14], scale: 1.08 },
+    ],
     districts: [
       { name: '부르즈 칼리파 · 다운타운', lat: 25.1972, lng: 55.2744 },
       { name: '두바이 마리나', lat: 25.0772, lng: 55.1376 },
@@ -730,7 +765,10 @@ export const WORLD_CITIES: KoreaCitySpec[] = [
     groundTint: '#252e32',
     estimatedValueTrillionKRW: 390.0,
     description: '시드니 오페라하우스와 하버 브리지, 서큘러 키의 푸른 항만이 펼쳐진 남반구 관문 도시',
-    landmarks: [],
+    landmarks: [
+      { type: 'sydney_opera', name: '시드니 오페라하우스', position: [34, 14], scale: 1.08 },
+      { type: 'harbour_bridge', name: '시드니 하버 브리지', position: [34, -14], rotationY: Math.PI / 2, scale: 1.0 },
+    ],
     districts: [
       { name: '오페라하우스 · 서큘러 키', lat: -33.8587, lng: 151.214 },
       { name: '시드니 타워 · CBD', lat: -33.8705, lng: 151.2088 },

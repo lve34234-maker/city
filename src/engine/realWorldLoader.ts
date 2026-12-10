@@ -1,6 +1,7 @@
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
 import { PMTiles } from 'pmtiles';
+import { findLandmarksNearLatLng } from '../data/worldLandmarks';
 import { CityLandmarkSpec } from '../types/city';
 
 export const REAL_WORLD_RADIUS_LAT = 0.0038; // ~422m north/south (~845m total span)
@@ -16,7 +17,15 @@ export type RealBuildingStyle =
   | 'korean_castle'
   | 'foreign_castle'
   | 'industrial'
-  | 'house';
+  | 'house'
+  | 'school'
+  | 'hospital'
+  | 'church'
+  | 'temple'
+  | 'mall'
+  | 'stadium'
+  | 'civic'
+  | 'hotel';
 
 export function isInsideKoreaLatLng(lat: number, lng: number): boolean {
   return lat >= 33.0 && lat <= 38.9 && lng >= 124.5 && lng <= 131.9;
@@ -458,10 +467,62 @@ function classifyBuildingStyle(
   minH: number,
   randVal: number,
   buildingName: string | undefined,
-  insideKorea: boolean
+  insideKorea: boolean,
+  amenityOrExtraTag = ''
 ): RealBuildingStyle {
   const nameStr = buildingName || '';
+  const tagCombo = `${subtype} ${cls} ${amenityOrExtraTag}`.toLowerCase();
   const isModernWord = /아파트|빌딩|오피스텔|타워|마트|백화점|병원|학교|호텔|센터|tower|mall|apt|hotel/i.test(nameStr);
+
+  if (
+    /stadium|grandstand|arena/.test(tagCombo) ||
+    /경기장|스타디움|야구장|축구장|체육관|아레나|돔구장|stadium|arena/i.test(nameStr)
+  ) {
+    return 'stadium';
+  }
+  if (
+    /hospital|clinic/.test(tagCombo) ||
+    /병원|의료원|보건소|의원|hospital|medical|clinic/i.test(nameStr)
+  ) {
+    return 'hospital';
+  }
+  if (
+    /church|cathedral|chapel|basilica/.test(tagCombo) ||
+    /성당|교회|성공회|church|cathedral|chapel|basilica/i.test(nameStr)
+  ) {
+    return 'church';
+  }
+  if (
+    /temple|shrine|pagoda|mosque/.test(tagCombo) ||
+    /사찰|대웅전|신사|절$|불국사|조계사|봉은사|temple|shrine|pagoda/i.test(nameStr)
+  ) {
+    return 'temple';
+  }
+  if (
+    /school|university|college|kindergarten|education/.test(tagCombo) ||
+    /학교|유치원|대학교|캠퍼스|학원|school|university|college|academy/i.test(nameStr)
+  ) {
+    return 'school';
+  }
+  if (
+    /retail|supermarket|department_store|mall/.test(tagCombo) ||
+    /백화점|이마트|롯데마트|홈플러스|스타필드|아울렛|쇼핑몰|마트|mall|plaza|store/i.test(nameStr)
+  ) {
+    return 'mall';
+  }
+  if (
+    /hotel/.test(tagCombo) ||
+    /호텔|리조트|파크하얏트|신라|롯데호텔|hotel|resort/i.test(nameStr)
+  ) {
+    return 'hotel';
+  }
+  if (
+    /civic|government|public|museum|library|townhall|train_station|transportation|courthouse/.test(tagCombo) ||
+    /시청|구청|도청|경찰서|소방서|우체국|박물관|미술관|도서관|박람회|문화회관|국회|역$|station|museum|library|city hall|parliament/i.test(nameStr)
+  ) {
+    return 'civic';
+  }
+
   const isKoreaCastleName =
     !isModernWord &&
     /성곽|산성|읍성|행궁|문루|숭례문|흥인지문|팔달문|장안문|창룡문|화서문|광화문|동대문|남대문|진주성|공산성|상당산성|남한산성|북한산성|독산성|행주산성|해미읍성|고창읍성|낙안읍성|수원화성/i.test(
@@ -482,7 +543,7 @@ function classifyBuildingStyle(
   if (hanokHint && totalH < 8.8 && areaMetersSq < 320 && minH === 0) {
     return 'hanok';
   }
-  if (subtype === 'industrial' || cls === 'warehouse' || cls === 'factory') {
+  if (subtype === 'industrial' || cls === 'warehouse' || cls === 'factory' || cls === 'industrial') {
     return 'industrial';
   }
   if (totalH >= 32 || (levels >= 10 && !colourHex)) {
@@ -491,6 +552,7 @@ function classifyBuildingStyle(
   if (
     subtype === 'residential' ||
     cls === 'apartments' ||
+    /아파트|자이|래미안|힐스테이트|푸르지오|e편한|단지/i.test(nameStr) ||
     (areaMetersSq >= 550 && totalH >= 15 && !colourHex)
   ) {
     return totalH >= 15 ? 'apartment' : 'house';
@@ -982,6 +1044,7 @@ async function loadFromOvertureAndOpenFreeMap(
 
   // Return ALL real buildings inside the selected area (zero artificial count cap)
   buildings.sort((a, b) => a.cx * a.cx + a.cz * a.cz - (b.cx * b.cx + b.cz * b.cz));
+  const matchedLandmarks = findLandmarksNearLatLng(centerLat, centerLng, REAL_WORLD_SCALE);
 
   return {
     centerLat,
@@ -992,7 +1055,7 @@ async function loadFromOvertureAndOpenFreeMap(
     waterways,
     parks,
     treePoints,
-    matchedLandmarks: [],
+    matchedLandmarks,
     source: overtureTiles.length > 0 ? 'overture+ofm' : 'openfreemap',
   };
 }
@@ -1074,6 +1137,7 @@ function parseOsmElementsFallback(
       const minHm = parseFloat((el.tags.min_height || '').replace(/[^0-9.]/g, '')) || 0;
       const bName = el.tags['name:ko'] || el.tags.name;
       const clsTag = el.tags.historic || el.tags.building || '';
+      const extraTag = `${el.tags.amenity || ''} ${el.tags.shop || ''} ${el.tags.leisure || ''} ${el.tags.tourism || ''} ${el.tags.religion || ''}`;
       const style = classifyBuildingStyle(
         hm,
         levels,
@@ -1085,7 +1149,8 @@ function parseOsmElementsFallback(
         minHm,
         0.5,
         bName,
-        isInsideKoreaLatLng(centerLat, centerLng)
+        isInsideKoreaLatLng(centerLat, centerLng),
+        extraTag
       );
 
       const localPts: Array<[number, number]> = ccw.map(([x, z]) => [x - cx, z - cz]);
@@ -1129,7 +1194,7 @@ function parseOsmElementsFallback(
     waterways,
     parks,
     treePoints,
-    matchedLandmarks: [],
+    matchedLandmarks: findLandmarksNearLatLng(centerLat, centerLng, REAL_WORLD_SCALE),
     source: 'osm',
   };
 }
