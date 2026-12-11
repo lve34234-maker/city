@@ -1596,6 +1596,164 @@ class SoundEngine {
     src.start(now);
     src.stop(now + duration + 0.05);
   }
+
+  public playWeatherThunder(intensity = 0.75) {
+    if (this.muted || !this.ensureContext() || !this.ctx || !this.noiseBuffer) return;
+    const now = this.ctx.currentTime;
+    const scale = Math.max(0.25, Math.min(1, intensity));
+
+    // Distant deep atmospheric thunder crack + rolling sub-bass rumble (strictly <= 320Hz)
+    const crack = this.ctx.createBufferSource();
+    crack.buffer = this.noiseBuffer;
+    const crackLp = this.ctx.createBiquadFilter();
+    crackLp.type = 'lowpass';
+    crackLp.frequency.setValueAtTime(320, now);
+    crackLp.frequency.exponentialRampToValueAtTime(85, now + 0.42);
+    const crackGain = this.ctx.createGain();
+    crackGain.gain.setValueAtTime(0.001, now);
+    crackGain.gain.linearRampToValueAtTime(0.16 * scale, now + 0.03);
+    crackGain.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
+    crack.connect(crackLp).connect(crackGain);
+    this.connectWithReverb(this.ctx, crackGain, 'explosion', 0.55);
+    crack.start(now);
+    crack.stop(now + 0.52);
+
+    const rumble = this.ctx.createBufferSource();
+    rumble.buffer = this.noiseBuffer;
+    const rumbleLp = this.ctx.createBiquadFilter();
+    rumbleLp.type = 'lowpass';
+    rumbleLp.frequency.setValueAtTime(145, now + 0.08);
+    rumbleLp.frequency.exponentialRampToValueAtTime(42, now + 1.55);
+    const rumbleGain = this.ctx.createGain();
+    rumbleGain.gain.setValueAtTime(0.001, now + 0.08);
+    rumbleGain.gain.linearRampToValueAtTime(0.22 * scale, now + 0.24);
+    rumbleGain.gain.exponentialRampToValueAtTime(0.001, now + 1.65);
+    rumble.connect(rumbleLp).connect(rumbleGain);
+    this.connectWithReverb(this.ctx, rumbleGain, 'explosion', 0.65);
+    rumble.start(now + 0.08);
+    rumble.stop(now + 1.72);
+  }
+
+  public playVehicleSummon() {
+    if (!this.isChannelAudible('vehicle')) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    this.playExplosion(0.28, 0.34, 150, 'vehicle', 0.25);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(68, now);
+    osc.frequency.exponentialRampToValueAtTime(165, now + 0.22);
+    osc.frequency.exponentialRampToValueAtTime(84, now + 0.45);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.09, now + 0.05);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 460;
+    osc.connect(lp).connect(gain);
+    this.connectWithReverb(ctx, gain, 'vehicle', 0.22);
+    osc.start(now);
+    osc.stop(now + 0.5);
+  }
+
+  public playVehicleRocket() {
+    if (!this.isChannelAudible('explosion')) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    this.playExplosion(0.3, 0.32, 190, 'explosion', 0.34);
+    this.playNoiseSweep(360, 920, 0.44, 0.16, 'explosion', 0.32);
+  }
+
+  public playVehicleBoost() {
+    if (!this.isChannelAudible('vehicle')) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    this.playNoiseSweep(190, 520, 0.25, 0.075, 'vehicle', 0.16);
+  }
+
+  public playPlayerHurt(cause: 'zombie' | 'fire' | 'creature' | 'explosion' | 'traffic') {
+    const channel: SoundChannelId = cause === 'zombie' || cause === 'creature' ? 'creature' : 'gunfire';
+    if (!this.isChannelAudible(channel)) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    if (now - this.lastBulletImpactTime < 0.18) return;
+    this.lastBulletImpactTime = now;
+
+    if (cause === 'fire') {
+      this.playNoiseSweep(950, 320, 0.22, 0.09, 'gunfire', 0.15);
+      return;
+    }
+    this.playExplosion(0.22, 0.18, 120, channel, 0.2);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(cause === 'zombie' ? 145 : 190, now);
+    osc.frequency.exponentialRampToValueAtTime(52, now + 0.16);
+    gain.gain.setValueAtTime(0.14, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+    osc.connect(gain).connect(this.getOutput(ctx, channel));
+    osc.start(now);
+    osc.stop(now + 0.2);
+  }
+
+  public playPlayerDeath() {
+    if (!this.isChannelAudible('explosion')) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    this.playExplosion(0.36, 0.9, 90, 'explosion', 0.45);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(140, now);
+    osc.frequency.exponentialRampToValueAtTime(34, now + 0.95);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 320;
+    gain.gain.setValueAtTime(0.18, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 1.0);
+    osc.connect(lp).connect(gain);
+    this.connectWithReverb(ctx, gain, 'explosion', 0.4);
+    osc.start(now);
+    osc.stop(now + 1.05);
+  }
+
+  public playNoclipGlitch() {
+    if (!this.isChannelAudible('creature')) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    // Low reality-warp static + sub phase tear (no shrill bird sweep)
+    this.playNoiseSweep(860, 140, 0.22, 0.14, 'creature', 0.3);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(92, now);
+    osc.frequency.setValueAtTime(58, now + 0.06);
+    osc.frequency.setValueAtTime(114, now + 0.12);
+    osc.frequency.exponentialRampToValueAtTime(36, now + 0.24);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 420;
+    gain.gain.setValueAtTime(0.11, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+    osc.connect(lp).connect(gain);
+    this.connectWithReverb(ctx, gain, 'creature', 0.32);
+    osc.start(now);
+    osc.stop(now + 0.28);
+  }
+
+  public playBackroomsLevel2Transition() {
+    if (!this.isChannelAudible('creature')) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    // Heavy steel door clang + steam hiss
+    this.playExplosion(0.38, 0.65, 110, 'creature', 0.5);
+    this.playNoiseSweep(1100, 260, 0.72, 0.16, 'creature', 0.45);
+  }
 }
 
 export const soundEngine = new SoundEngine();

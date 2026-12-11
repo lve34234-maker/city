@@ -6,6 +6,12 @@ import { DestructibleBuilding, DestructibleSegment, PedestrianAgent, TrafficCar 
 import { createVehicleRigFactory } from './vehicles';
 import { createPedestrianCrowd, PedestrianCrowdSystem } from './pedestrians';
 import { buildPerimeterMountainRange } from './mountains';
+import {
+  AircraftPatrolSystem,
+  CityZoneKind,
+  createAircraftPatrolSystem,
+  detectCityZoneKind,
+} from './aircraft';
 
 function createSeededRandom(seedStr: string) {
   let h = 2166136261 >>> 0;
@@ -32,6 +38,8 @@ export interface BuiltCityResult {
   trafficCars: TrafficCar[];
   trafficMesh?: THREE.InstancedMesh;
   pedestrianSystem?: PedestrianCrowdSystem;
+  zoneKind?: CityZoneKind;
+  aircraftSystem?: AircraftPatrolSystem;
   disposables: { geometries: THREE.BufferGeometry[]; materials: THREE.Material[] };
 }
 
@@ -674,10 +682,13 @@ export function buildCityScene(
     cityGroup.add(baseMesh, poleMesh, armMesh, headMesh, glowMesh);
   }
 
-  // 8. Detailed Multi-Part PBR City Traffic Cars driving on dry road corridors
+  const zoneKind = detectCityZoneKind(city);
+
+  // 8. Detailed Multi-Part PBR City Traffic Cars (or Tanks & Humvees in Military Bases)
   const maxCars = 36;
   const trafficCars: TrafficCar[] = [];
   const carColors = [0xf8fafc, 0x94a3b8, 0x1e293b, 0x2563eb, 0xf59e0b, 0xdc2626, 0x0d9488];
+  const militaryColors = [0x4b5332, 0x3f4a2c, 0x5c6344, 0x9c8964, 0x7c6f52];
   const vehicleFactory = createVehicleRigFactory(isNight, isSoftwareGl, trackGeo, trackMat);
 
   for (let i = 0; i < maxCars; i++) {
@@ -697,7 +708,11 @@ export function buildCityScene(
       axis === 'x'
         ? new THREE.Vector3(coord, 0.24, laneCenter + laneOffset)
         : new THREE.Vector3(laneCenter + laneOffset, 0.24, coord);
-    const col = carColors[Math.floor(rand() * carColors.length)];
+    const isMilitaryUnit = zoneKind === 'military' && i % 5 !== 4;
+    const milStyle = i % 2 === 0 ? 'tank' : 'humvee';
+    const col = isMilitaryUnit
+      ? militaryColors[Math.floor(rand() * militaryColors.length)]
+      : carColors[Math.floor(rand() * carColors.length)];
     // Car forward axis is +X: +X=0, -X=PI, +Z=-PI/2, -Z=PI/2
     const yaw = axis === 'x' ? (dir === 1 ? 0 : Math.PI) : dir === 1 ? -Math.PI / 2 : Math.PI / 2;
 
@@ -707,7 +722,12 @@ export function buildCityScene(
       dir,
       laneCenter,
       laneOffset,
-      speed: 4.8 + rand() * 4.4,
+      style: isMilitaryUnit ? milStyle : undefined,
+      speed: isMilitaryUnit
+        ? milStyle === 'tank'
+          ? 3.1 + rand() * 1.9
+          : 5.4 + rand() * 3.2
+        : 4.8 + rand() * 4.4,
       pos,
       vel: new THREE.Vector3(),
       rot: new THREE.Euler(0, yaw, 0),
@@ -719,6 +739,12 @@ export function buildCityScene(
     const carGroup = vehicleFactory.createVehicleMesh(car, i);
     cityGroup.add(carGroup);
     trafficCars.push(car);
+  }
+
+  // 8b. Commercial Airliners (Airports) or Fighter Jets (Military Bases) patrolling sky
+  const aircraftSystem = createAircraftPatrolSystem(zoneKind, isNight, trackGeo, trackMat);
+  if (aircraftSystem.units.length > 0) {
+    cityGroup.add(aircraftSystem.group);
   }
 
   // 9. Articulated Sidewalk Pedestrians walking along concrete avenue sidewalks (인도)
@@ -786,6 +812,8 @@ export function buildCityScene(
     segments,
     trafficCars,
     pedestrianSystem,
+    zoneKind,
+    aircraftSystem,
     disposables: { geometries, materials },
   };
 }

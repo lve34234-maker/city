@@ -475,23 +475,36 @@ const OpenTileFallbackMap: React.FC<OpenTileFallbackMapProps> = ({
   const minTy = Math.max(0, Math.floor(topLeftY / TILE_SIZE));
   const maxTy = Math.min(maxTileIdx - 1, Math.floor((topLeftY + size.h) / TILE_SIZE));
 
-  const tiles: Array<{ key: string; left: number; top: number; url: string; fallbackUrl: string }> = [];
+  const tiles: Array<{
+    key: string;
+    left: number;
+    top: number;
+    url: string;
+    fallbackUrl: string;
+    secondFallbackUrl: string;
+  }> = [];
   for (let tx = minTx; tx <= maxTx; tx++) {
     const wrappedX = ((tx % maxTileIdx) + maxTileIdx) % maxTileIdx;
     for (let ty = minTy; ty <= maxTy; ty++) {
       const left = tx * TILE_SIZE - topLeftX;
       const top = ty * TILE_SIZE - topLeftY;
+      const sub = (['a', 'b', 'c'] as const)[Math.abs(tx + ty) % 3];
+      const osmFrUrl = `https://${sub}.tile.openstreetmap.fr/osmfr/${intZoom}/${wrappedX}/${ty}.png`;
+      const osmHotUrl = `https://${sub}.tile.openstreetmap.fr/hot/${intZoom}/${wrappedX}/${ty}.png`;
+      const osmDeUrl = `https://tile.openstreetmap.de/${intZoom}/${wrappedX}/${ty}.png`;
       const url =
         mapTypeId === 'hybrid'
           ? `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${intZoom}/${ty}/${wrappedX}`
-          : `https://a.basemaps.cartocdn.com/rastertiles/voyager/${intZoom}/${wrappedX}/${ty}.png`;
-      const fallbackUrl = `https://tile.openstreetmap.org/${intZoom}/${wrappedX}/${ty}.png`;
+          : osmFrUrl;
+      const fallbackUrl = mapTypeId === 'hybrid' ? osmFrUrl : osmHotUrl;
+      const secondFallbackUrl = osmDeUrl;
       tiles.push({
         key: `${mapTypeId}_${intZoom}_${tx}_${ty}`,
         left,
         top,
         url,
         fallbackUrl,
+        secondFallbackUrl,
       });
     }
   }
@@ -572,7 +585,9 @@ const OpenTileFallbackMap: React.FC<OpenTileFallbackMapProps> = ({
         dragRef.current.active = false;
       }}
       onWheel={handleWheel}
-      className="relative w-full h-full overflow-hidden bg-[#0a1426] select-none touch-none cursor-crosshair"
+      className={`relative w-full h-full overflow-hidden select-none touch-none cursor-crosshair ${
+        mapTypeId === 'hybrid' ? 'bg-[#0a1426]' : 'bg-[#cbd5e1]'
+      }`}
     >
       {/* Slippy Web Mercator Tiles */}
       <div className="absolute inset-0 pointer-events-none">
@@ -582,11 +597,18 @@ const OpenTileFallbackMap: React.FC<OpenTileFallbackMapProps> = ({
             src={t.url}
             alt=""
             draggable={false}
+            decoding="async"
+            referrerPolicy="no-referrer"
             onError={(ev) => {
               const img = ev.currentTarget;
-              if (img.dataset.fallbackApplied === '1') return;
-              img.dataset.fallbackApplied = '1';
-              img.src = t.fallbackUrl;
+              const step = Number(img.dataset.fallbackStep || '0');
+              if (step === 0) {
+                img.dataset.fallbackStep = '1';
+                img.src = t.fallbackUrl;
+              } else if (step === 1) {
+                img.dataset.fallbackStep = '2';
+                img.src = t.secondFallbackUrl;
+              }
             }}
             style={{
               position: 'absolute',
@@ -599,40 +621,92 @@ const OpenTileFallbackMap: React.FC<OpenTileFallbackMapProps> = ({
         ))}
       </div>
 
-      {/* Interactive City Pins */}
-      {ALL_CITIES.map((city) => {
-        const pos = projectLatLng(city.lat, city.lng);
-        if (pos.x < -30 || pos.x > size.w + 30 || pos.y < -30 || pos.y > size.h + 30) {
-          return null;
-        }
-        const active = selectedCityId === city.id;
-        return (
-          <button
-            key={city.id}
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onSelectCityMarker(city);
-            }}
-            style={{
-              left: `${pos.x}px`,
-              top: `${pos.y}px`,
-              borderColor: active ? '#fff7ed' : city.accentColor,
-              backgroundColor: active ? '#f97316' : 'rgba(15, 23, 42, 0.92)',
-            }}
-            title={`${city.name} (${city.province}) - 클릭 시 즉시 3D 불러오기`}
-            className={`absolute -translate-x-1/2 -translate-y-full flex items-center gap-1 px-2 py-0.5 rounded-full border-2 shadow-lg text-[10px] font-bold text-white whitespace-nowrap transition-transform hover:scale-110 cursor-pointer z-10 ${
-              active ? 'scale-110 z-20' : ''
-            }`}
-          >
-            <span
-              className="w-2 h-2 rounded-full shrink-0"
-              style={{ backgroundColor: active ? '#ffffff' : city.accentColor }}
-            />
-            <span>{city.name}</span>
-          </button>
-        );
-      })}
+      {/* Interactive City Pins (collision-filtered so labels stay legible when zoomed out) */}
+      {(() => {
+        const HUB_PRIORITY = new Set([
+          'seoul',
+          'busan',
+          'daegu',
+          'gwangju',
+          'daejeon',
+          'ulsan',
+          'gangneung',
+          'jeonju',
+          'jeju',
+        ]);
+        const visiblePins = ALL_CITIES.map((city) => ({
+          city,
+          pos: projectLatLng(city.lat, city.lng),
+        }))
+          .filter(
+            ({ pos }) =>
+              pos.x >= -30 && pos.x <= size.w + 30 && pos.y >= -30 && pos.y <= size.h + 30
+          )
+          .sort((a, b) => {
+            const aSel = a.city.id === selectedCityId ? 2 : HUB_PRIORITY.has(a.city.id) || a.city.region.startsWith('해외') ? 1 : 0;
+            const bSel = b.city.id === selectedCityId ? 2 : HUB_PRIORITY.has(b.city.id) || b.city.region.startsWith('해외') ? 1 : 0;
+            return bSel - aSel;
+          });
+
+        const placedLabels: Array<{ x: number; y: number }> = [];
+        return visiblePins.map(({ city, pos }) => {
+          const active = selectedCityId === city.id;
+          const overlaps =
+            !active &&
+            placedLabels.some((p) => Math.abs(p.x - pos.x) < 92 && Math.abs(p.y - pos.y) < 28);
+          if (!overlaps) {
+            placedLabels.push(pos);
+          }
+
+          if (overlaps) {
+            return (
+              <button
+                key={city.id}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectCityMarker(city);
+                }}
+                style={{
+                  left: `${pos.x}px`,
+                  top: `${pos.y}px`,
+                  backgroundColor: city.accentColor,
+                }}
+                title={`${city.name} (${city.province}) - 클릭 시 즉시 3D 불러오기`}
+                aria-label={`${city.name} 선택`}
+                className="absolute -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full border-2 border-white shadow-md hover:scale-150 transition-transform cursor-pointer z-[5]"
+              />
+            );
+          }
+
+          return (
+            <button
+              key={city.id}
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectCityMarker(city);
+              }}
+              style={{
+                left: `${pos.x}px`,
+                top: `${pos.y}px`,
+                borderColor: active ? '#fff7ed' : city.accentColor,
+                backgroundColor: active ? '#f97316' : 'rgba(15, 23, 42, 0.92)',
+              }}
+              title={`${city.name} (${city.province}) - 클릭 시 즉시 3D 불러오기`}
+              className={`absolute -translate-x-1/2 -translate-y-full flex items-center gap-1 px-2 py-0.5 rounded-full border-2 shadow-lg text-[10px] font-bold text-white whitespace-nowrap transition-transform hover:scale-110 cursor-pointer ${
+                active ? 'scale-110 z-20' : 'z-10'
+              }`}
+            >
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{ backgroundColor: active ? '#ffffff' : city.accentColor }}
+              />
+              <span>{city.name}</span>
+            </button>
+          );
+        });
+      })()}
 
       {/* Active Search Pin */}
       {searchPin && projectedSearchPin && (
@@ -689,7 +763,7 @@ const OpenTileFallbackMap: React.FC<OpenTileFallbackMapProps> = ({
       <div className="absolute bottom-1.5 right-3 z-20 pointer-events-none px-1.5 py-0.5 rounded bg-black/55 text-[10px] text-slate-300">
         {mapTypeId === 'hybrid'
           ? 'Tiles © Esri World Imagery'
-          : 'Tiles © OpenStreetMap · CARTO'}
+          : 'Tiles © OpenStreetMap · OSM France'}
       </div>
     </div>
   );

@@ -28,8 +28,10 @@ import {
   InteractionMode,
   KoreaCitySpec,
   WeaponId,
+  WeatherState,
 } from '../types/city';
 import { WEAPON_ICON_MAP } from './WeaponInventoryModal';
+import { WEATHER_OPTIONS, WeatherIcon } from './WeatherControlPanel';
 
 interface CompactUiSidebarProps {
   isOpen: boolean;
@@ -58,6 +60,9 @@ interface CompactUiSidebarProps {
   onResetCity: () => void;
   isNight: boolean;
   onToggleNight: () => void;
+  weather: WeatherState;
+  onChangeWeather: (next: WeatherState) => void;
+  onOpenWeatherPanel: () => void;
   soundMuted: boolean;
   onToggleMute: () => void;
   onOpenSettings: () => void;
@@ -92,6 +97,9 @@ export const CompactUiSidebar: React.FC<CompactUiSidebarProps> = ({
   onResetCity,
   isNight,
   onToggleNight,
+  weather,
+  onChangeWeather,
+  onOpenWeatherPanel,
   soundMuted,
   onToggleMute,
   onOpenSettings,
@@ -562,8 +570,54 @@ export const CompactUiSidebar: React.FC<CompactUiSidebarProps> = ({
                 )}
               </section>
 
-              {/* Section 5: Theme, Sound, Settings & Lobby */}
-              <section className="p-4 space-y-2">
+              {/* Section 5: Real-Time Weather, Theme, Sound, Settings & Lobby */}
+              <section className="p-4 space-y-2.5">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      실시간 기상 상태
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenWeatherPanel();
+                      }}
+                      className="text-[11px] font-bold text-sky-500 hover:text-sky-400 cursor-pointer"
+                    >
+                      세부 조절
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-5 gap-1">
+                    {WEATHER_OPTIONS.map((opt) => {
+                      const active = weather.condition === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onChangeWeather({
+                              condition: opt.id,
+                              ...opt.defaults,
+                            })
+                          }
+                          className={`flex flex-col items-center justify-center gap-0.5 py-2 rounded-lg border text-[10px] font-bold cursor-pointer ${
+                            active
+                              ? 'bg-sky-500/20 border-sky-400 text-sky-600 dark:text-white'
+                              : 'bg-slate-100 dark:bg-[#141e33] border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          <WeatherIcon
+                            condition={opt.id}
+                            className={`w-3.5 h-3.5 ${active ? opt.accentClass : 'text-slate-400'}`}
+                          />
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-3 gap-1.5">
                   <button
                     type="button"

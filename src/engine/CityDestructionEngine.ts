@@ -29,6 +29,7 @@ import {
   PlayMode,
   WeaponId,
   WeaponSpec,
+  WeatherState,
 } from '../types/city';
 import { WEAPON_MAP, WEAPONS } from '../data/weapons';
 import { DEFAULT_FPS_HOTBAR_IDS } from '../data/fpsWeapons';
@@ -42,6 +43,7 @@ import { CityCreatureManager } from './creatures';
 import { updateVehicleVisuals } from './vehicles';
 import { BackroomsSession, createBackroomsSession } from './backrooms';
 import { buildFpsWeaponModels } from './fpsWeaponModels';
+import { CityWeatherSystem } from './weather';
 
 // Reusable scratch math helpers (zero GC inside animation loop)
 const _v1 = new THREE.Vector3();
@@ -268,6 +270,13 @@ export class CityDestructionEngine {
   private loadAbortController: AbortController | null = null;
   private loadSeq = 0;
   private isNight = false;
+  private weatherSystem!: CityWeatherSystem;
+  private weatherState: WeatherState = {
+    condition: 'clear',
+    intensity: 0.7,
+    fogDensity: 0.12,
+    windSpeed: 0.35,
+  };
   private reflectionIntensity = 0.75;
   private graphicsQuality: GraphicsQuality = 'high';
   private bloomEnabled = true;
@@ -409,6 +418,7 @@ export class CityDestructionEngine {
   private fpsFlamePilot!: THREE.Mesh;
   private fpsWeaponDispose: (() => void) | null = null;
   private fpsFistPivot!: THREE.Group;
+  private fpsSkinMat!: THREE.MeshStandardMaterial;
   private fpsMuzzleFlash!: THREE.Group;
   private fpsMuzzleLight!: THREE.PointLight;
   private cityWipedOut = false;
@@ -418,13 +428,57 @@ export class CityDestructionEngine {
   private lastBattleFighterCount = 0;
   private lastBattleHpSum = -1;
 
+  // FPS Player Survival, Infection, Burning & Summonable Armed Vehicle
+  private fpsHp = 100;
+  private readonly fpsMaxHp = 100;
+  private fpsDead = false;
+  private fpsDeathCause: 'zombie' | 'fire' | 'creature' | 'explosion' | 'traffic' | null = null;
+  private fpsInfected = false;
+  private fpsBurnTimer = 0;
+  private fpsBurnDamageTick = 0;
+  private fpsDamageFlashTimer = 0;
+  private fpsBiteCooldown = 0;
+  private fpsCreatureHitCooldown = 0;
+  private fpsFireHazards: Array<{
+    pos: THREE.Vector3;
+    radius: number;
+    age: number;
+    duration: number;
+    particleTimer: number;
+  }> = [];
+
+  private playerVehicleGroup: THREE.Group | null = null;
+  private playerVehicleWheels: THREE.Object3D[] = [];
+  private playerVehicleFrontPivots: THREE.Group[] = [];
+  private playerVehicleRocketPods: THREE.Group | null = null;
+  private playerVehiclePos = new THREE.Vector3();
+  private playerVehicleYaw = 0;
+  private playerVehicleSpeed = 0;
+  private playerVehicleSteer = 0;
+  private playerVehicleExists = false;
+  private playerInVehicle = false;
+  private vehicleRocketCooldownTimer = 0;
+  private readonly vehicleRocketMaxCooldown = 1.45;
+  private vehicleGunCooldown = 0;
+  private vehicleDisposables: { geometries: THREE.BufferGeometry[]; materials: THREE.Material[] } = {
+    geometries: [],
+    materials: [],
+  };
+
   private backroomsSession: BackroomsSession | null = null;
+  private backroomsLevel: 0 | 2 = 0;
   private backroomsFlashlight!: THREE.SpotLight;
   private backroomsFlashTarget!: THREE.Object3D;
   private backroomsSurvivedSec = 0;
   private backroomsMonsterDist = 99;
   private backroomsDeathTimer = 0;
   private crashFlashTimer = 0;
+  private noclipGlitchTimer = 0;
+  private noclipNotice: string | null = null;
+  private noclipNoticeTimer = 0;
+  private fpsNoclipWallTimer = 0;
+  private backroomsNoclipTimer = 4.8;
+  private backroomsWallPushTimer = 0;
   private lastHudEmitMs = 0;
 
   constructor(container: HTMLElement, callbacks: EngineCallbacks) {
@@ -506,6 +560,9 @@ export class CityDestructionEngine {
     this.laserRing.visible = false;
     this.scene.add(this.laserBeamGroup, this.laserRing);
     this.scene.add(this.fxGroup);
+    this.weatherSystem = new CityWeatherSystem();
+    this.weatherSystem.setWeather(this.weatherState);
+    this.scene.add(this.weatherSystem.group);
 
     // GPU Post-Processing Bloom + Cinematic Impact pipeline with 4x MSAA HalfFloat render target
     if (!this.isSoftwareGl) {
@@ -550,6 +607,7 @@ export class CityDestructionEngine {
     this.camera.add(this.fpsViewModelGroup);
 
     const skinMat = new THREE.MeshStandardMaterial({ color: 0xe3b193, roughness: 0.68, metalness: 0.04 });
+    this.fpsSkinMat = skinMat;
     const gloveMat = new THREE.MeshStandardMaterial({ color: 0x181c24, roughness: 0.85, metalness: 0.08 });
     const sleeveMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.82, metalness: 0.08 });
     const cuffMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.9, metalness: 0.05 });
@@ -1253,6 +1311,17 @@ export class CityDestructionEngine {
     }
   }
 
+  public setWeather(next: WeatherState) {
+    this.weatherState = {
+      condition: next.condition,
+      intensity: Math.max(0.2, Math.min(1, next.intensity)),
+      fogDensity: Math.max(0, Math.min(1, next.fogDensity)),
+      windSpeed: Math.max(0, Math.min(1, next.windSpeed)),
+    };
+    this.weatherSystem?.setWeather(this.weatherState);
+    this.applyAtmosphere();
+  }
+
   public applyVisualSettings(settings: {
     reflectionIntensity: number;
     graphicsQuality: GraphicsQuality;
@@ -1291,11 +1360,36 @@ export class CityDestructionEngine {
 
   private applyAtmosphere() {
     if (this.playMode === 'backrooms' || this.playMode === 'backrooms_dead') return;
-    const bgHex = this.isNight ? '#091224' : '#96bce0';
-    this.scene.background = new THREE.Color(bgHex);
-    this.scene.fog = new THREE.FogExp2(bgHex, this.isNight ? 0.0027 : 0.002);
+    const { condition, intensity, fogDensity } = this.weatherState;
+
+    const palette = this.isNight
+      ? condition === 'storm'
+        ? { bg: '#0b111c', skyTint: '#64748b', keyScale: 0.72, hemiScale: 0.85, baseFog: 0.0046 }
+        : condition === 'rain'
+          ? { bg: '#0c1524', skyTint: '#7c93ad', keyScale: 0.8, hemiScale: 0.92, baseFog: 0.0036 }
+          : condition === 'snow'
+            ? { bg: '#152236', skyTint: '#cbd5e1', keyScale: 0.95, hemiScale: 1.12, baseFog: 0.0038 }
+            : condition === 'fog'
+              ? { bg: '#1e293b', skyTint: '#64748b', keyScale: 0.76, hemiScale: 0.95, baseFog: 0.0095 }
+              : { bg: '#091224', skyTint: '#ffffff', keyScale: 1.0, hemiScale: 1.0, baseFog: 0.0024 }
+      : condition === 'storm'
+        ? { bg: '#4e5d6e', skyTint: '#64748b', keyScale: 0.56, hemiScale: 0.95, baseFog: 0.0048 }
+        : condition === 'rain'
+          ? { bg: '#6d8299', skyTint: '#94a3b8', keyScale: 0.68, hemiScale: 0.96, baseFog: 0.0036 }
+          : condition === 'snow'
+            ? { bg: '#c9d9e8', skyTint: '#e2e8f0', keyScale: 0.84, hemiScale: 1.15, baseFog: 0.0042 }
+            : condition === 'fog'
+              ? { bg: '#b8c7d4', skyTint: '#cbd5e1', keyScale: 0.66, hemiScale: 1.04, baseFog: 0.0105 }
+              : { bg: '#96bce0', skyTint: '#ffffff', keyScale: 1.0, hemiScale: 1.0, baseFog: 0.0018 };
+
+    const extraFog = fogDensity * (condition === 'fog' ? 0.011 : 0.0075) + (condition !== 'clear' ? intensity * 0.0012 : 0);
+    const totalFog = Math.min(0.024, palette.baseFog + extraFog);
+
+    this.scene.background = new THREE.Color(palette.bg);
+    this.scene.fog = new THREE.FogExp2(palette.bg, totalFog);
     if (this.skyDomeMat) {
       this.skyDomeMat.map = this.isNight ? this.nightSkyTex : this.daySkyTex;
+      this.skyDomeMat.color.set(palette.skyTint);
       this.skyDomeMat.needsUpdate = true;
     }
     if (this.skyDome) {
@@ -1304,25 +1398,27 @@ export class CityDestructionEngine {
 
     const refl = this.reflectionIntensity;
     if (this.isNight) {
-      this.keyLight.color.set('#b8d4ff');
-      this.keyLight.intensity = 0.92 + refl * 0.15;
-      this.hemiLight.color.set('#2c4770');
+      this.keyLight.color.set(condition === 'storm' ? '#93c5fd' : '#b8d4ff');
+      this.keyLight.intensity = (0.92 + refl * 0.15) * palette.keyScale;
+      this.hemiLight.color.set(condition === 'snow' ? '#64748b' : '#2c4770');
       this.hemiLight.groundColor.set('#0e141f');
-      this.hemiLight.intensity = 0.58;
+      this.hemiLight.intensity = 0.58 * palette.hemiScale;
       this.rimLight.color.set('#60a5fa');
       this.rimLight.intensity = 0.46 + refl * 0.24;
-      this.scene.environmentIntensity = 0.45 * refl;
+      this.scene.environmentIntensity = 0.45 * refl * (condition === 'storm' ? 0.75 : 1);
       this.renderer.toneMappingExposure = 0.92 + refl * 0.08;
       if (this.bloomPass) this.bloomPass.strength = 0.3 * refl;
     } else {
-      this.keyLight.color.set('#fff1d8');
-      this.keyLight.intensity = 1.48 + refl * 0.24;
-      this.hemiLight.color.set('#b8ddff');
-      this.hemiLight.groundColor.set('#362f29');
-      this.hemiLight.intensity = 0.78;
+      this.keyLight.color.set(
+        condition === 'snow' ? '#f0f7ff' : condition === 'rain' || condition === 'storm' ? '#dbeafe' : '#fff1d8'
+      );
+      this.keyLight.intensity = (1.48 + refl * 0.24) * palette.keyScale;
+      this.hemiLight.color.set(condition === 'storm' ? '#94a3b8' : '#b8ddff');
+      this.hemiLight.groundColor.set(condition === 'snow' ? '#64748b' : '#362f29');
+      this.hemiLight.intensity = 0.78 * palette.hemiScale;
       this.rimLight.color.set('#93c5fd');
-      this.rimLight.intensity = 0.38 + refl * 0.18;
-      this.scene.environmentIntensity = 0.54 * refl;
+      this.rimLight.intensity = (0.38 + refl * 0.18) * (condition === 'clear' ? 1 : 0.85);
+      this.scene.environmentIntensity = 0.54 * refl * (condition === 'storm' ? 0.7 : 1);
       this.renderer.toneMappingExposure = 0.92 + refl * 0.07;
       if (this.bloomPass) this.bloomPass.strength = 0.21 * refl;
     }
@@ -1485,6 +1581,8 @@ export class CityDestructionEngine {
       (p.mesh.material as THREE.Material).dispose();
     });
     this.napalmPools = [];
+    this.fpsFireHazards = [];
+    this.destroyPlayerVehicle();
     this.transientFx.forEach((fx) => this.fxGroup.remove(fx.obj));
     this.transientFx = [];
     this.delayedStrikes = [];
@@ -1565,18 +1663,56 @@ export class CityDestructionEngine {
     }
     this.fpsKeys[e.code] = true;
     if (this.playMode === 'fps') {
+      if (this.fpsDead) {
+        if (e.code === 'KeyR' || e.code === 'Enter') {
+          this.fpsRespawn();
+        } else if (e.code === 'Escape') {
+          this.exitFpsMode();
+        }
+        return;
+      }
       if (this.fpsInventoryOpen) return;
       if (e.code === 'Space') {
         e.preventDefault();
-        this.fpsJump();
-      } else if (e.code === 'KeyE' || e.code === 'KeyF' || e.code === 'KeyV') {
+        if (this.playerInVehicle) {
+          this.playerVehicleSpeed = Math.min(32, this.playerVehicleSpeed + 9.5);
+          soundEngine.playVehicleBoost();
+        } else {
+          this.fpsJump();
+        }
+      } else if (e.code === 'KeyX') {
+        this.fpsSummonVehicle();
+      } else if (e.code === 'KeyF') {
+        if (
+          this.playerVehicleExists &&
+          (this.playerInVehicle || this.fpsPos.distanceTo(this.playerVehiclePos) < 4.8)
+        ) {
+          this.fpsToggleEnterVehicle();
+        } else {
+          this.fpsPunch();
+        }
+      } else if (e.code === 'KeyR') {
+        if (this.playerInVehicle) {
+          this.fpsFireVehicleRocket();
+        } else if (this.fpsInfected) {
+          this.fpsCureInfection();
+        }
+      } else if (e.code === 'KeyH') {
+        if (this.playerInVehicle) {
+          soundEngine.playVehicleHorn();
+        }
+      } else if (e.code === 'KeyE' || e.code === 'KeyV') {
         this.fpsPunch();
       } else if (e.code === 'KeyQ' || e.code === 'KeyC') {
-        this.fpsToggleAim();
+        if (!this.playerInVehicle) this.fpsToggleAim();
       } else if (e.code === 'KeyZ') {
-        this.fpsCycleScopeZoom();
+        if (!this.playerInVehicle) this.fpsCycleScopeZoom();
       } else if (e.code === 'KeyG' || e.code === 'Enter') {
-        this.fpsFireGun();
+        if (this.playerInVehicle) {
+          this.fpsFireVehicleAutocannon();
+        } else {
+          this.fpsFireGun();
+        }
       } else if (
         e.code === 'Digit1' ||
         e.code === 'Digit2' ||
@@ -1589,12 +1725,21 @@ export class CityDestructionEngine {
         const weapon = this.fpsHotbarWeapons[slotIdx];
         if (weapon) this.fpsSelectWeapon(weapon);
       } else if (e.code === 'Escape') {
-        this.exitFpsMode();
+        if (this.playerInVehicle) {
+          this.fpsToggleEnterVehicle();
+        } else {
+          this.exitFpsMode();
+        }
       }
     } else if (this.playMode === 'backrooms') {
       if (e.code === 'Space') {
         e.preventDefault();
         this.fpsJump();
+      } else if (e.code === 'KeyN' && this.backroomsSession) {
+        const warped = this.backroomsSession.findSafeWarpPos(this.fpsPos);
+        this.fpsPos.x = warped.x;
+        this.fpsPos.z = warped.z;
+        this.triggerNoclipEffect('공간 노클립(Noclip) 전이!');
       }
     }
   };
@@ -1781,11 +1926,19 @@ export class CityDestructionEngine {
         e.clientX - this.pointerDownPos.x,
         e.clientY - this.pointerDownPos.y
       );
-      if (movedDist < 6) {
+      if (movedDist < 6 && !this.fpsDead) {
         if (this.fpsDragButton === 0 && e.button === 0) {
-          this.fpsFireGun();
+          if (this.playerInVehicle) {
+            this.fpsFireVehicleAutocannon();
+          } else {
+            this.fpsFireGun();
+          }
         } else if (this.fpsDragButton === 2 && e.button === 2) {
-          this.fpsToggleAim();
+          if (this.playerInVehicle) {
+            this.fpsFireVehicleRocket();
+          } else {
+            this.fpsToggleAim();
+          }
         }
       }
     }
@@ -3199,6 +3352,37 @@ export class CityDestructionEngine {
       }
     }
 
+    // Damage or shoot down overhead commercial airplanes & military fighter jets caught in blast!
+    this.builtCity.aircraftSystem?.damageAtPoint(center, radius, damage * 0.55, (pos) => {
+      this.explodeAircraftFx(pos);
+    });
+
+    // Spawn lingering ground fire hazard for FPS burn hazard on fiery blasts
+    const isFieryBlast =
+      ['#f97316', '#dc2626', '#ea580c', '#ef4444', '#fde047', '#fb923c'].includes(shockwaveColor) &&
+      radius >= 4.0;
+    if (isFieryBlast && center.y < 10 && this.fpsFireHazards.length < 28) {
+      this.fpsFireHazards.push({
+        pos: new THREE.Vector3(center.x, 0.1, center.z),
+        radius: Math.min(7.5, Math.max(2.6, radius * 0.42)),
+        age: 0,
+        duration: 9.0,
+        particleTimer: 0,
+      });
+    }
+
+    // Explosions & fire blasts hurt 1st-person player if caught inside blast radius
+    if (this.playMode === 'fps' && !fromCreatureBattle && !this.fpsDead && this.fpsGraceTimer <= 0) {
+      const pDist = this.fpsPos.distanceTo(center);
+      if (pDist < radius * 0.78 && pDist > 0.01) {
+        const dmg = Math.round(Math.max(6, (1 - pDist / (radius * 0.78)) * 28));
+        this.applyFpsPlayerDamage(dmg, isFieryBlast ? 'fire' : 'explosion');
+        if (isFieryBlast) {
+          this.fpsBurnTimer = Math.max(this.fpsBurnTimer, 3.8);
+        }
+      }
+    }
+
     // Fling nearby live traffic cars & sidewalk pedestrians into the air!
     this.flingCarsNear(center, radius * 1.35, impulse);
     this.builtCity.pedestrianSystem?.flingNear(center, radius * 1.45, impulse);
@@ -3352,6 +3536,13 @@ export class CityDestructionEngine {
         this.triggerScreenImpact(0.32, 0.16, colorHex);
         soundEngine.playCreatureAttack(colorHex);
         soundEngine.playBuildingCollapse();
+        if (this.playMode === 'fps' && !this.fpsDead && this.fpsGraceTimer <= 0) {
+          const d = this.fpsPos.distanceTo(center);
+          if (d < radius + 3.0) {
+            const cDmg = Math.round(Math.max(9, (1 - d / (radius + 3.0)) * 28));
+            this.applyFpsPlayerDamage(cDmg, 'creature');
+          }
+        }
       },
       onStepShake: (intensity: number) => {
         this.shakeIntensity = Math.max(this.shakeIntensity, intensity);
@@ -3467,8 +3658,19 @@ export class CityDestructionEngine {
     if (this.crashFlashTimer > 0) {
       this.crashFlashTimer = Math.max(0, this.crashFlashTimer - dt);
     }
+    if (this.fpsDamageFlashTimer > 0) {
+      this.fpsDamageFlashTimer = Math.max(0, this.fpsDamageFlashTimer - dt);
+    }
+    if (this.noclipGlitchTimer > 0) {
+      this.noclipGlitchTimer = Math.max(0, this.noclipGlitchTimer - dt);
+    }
+    if (this.noclipNoticeTimer > 0) {
+      this.noclipNoticeTimer = Math.max(0, this.noclipNoticeTimer - dt);
+      if (this.noclipNoticeTimer <= 0) this.noclipNotice = null;
+    }
 
     if (this.playMode === 'backrooms' || this.playMode === 'backrooms_dead') {
+      if (this.weatherSystem) this.weatherSystem.group.visible = false;
       this.updateBackroomsMode(dt);
     } else {
       if (this.playMode === 'fps') {
@@ -3489,16 +3691,18 @@ export class CityDestructionEngine {
       this.updateAcidClouds(dt);
       this.updateHyperDrills(dt);
       this.updateNapalmPools(dt);
+      this.updateFpsFireHazards(dt);
       this.updateTransientFx(dt);
       this.updateDelayedStrikes(dt);
       this.updateInfectedSegments(dt);
       this.updateFallingSegmentsAndSmoke(dt);
       this.matLib?.update(dt);
       this.updateTraffic(dt);
+      this.builtCity?.aircraftSystem?.update(dt, this.vfxClock);
       this.builtCity?.pedestrianSystem?.update(
         dt,
         this.currentCity?.terrain === 'river',
-        this.playMode === 'fps' ? this.fpsPos : null,
+        this.playMode === 'fps' && !this.fpsDead ? this.fpsPos : null,
         (pos) => {
           this.spawnParticles(pos, 5, 0x4ade80, 4.2, 0.85, 2);
           soundEngine.playZombieInfect();
@@ -3512,6 +3716,14 @@ export class CityDestructionEngine {
       this.updateDebris(dt);
       this.updateParticles(dt);
       this.updateSparks(dt);
+
+      const weatherFocus = this.playMode === 'fps' ? this.fpsPos : this.controls.target;
+      const lightning = this.weatherSystem?.update(dt, weatherFocus, this.isNight, true);
+      if (lightning) {
+        this.triggerFlashLight(lightning.pos, '#e0f2fe', 36 * lightning.intensity, 220);
+        this.triggerScreenImpact(0.08 * lightning.intensity, 0.22 * lightning.intensity, '#e0f2fe');
+        soundEngine.playWeatherThunder(lightning.intensity);
+      }
     }
 
     if (this.flashLight.intensity > 0.05) {
@@ -3544,17 +3756,18 @@ export class CityDestructionEngine {
     }
 
     const scopeVignette =
-      this.playMode === 'fps' && this.fpsAiming && this.isSniperClassWeapon()
+      this.playMode === 'fps' && this.fpsAiming && !this.playerInVehicle && this.isSniperClassWeapon()
         ? 0.42
         : this.playMode === 'fps'
           ? 0.14
           : 0.08;
 
+    const glitchBoost = this.noclipGlitchTimer > 0 ? 0.92 : 0;
     if (this.impactPass) {
       const u = this.impactPass.uniforms;
       u.uTime.value = this.vfxClock;
-      u.uImpactPulse.value = this.screenImpactPulse;
-      u.uAberration.value = this.screenAberration;
+      u.uImpactPulse.value = Math.max(this.screenImpactPulse, glitchBoost * 0.4);
+      u.uAberration.value = Math.max(this.screenAberration, glitchBoost);
       u.uFlashStrength.value = this.screenFlashStrength;
       u.uFlashColor.value.copy(this.screenFlashColor);
       u.uVignette.value = scopeVignette;
@@ -3638,6 +3851,21 @@ export class CityDestructionEngine {
     this.fpsYaw = 0;
     this.fpsPitch = 0;
     this.fpsStamina = 100;
+    this.fpsHp = this.fpsMaxHp;
+    this.fpsDead = false;
+    this.fpsDeathCause = null;
+    this.fpsInfected = false;
+    this.fpsBurnTimer = 0;
+    this.fpsBurnDamageTick = 0;
+    this.fpsDamageFlashTimer = 0;
+    this.fpsBiteCooldown = 0;
+    this.fpsCreatureHitCooldown = 0;
+    this.fpsNoclipWallTimer = 0;
+    this.noclipGlitchTimer = 0;
+    this.noclipNotice = null;
+    this.noclipNoticeTimer = 0;
+    if (this.fpsSkinMat) this.fpsSkinMat.color.setHex(0xe3b193);
+    this.destroyPlayerVehicle();
     this.fpsGraceTimer = 1.25;
     this.fpsCurrentFov = 68;
     this.fpsStrafeTilt = 0;
@@ -3672,6 +3900,11 @@ export class CityDestructionEngine {
     this.fpsAiming = false;
     this.fpsAimBlend = 0;
     this.fpsRangeMeters = null;
+    this.fpsDead = false;
+    this.fpsInfected = false;
+    this.fpsBurnTimer = 0;
+    if (this.fpsSkinMat) this.fpsSkinMat.color.setHex(0xe3b193);
+    this.destroyPlayerVehicle();
     this.virtualSprint = false;
     this.joystickVec.set(0, 0);
     for (const k of Object.keys(this.fpsKeys)) {
@@ -3920,13 +4153,24 @@ export class CityDestructionEngine {
     const carHit = this.intersectTrafficCarRay(camPos, rayDir, envDist);
     const carOrEnvDist = carHit ? carHit.dist : envDist;
 
-    // 3. Raycast summoned giant creatures closer than car & building
+    // 2b. Raycast overhead aircraft (commercial airplanes & military fighter jets)
+    const aircraftMeshes = this.builtCity.aircraftSystem?.getHitMeshes() ?? [];
+    let aircraftHit: THREE.Intersection | null = null;
+    if (aircraftMeshes.length > 0) {
+      const airHits = this.raycaster.intersectObjects(aircraftMeshes, false);
+      if (airHits.length > 0 && airHits[0].distance < Math.min(maxRange, carOrEnvDist)) {
+        aircraftHit = airHits[0];
+      }
+    }
+    const maxCreatureDist = aircraftHit ? aircraftHit.distance : Math.min(maxRange, carOrEnvDist);
+
+    // 3. Raycast summoned giant creatures closer than aircraft, car & building
     const creatureHit = this.creatureManager?.intersectCreatureRay(
       camPos,
       rayDir,
-      Math.min(maxRange, carOrEnvDist)
+      Math.min(maxRange, maxCreatureDist)
     );
-    const maxPedDist = creatureHit ? creatureHit.dist : Math.min(maxRange, carOrEnvDist);
+    const maxPedDist = creatureHit ? creatureHit.dist : Math.min(maxRange, maxCreatureDist);
 
     // 4. Exact ray-capsule test on pedestrians/zombies closer than creature, car & building
     const pedHit = this.builtCity.pedestrianSystem?.hitByRay(
@@ -3962,6 +4206,22 @@ export class CityDestructionEngine {
       soundEngine.playBulletImpact('metal');
       soundEngine.playGtaPunch(true);
       this.emitBattleState(true);
+    } else if (aircraftHit && this.builtCity.aircraftSystem) {
+      hitDist = aircraftHit.distance;
+      impactPt = aircraftHit.point.clone();
+      this.gtaHits += 1;
+      this.builtCity.aircraftSystem.damageAtPoint(
+        impactPt,
+        4.5,
+        Math.max(20, damage * 0.7),
+        (pos) => {
+          this.explodeAircraftFx(pos);
+        }
+      );
+      this.spawnParticles(impactPt, 8, 0xfbbf24, 8, 1.0, 0);
+      this.spawnSparks(impactPt, 14, 0xfef08a, 24, 1.4);
+      this.spawnFlashCore(impactPt, 2.2, '#fde047', 0.14);
+      soundEngine.playBulletImpact('metal');
     } else if (carHit) {
       hitDist = carHit.dist;
       impactPt = carHit.point;
@@ -4018,7 +4278,11 @@ export class CityDestructionEngine {
   }
 
   public fpsFireGun() {
-    if (this.playMode !== 'fps' || !this.builtCity || this.fpsInventoryOpen) return;
+    if (this.playMode !== 'fps' || !this.builtCity || this.fpsInventoryOpen || this.fpsDead) return;
+    if (this.playerInVehicle) {
+      this.fpsFireVehicleAutocannon();
+      return;
+    }
     const now = performance.now();
     const cooldownMap: Record<FpsWeaponId, number> = {
       pistol: 140,
@@ -4242,12 +4506,30 @@ export class CityDestructionEngine {
   }
 
   public fpsPunch() {
-    if (this.playMode !== 'fps' || !this.builtCity) return;
+    if (this.playMode !== 'fps' || !this.builtCity || this.fpsDead || this.playerInVehicle) return;
     if (this.punchAnimTimer > 0.08) return;
     this.punchAnimTimer = 0.24;
 
     const camPos = _v1.copy(this.camera.position);
     const camFwd = _v2.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+
+    if (this.fpsInfected) {
+      const infectedCount =
+        this.builtCity.pedestrianSystem?.infectNear(
+          camPos.clone().addScaledVector(camFwd, 1.5),
+          2.2,
+          (pos) => {
+            this.spawnParticles(pos, 5, 0x4ade80, 4.2, 0.85, 2);
+            soundEngine.playZombieInfect();
+          }
+        ) ?? 0;
+      if (infectedCount > 0) {
+        this.gtaHits += infectedCount;
+        this.shakeIntensity = Math.max(this.shakeIntensity, 0.14);
+        this.emitHudState(true);
+        return;
+      }
+    }
 
     const pedHit = this.builtCity.pedestrianSystem?.hitInRayOrCone(
       camPos,
@@ -4312,8 +4594,9 @@ export class CityDestructionEngine {
     return true;
   }
 
-  private resolveCityBuildingCollisions(pos: THREE.Vector3, radius: number) {
-    if (!this.builtCity) return;
+  private resolveCityBuildingCollisions(pos: THREE.Vector3, radius: number): boolean {
+    if (!this.builtCity) return false;
+    let hitWall = false;
     for (const seg of this.builtCity.segments) {
       if (seg.destroyed) continue;
       seg.mesh.getWorldPosition(seg.worldPos);
@@ -4333,10 +4616,12 @@ export class CityDestructionEngine {
         } else {
           pos.z += dz >= 0 ? penZ : -penZ;
         }
+        hitWall = true;
       }
     }
     pos.x = THREE.MathUtils.clamp(pos.x, -56, 56);
     pos.z = THREE.MathUtils.clamp(pos.z, -56, 56);
+    return hitWall;
   }
 
   private getMovementAxesInput(dt: number, eyeHeight: number) {
@@ -4378,14 +4663,225 @@ export class CityDestructionEngine {
   private updateFpsMode(dt: number) {
     if (!this.builtCity) return;
     this.fpsGraceTimer = Math.max(0, this.fpsGraceTimer - dt);
+    this.fpsBiteCooldown = Math.max(0, this.fpsBiteCooldown - dt);
+    this.fpsCreatureHitCooldown = Math.max(0, this.fpsCreatureHitCooldown - dt);
+    this.vehicleRocketCooldownTimer = Math.max(0, this.vehicleRocketCooldownTimer - dt);
+    this.vehicleGunCooldown = Math.max(0, this.vehicleGunCooldown - dt);
     this.fpsIdleClock += dt;
 
+    if (this.fpsDead) {
+      this.fpsViewModelGroup.visible = false;
+      this.camera.position.set(this.fpsPos.x, this.fpsPos.y + 0.18, this.fpsPos.z);
+      this.camera.rotation.order = 'YXZ';
+      this.camera.rotation.set(-0.18, this.fpsYaw, 0.42);
+      return;
+    }
+
+    // Active burning damage & water extinguish
+    if (this.fpsBurnTimer > 0) {
+      this.fpsBurnTimer = Math.max(0, this.fpsBurnTimer - dt);
+      const inRiverWater =
+        this.currentCity?.terrain === 'river' &&
+        Math.abs(this.fpsPos.z) < 7 &&
+        Math.abs(this.fpsPos.x) > 3.6;
+      if (inRiverWater) {
+        this.fpsBurnTimer = 0;
+        this.spawnParticles(this.fpsPos.clone().add(new THREE.Vector3(0, 0.35, 0)), 4, 0xbae6fd, 3.2, 0.7);
+      } else {
+        this.fpsBurnDamageTick -= dt;
+        if (Math.random() < dt * 10) {
+          this.spawnParticles(
+            this.fpsPos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 0.4, 0.38, (Math.random() - 0.5) * 0.4)),
+            1,
+            Math.random() > 0.4 ? 0xf97316 : 0xfef08a,
+            3.6,
+            0.7
+          );
+        }
+        if (this.fpsBurnDamageTick <= 0) {
+          this.fpsBurnDamageTick = 0.45;
+          this.applyFpsPlayerDamage(6, 'fire');
+          if (this.fpsDead) return;
+        }
+      }
+    }
+
+    // Check ground fire / napalm hazard ignition when on foot
+    if (!this.playerInVehicle) {
+      for (const fh of this.fpsFireHazards) {
+        const dSq = (this.fpsPos.x - fh.pos.x) ** 2 + (this.fpsPos.z - fh.pos.z) ** 2;
+        if (dSq < (fh.radius * 0.65) ** 2 && this.fpsPos.y < 1.2) {
+          this.fpsBurnTimer = Math.max(this.fpsBurnTimer, 4.2);
+          break;
+        }
+      }
+      for (const np of this.napalmPools) {
+        const dSq = (this.fpsPos.x - np.pos.x) ** 2 + (this.fpsPos.z - np.pos.z) ** 2;
+        if (dSq < (np.radius * 0.65) ** 2 && this.fpsPos.y < 1.2) {
+          this.fpsBurnTimer = Math.max(this.fpsBurnTimer, 4.2);
+          break;
+        }
+      }
+    }
+
+    // Branch A: Driving the summoned armored armed vehicle
+    if (this.playerInVehicle && this.playerVehicleExists && this.playerVehicleGroup) {
+      this.fpsViewModelGroup.visible = false;
+      this.fpsAiming = false;
+      this.fpsAimBlend = 0;
+
+      let throttle =
+        (this.fpsKeys['KeyW'] || this.fpsKeys['ArrowUp'] ? 1 : 0) -
+        (this.fpsKeys['KeyS'] || this.fpsKeys['ArrowDown'] ? 1 : 0) +
+        this.joystickVec.y;
+      let turnInput =
+        (this.fpsKeys['KeyA'] || this.fpsKeys['ArrowLeft'] ? 1 : 0) -
+        (this.fpsKeys['KeyD'] || this.fpsKeys['ArrowRight'] ? 1 : 0) -
+        this.joystickVec.x;
+      throttle = THREE.MathUtils.clamp(throttle, -1, 1);
+      turnInput = THREE.MathUtils.clamp(turnInput, -1, 1);
+
+      const turboBoost =
+        !!(this.fpsKeys['ShiftLeft'] || this.fpsKeys['ShiftRight'] || this.virtualSprint) && throttle > 0.1;
+      const maxFwd = turboBoost ? 28.5 : 21.5;
+      if (Math.abs(throttle) > 0.05) {
+        const targetSpd = throttle > 0 ? throttle * maxFwd : throttle * 9.5;
+        this.playerVehicleSpeed = THREE.MathUtils.damp(this.playerVehicleSpeed, targetSpd, 4.2, dt);
+      } else {
+        this.playerVehicleSpeed = THREE.MathUtils.damp(this.playerVehicleSpeed, 0, 3.6, dt);
+      }
+
+      const steerRate = Math.min(1, Math.abs(this.playerVehicleSpeed) / 3.5);
+      const revSign = this.playerVehicleSpeed >= -0.2 ? 1 : -1;
+      this.playerVehicleYaw += turnInput * 2.15 * steerRate * revSign * dt;
+      this.playerVehicleSteer = THREE.MathUtils.damp(this.playerVehicleSteer, turnInput * 0.45, 10, dt);
+
+      const sinV = Math.sin(this.playerVehicleYaw);
+      const cosV = Math.cos(this.playerVehicleYaw);
+      this.playerVehiclePos.x += -sinV * this.playerVehicleSpeed * dt;
+      this.playerVehiclePos.z += -cosV * this.playerVehicleSpeed * dt;
+
+      const hitWall = this.resolveCityBuildingCollisions(this.playerVehiclePos, 1.15);
+      if (hitWall) {
+        const absSpd = Math.abs(this.playerVehicleSpeed);
+        if (absSpd > 14.5 && this.fpsGraceTimer <= 0) {
+          this.triggerEnterBackrooms(0, '고속 차량 건물 충돌 · 노클립(Noclip)!');
+          return;
+        }
+        this.fpsNoclipWallTimer += dt;
+        if (this.fpsNoclipWallTimer > 0.72 && Math.abs(throttle) > 0.25 && this.fpsGraceTimer <= 0) {
+          this.triggerEnterBackrooms(0, '벽면 노클립(Noclip) 이상 현상!');
+          return;
+        }
+        if (absSpd > 3.5) {
+          soundEngine.playVehicleCrashImpact();
+          this.shakeIntensity = Math.max(this.shakeIntensity, 0.25);
+        }
+        this.playerVehicleSpeed *= -0.35;
+      } else {
+        this.fpsNoclipWallTimer = Math.max(0, this.fpsNoclipWallTimer - dt * 2.2);
+      }
+
+      let carGroundY = 0.02;
+      if (this.currentCity?.terrain === 'river' && Math.abs(this.playerVehiclePos.x) < 3.6 && Math.abs(this.playerVehiclePos.z) < 28) {
+        const distFromBank = Math.max(0, 27 - Math.abs(this.playerVehiclePos.z));
+        carGroundY = Math.min(3.75, 0.02 + (distFromBank / 9) * 3.68);
+      }
+      this.playerVehiclePos.y = THREE.MathUtils.damp(this.playerVehiclePos.y, carGroundY, 14, dt);
+      this.fpsPos.copy(this.playerVehiclePos);
+
+      this.playerVehicleGroup.position.copy(this.playerVehiclePos);
+      this.playerVehicleGroup.rotation.set(0, this.playerVehicleYaw, 0);
+
+      for (const wp of this.playerVehicleFrontPivots) {
+        wp.rotation.y = this.playerVehicleSteer;
+      }
+      const wheelSpin = -this.playerVehicleSpeed * dt * 2.8;
+      for (const w of this.playerVehicleWheels) {
+        w.rotation.x += wheelSpin;
+      }
+      if (this.playerVehicleRocketPods) {
+        let aimOffset = this.fpsYaw - this.playerVehicleYaw;
+        while (aimOffset > Math.PI) aimOffset -= Math.PI * 2;
+        while (aimOffset < -Math.PI) aimOffset += Math.PI * 2;
+        this.playerVehicleRocketPods.rotation.y = aimOffset;
+      }
+
+      // Ram nearby traffic cars & pedestrians with armored vehicle
+      for (const car of this.builtCity.trafficCars) {
+        if (!car.active || car.flung) continue;
+        const dx = car.pos.x - this.playerVehiclePos.x;
+        const dz = car.pos.z - this.playerVehiclePos.z;
+        if (dx * dx + dz * dz < 2.2 * 2.2 && Math.abs(this.playerVehicleSpeed) > 2.8) {
+          if (Math.abs(this.playerVehicleSpeed) > 20.5 && this.fpsGraceTimer <= 0 && Math.random() < 0.36) {
+            this.triggerEnterBackrooms(0, '정면 대충돌 · 백룸 추락!');
+            return;
+          }
+          car.flung = true;
+          car.respawnTimer = 4.6;
+          car.vel.set(-sinV * Math.abs(this.playerVehicleSpeed) * 0.9, 7.6, -cosV * Math.abs(this.playerVehicleSpeed) * 0.9);
+          car.angVel.set((Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14, (Math.random() - 0.5) * 14);
+          this.gtaHits += 1;
+          soundEngine.playVehicleCrashImpact();
+          this.spawnSparks(car.pos, 10, 0xfef08a, 18, 1.2);
+          this.shakeIntensity = Math.max(this.shakeIntensity, 0.28);
+        }
+      }
+
+      if (Math.abs(this.playerVehicleSpeed) > 3.2) {
+        const hitPeds = this.builtCity.pedestrianSystem?.flingNear(this.playerVehiclePos, 2.0, 14) ?? 0;
+        if (hitPeds > 0) {
+          this.gtaHits += hitPeds;
+          soundEngine.playGtaPunch(true);
+        }
+      }
+
+      const speedRatio = Math.min(1, Math.abs(this.playerVehicleSpeed) / 28);
+      const targetFov = 68 + speedRatio * 12;
+      if (Math.abs(this.fpsCurrentFov - targetFov) > 0.05) {
+        this.fpsCurrentFov = THREE.MathUtils.damp(this.fpsCurrentFov, targetFov, 12, dt);
+        this.camera.fov = this.fpsCurrentFov;
+        this.camera.updateProjectionMatrix();
+      }
+
+      this.camera.position.set(
+        this.playerVehiclePos.x,
+        this.playerVehiclePos.y + 0.96,
+        this.playerVehiclePos.z
+      );
+      this.camera.rotation.order = 'YXZ';
+      this.camera.rotation.set(this.fpsPitch, this.fpsYaw, -turnInput * 0.025 * steerRate);
+
+      if (this.shakeIntensity > 0.02) {
+        this.camera.position.x += (Math.random() - 0.5) * this.shakeIntensity * 0.3;
+        this.camera.position.y += (Math.random() - 0.5) * this.shakeIntensity * 0.25;
+        this.shakeIntensity = THREE.MathUtils.damp(this.shakeIntensity, 0, 8, dt);
+      }
+
+      if (!this.fpsInventoryOpen && this.fpsKeys['KeyG']) {
+        this.fpsFireVehicleAutocannon();
+      }
+      return;
+    }
+
+    // Branch B: On-foot GTA survival movement
     const { dirX, dirZ, strafe, moving, sprinting } = this.getMovementAxesInput(dt, 0.62);
     const speed = sprinting ? 7.2 : 4.2;
 
     this.fpsPos.x += dirX * speed * dt;
     this.fpsPos.z += dirZ * speed * dt;
-    this.resolveCityBuildingCollisions(this.fpsPos, 0.34);
+    const hitBuildingWall = this.resolveCityBuildingCollisions(this.fpsPos, 0.34);
+
+    // Frequent wall-push noclip anomaly into The Backrooms
+    if (hitBuildingWall && moving && sprinting && this.fpsGraceTimer <= 0) {
+      this.fpsNoclipWallTimer += dt;
+      if (this.fpsNoclipWallTimer >= 0.72) {
+        this.triggerEnterBackrooms(0, '벽면 노클립(Noclip) 이상 현상!');
+        return;
+      }
+    } else {
+      this.fpsNoclipWallTimer = Math.max(0, this.fpsNoclipWallTimer - dt * 2.2);
+    }
 
     // Bridge floor elevation for river cities
     let groundY = 0.02;
@@ -4404,6 +4900,56 @@ export class CityDestructionEngine {
       }
     } else {
       this.fpsPos.y = THREE.MathUtils.damp(this.fpsPos.y, groundY, 16, dt);
+    }
+
+    // Zombie bite / player zombie infection spread
+    const peds = this.builtCity.pedestrianSystem;
+    if (peds && this.fpsGraceTimer <= 0) {
+      for (const agent of peds.agents) {
+        if (!agent.active || agent.flung) continue;
+        const dx = this.fpsPos.x - agent.pos.x;
+        const dz = this.fpsPos.z - agent.pos.z;
+        const dSq = dx * dx + dz * dz;
+        if (agent.zombie) {
+          if (dSq < 1.05 * 1.05 && this.fpsBiteCooldown <= 0) {
+            this.fpsBiteCooldown = 1.05;
+            if (!this.fpsInfected) {
+              this.fpsInfected = true;
+              if (this.fpsSkinMat) this.fpsSkinMat.color.setHex(0x4d7c4f);
+              soundEngine.playZombieInfect();
+            }
+            this.applyFpsPlayerDamage(14, 'zombie');
+            if (this.fpsDead) return;
+          }
+        } else if (this.fpsInfected && dSq < 0.9 * 0.9) {
+          peds.infectNear(agent.pos, 1.1, (pos) => {
+            this.spawnParticles(pos, 5, 0x4ade80, 4.2, 0.85, 2);
+            soundEngine.playZombieInfect();
+          });
+        }
+      }
+    }
+
+    // Summoned giant monster close-quarters stomp/aura damage
+    if (this.creatureManager && this.fpsGraceTimer <= 0 && this.fpsCreatureHitCooldown <= 0) {
+      const battleHud = this.creatureManager.getBattleHudState();
+      for (const cid of ['godzilla', 'dialga', 'pikachu', 'eternatus'] as CreatureId[]) {
+        if (!this.summonedCreatures[cid]) continue;
+        const fighter = battleHud.fighters.find((f) => f.id === cid);
+        if (fighter && !fighter.alive) continue;
+        const pose = this.creatureManager.getCreaturePose(cid);
+        const dx = this.fpsPos.x - pose.pos.x;
+        const dz = this.fpsPos.z - pose.pos.z;
+        if (dx * dx + dz * dz < 4.6 * 4.6) {
+          this.fpsCreatureHitCooldown = 1.15;
+          this.applyFpsPlayerDamage(13, 'creature');
+          const pushLen = Math.max(0.1, Math.hypot(dx, dz));
+          this.fpsPos.x += (dx / pushLen) * 2.4;
+          this.fpsPos.z += (dz / pushLen) * 2.4;
+          if (this.fpsDead) return;
+          break;
+        }
+      }
     }
 
     // Check collision against live Traffic Cars & nearby honk/engine audio
@@ -4426,8 +4972,15 @@ export class CityDestructionEngine {
         const lx = dx * cos - dz * sin;
         const lz = dx * sin + dz * cos;
         if (Math.abs(lx) < 0.92 && Math.abs(lz) < 0.56 && Math.abs(this.fpsPos.y - car.pos.y) < 0.85) {
-          this.triggerCarCrashToBackrooms();
-          return;
+          if (Math.random() < 0.62) {
+            this.triggerEnterBackrooms(0, '차량 충돌! 백룸(The Backrooms) 추락!');
+            return;
+          }
+          this.fpsGraceTimer = 0.85;
+          this.applyFpsPlayerDamage(24, 'traffic');
+          this.fpsPos.x += dx >= 0 ? 1.4 : -1.4;
+          this.fpsPos.z += dz >= 0 ? 1.4 : -1.4;
+          if (this.fpsDead) return;
         }
       }
     }
@@ -4593,11 +5146,17 @@ export class CityDestructionEngine {
     this.fpsFistPivot.rotation.set(punchPhase * 0.45, -punchPhase * 0.35, -punchPhase * 0.25);
   }
 
-  private triggerCarCrashToBackrooms() {
+  private triggerEnterBackrooms(level: 0 | 2 = 0, notice?: string) {
     this.playMode = 'backrooms';
-    this.crashFlashTimer = 0.9;
-    this.backroomsSurvivedSec = 0;
-    this.backroomsMonsterDist = 42;
+    this.backroomsLevel = level;
+    this.crashFlashTimer = 0.95;
+    this.backroomsSurvivedSec = level === 0 ? 0 : this.backroomsSurvivedSec;
+    this.backroomsMonsterDist = level === 2 ? 32 : 42;
+    this.backroomsNoclipTimer = 3.8 + Math.random() * 2.4;
+    this.backroomsWallPushTimer = 0;
+    this.playerInVehicle = false;
+    this.playerVehicleSpeed = 0;
+    if (this.playerVehicleGroup) this.playerVehicleGroup.visible = false;
     this.fpsViewModelGroup.visible = false;
     this.fpsAiming = false;
     this.fpsAimBlend = 0;
@@ -4605,7 +5164,18 @@ export class CityDestructionEngine {
     this.fpsDragLooking = false;
     this.joystickVec.set(0, 0);
 
-    soundEngine.playCarCrashToBackrooms();
+    if (notice) {
+      this.noclipNotice = notice;
+      this.noclipNoticeTimer = 2.6;
+    }
+
+    if (level === 2) {
+      soundEngine.playBackroomsLevel2Transition();
+      this.noclipGlitchTimer = 0.5;
+    } else {
+      soundEngine.playCarCrashToBackrooms();
+      this.noclipGlitchTimer = 0.35;
+    }
     soundEngine.startBackroomsHum();
 
     if (this.skyDome) this.skyDome.visible = false;
@@ -4619,14 +5189,22 @@ export class CityDestructionEngine {
       this.scene.remove(this.backroomsSession.group);
     }
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    this.backroomsSession = createBackroomsSession(maxAniso);
+    this.backroomsSession = createBackroomsSession(maxAniso, level);
     this.scene.add(this.backroomsSession.group);
 
-    this.scene.background = new THREE.Color('#1a170a');
-    this.scene.fog = new THREE.FogExp2('#1a170a', 0.072);
-    this.keyLight.intensity = 0.08;
-    this.hemiLight.intensity = 0.14;
-    this.rimLight.intensity = 0.05;
+    if (level === 2) {
+      this.scene.background = new THREE.Color('#140908');
+      this.scene.fog = new THREE.FogExp2('#140908', 0.084);
+      this.keyLight.intensity = 0.06;
+      this.hemiLight.intensity = 0.12;
+      this.rimLight.intensity = 0.08;
+    } else {
+      this.scene.background = new THREE.Color('#1a170a');
+      this.scene.fog = new THREE.FogExp2('#1a170a', 0.072);
+      this.keyLight.intensity = 0.08;
+      this.hemiLight.intensity = 0.14;
+      this.rimLight.intensity = 0.05;
+    }
     if (this.bloomPass) this.bloomPass.strength = 0.25;
 
     this.backroomsFlashlight.visible = true;
@@ -4636,7 +5214,8 @@ export class CityDestructionEngine {
     this.fpsPos.y = 0;
     this.fpsVelY = 0;
     this.fpsOnGround = true;
-    this.fpsYaw = -Math.PI * 0.25;
+    // Yaw = 0 faces -Z (North), so walking straight backwards (+Z) enters Level 2 portal behind Level 0 spawn!
+    this.fpsYaw = 0;
     this.fpsPitch = 0;
     this.fpsStamina = 100;
     this.emitHudState(true);
@@ -4670,7 +5249,37 @@ export class CityDestructionEngine {
 
     this.fpsPos.x += dirX * speed * dt;
     this.fpsPos.z += dirZ * speed * dt;
+    const preX = this.fpsPos.x;
+    const preZ = this.fpsPos.z;
     this.backroomsSession.resolveWallCollision(this.fpsPos, 0.42);
+    const hitWall = Math.hypot(this.fpsPos.x - preX, this.fpsPos.z - preZ) > 0.002;
+
+    // Frequent wall-phase Noclip when pressing into a partition inside Backrooms
+    if (hitWall && moving) {
+      this.backroomsWallPushTimer += dt;
+      if (this.backroomsWallPushTimer >= 0.34) {
+        this.backroomsWallPushTimer = 0;
+        if (this.backroomsSession.tryWallNoclipPhase(this.fpsPos, dirX, dirZ)) {
+          this.triggerNoclipEffect('벽면 노클립(Noclip) 관통!');
+        }
+      }
+    } else {
+      this.backroomsWallPushTimer = Math.max(0, this.backroomsWallPushTimer - dt * 2.0);
+    }
+
+    // Frequent spontaneous Backrooms Noclip anomalies (spatial distortion / warp)
+    this.backroomsNoclipTimer -= dt;
+    if (this.backroomsNoclipTimer <= 0) {
+      this.backroomsNoclipTimer = 3.8 + Math.random() * 2.6;
+      if (Math.random() < 0.56) {
+        const warped = this.backroomsSession.findSafeWarpPos(this.fpsPos);
+        this.fpsPos.x = warped.x;
+        this.fpsPos.z = warped.z;
+        this.triggerNoclipEffect('시공간 노클립(Noclip) 전이!');
+      } else {
+        this.triggerNoclipEffect('현실 왜곡 노클립 파동!');
+      }
+    }
 
     if (!this.fpsOnGround) {
       this.fpsVelY -= 16 * dt;
@@ -4715,6 +5324,11 @@ export class CityDestructionEngine {
     );
     this.backroomsMonsterDist = status.monsterDist;
 
+    if (status.enteredLevel2) {
+      this.triggerEnterBackrooms(2, '백룸 LEVEL 2 · PIPE DREAMS 진입!');
+      return;
+    }
+
     // Tense heartbeat screen shake as monster approaches
     if (status.monsterDist < 9) {
       const fear = (1 - status.monsterDist / 9) * 0.08;
@@ -4755,7 +5369,18 @@ export class CityDestructionEngine {
     // IMPORTANT: Switch playMode to 'destruction' BEFORE calling applyAtmosphere(),
     // because applyAtmosphere() early-returns while playMode is 'backrooms' / 'backrooms_dead'.
     this.playMode = 'destruction';
+    this.backroomsLevel = 0;
     this.crashFlashTimer = 0;
+    this.noclipGlitchTimer = 0;
+    this.noclipNotice = null;
+    this.noclipNoticeTimer = 0;
+    this.fpsDead = false;
+    this.fpsDeathCause = null;
+    this.fpsHp = this.fpsMaxHp;
+    this.fpsInfected = false;
+    this.fpsBurnTimer = 0;
+    if (this.fpsSkinMat) this.fpsSkinMat.color.setHex(0xe3b193);
+    this.destroyPlayerVehicle();
     this.backroomsSurvivedSec = 0;
     this.backroomsMonsterDist = 99;
     this.fpsDragLooking = false;
@@ -4821,6 +5446,20 @@ export class CityDestructionEngine {
       zombieCount: this.builtCity?.pedestrianSystem?.getZombieCount() ?? 0,
       gtaHits: this.gtaHits,
       stamina: Math.round(this.fpsStamina),
+      fpsHp: Math.round(this.fpsHp),
+      fpsMaxHp: this.fpsMaxHp,
+      fpsDead: this.fpsDead,
+      fpsDeathCause: this.fpsDeathCause,
+      fpsInfected: this.fpsInfected,
+      fpsBurning: this.fpsBurnTimer > 0,
+      fpsDamageFlash: this.fpsDamageFlashTimer > 0,
+      hasSummonedVehicle: this.playerVehicleExists,
+      inVehicle: this.playerInVehicle,
+      vehicleSpeedKmh: Math.round(Math.abs(this.playerVehicleSpeed) * 4.5),
+      vehicleRocketCooldown: Number(this.vehicleRocketCooldownTimer.toFixed(1)),
+      backroomsLevel: this.backroomsLevel,
+      noclipGlitch: this.noclipGlitchTimer > 0,
+      noclipNotice: this.noclipNotice,
       monsterDistance: Number(this.backroomsMonsterDist.toFixed(1)),
       backroomsSurvivedSec: Number(this.backroomsSurvivedSec.toFixed(1)),
       crashFlash: this.crashFlashTimer > 0,
@@ -4886,7 +5525,7 @@ export class CityDestructionEngine {
         this.spawnParticles(p.pos, 1, trailCol, 2.2, p.kind === 'meteor' ? 2.2 : 1.0, trailKind);
       }
 
-      // Check direct surface hit with intact segments OR reaching target 3D point / ground
+      // Check direct surface hit with intact segments, moving cars, aircraft, creatures, OR reaching target 3D point / ground
       let hitPos: THREE.Vector3 | null = null;
       if (this.builtCity && p.kind !== 'nuke_bomb') {
         for (const seg of this.builtCity.segments) {
@@ -4901,6 +5540,40 @@ export class CityDestructionEngine {
           ) {
             hitPos = p.pos.clone();
             break;
+          }
+        }
+        if (!hitPos && (p.kind === 'rpg_rocket' || p.kind === 'grenade_40mm')) {
+          for (const car of this.builtCity.trafficCars) {
+            if (!car.active || car.flung) continue;
+            if (p.pos.distanceToSquared(car.pos) < 1.35 * 1.35) {
+              hitPos = p.pos.clone();
+              break;
+            }
+          }
+          if (!hitPos && this.builtCity.aircraftSystem) {
+            for (const unit of this.builtCity.aircraftSystem.units) {
+              if (!unit.destroyed && p.pos.distanceToSquared(unit.pos) < 3.1 * 3.1) {
+                hitPos = p.pos.clone();
+                break;
+              }
+            }
+          }
+          if (!hitPos && this.creatureManager) {
+            const battle = this.creatureManager.getBattleHudState();
+            for (const cid of ['godzilla', 'dialga', 'pikachu', 'eternatus'] as CreatureId[]) {
+              if (!this.summonedCreatures[cid]) continue;
+              const f = battle.fighters.find((item) => item.id === cid);
+              if (f && !f.alive) continue;
+              const pose = this.creatureManager.getCreaturePose(cid);
+              if (
+                Math.hypot(p.pos.x - pose.pos.x, p.pos.z - pose.pos.z) < 3.8 &&
+                p.pos.y >= 0 &&
+                p.pos.y <= pose.height + 1.5
+              ) {
+                hitPos = p.pos.clone();
+                break;
+              }
+            }
           }
         }
       }
@@ -5407,6 +6080,355 @@ export class CityDestructionEngine {
         this.applyExplosionDamage(np.pos, np.radius, 65, 6, '#dc2626', false);
       }
     }
+  }
+
+  private updateFpsFireHazards(dt: number) {
+    for (let i = this.fpsFireHazards.length - 1; i >= 0; i--) {
+      const fh = this.fpsFireHazards[i];
+      fh.age += dt;
+      if (fh.age >= fh.duration) {
+        this.fpsFireHazards.splice(i, 1);
+        continue;
+      }
+      fh.particleTimer -= dt;
+      if (fh.particleTimer <= 0) {
+        fh.particleTimer = 0.24 + Math.random() * 0.14;
+        const rx = (Math.random() - 0.5) * fh.radius * 0.95;
+        const rz = (Math.random() - 0.5) * fh.radius * 0.95;
+        this.spawnParticles(
+          _v1.set(fh.pos.x + rx, 0.2, fh.pos.z + rz),
+          1,
+          Math.random() > 0.35 ? 0xf97316 : 0xfef08a,
+          3.4,
+          1.05,
+          0
+        );
+      }
+    }
+  }
+
+  private explodeAircraftFx(pos: THREE.Vector3) {
+    soundEngine.playGtaRpgExplosion();
+    soundEngine.playImpact('missile');
+    this.spawnFlashCore(pos, 7.5, '#fff7ed', 0.28);
+    this.spawnParticles(pos, 32, 0xf97316, 16, 2.3, 0);
+    this.spawnParticles(pos, 14, 0x334155, 10, 2.8, 1);
+    this.spawnSparks(pos, 26, 0xfef08a, 24, 1.5);
+    this.spawnDebrisBurst(pos, 18, 0x94a3b8, 16);
+    this.shakeIntensity = Math.max(this.shakeIntensity, 0.85);
+    this.gtaHits += 5;
+    this.emitHudState(true);
+  }
+
+  private triggerNoclipEffect(notice: string) {
+    this.noclipGlitchTimer = 0.45;
+    this.noclipNotice = notice;
+    this.noclipNoticeTimer = 2.4;
+    this.shakeIntensity = Math.max(this.shakeIntensity, 0.22);
+    soundEngine.playNoclipGlitch();
+    this.emitHudState(true);
+  }
+
+  private applyFpsPlayerDamage(
+    amount: number,
+    cause: 'zombie' | 'fire' | 'creature' | 'explosion' | 'traffic'
+  ) {
+    if (this.playMode !== 'fps' || this.fpsDead) return;
+    this.fpsHp = Math.max(0, this.fpsHp - Math.max(1, amount));
+    this.fpsDamageFlashTimer = 0.26;
+    this.shakeIntensity = Math.max(this.shakeIntensity, 0.28);
+    this.triggerScreenImpact(0.28, 0.24, '#ef4444');
+    soundEngine.playPlayerHurt(cause);
+
+    if (this.fpsHp <= 0) {
+      this.fpsHp = 0;
+      this.fpsDead = true;
+      this.fpsDeathCause = cause;
+      this.fpsBurnTimer = 0;
+      this.playerInVehicle = false;
+      this.playerVehicleSpeed = 0;
+      this.fpsAiming = false;
+      this.fpsViewModelGroup.visible = false;
+      this.fpsDragLooking = false;
+      this.fpsDragButton = -1;
+      this.joystickVec.set(0, 0);
+      this.virtualSprint = false;
+      for (const k of Object.keys(this.fpsKeys)) {
+        this.fpsKeys[k] = false;
+      }
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+      this.renderer.domElement.style.cursor = 'default';
+      soundEngine.playPlayerDeath();
+    }
+    this.emitHudState(true);
+  }
+
+  public fpsRespawn() {
+    if (this.playMode !== 'fps') return;
+    this.fpsHp = this.fpsMaxHp;
+    this.fpsDead = false;
+    this.fpsDeathCause = null;
+    this.fpsInfected = false;
+    this.fpsBurnTimer = 0;
+    this.fpsDamageFlashTimer = 0;
+    this.fpsStamina = 100;
+    this.fpsGraceTimer = 1.6;
+    this.playerInVehicle = false;
+    this.playerVehicleSpeed = 0;
+    this.fpsAiming = false;
+    this.fpsViewModelGroup.visible = true;
+    if (this.fpsSkinMat) this.fpsSkinMat.color.setHex(0xe3b193);
+    this.fpsPos.set(2.5, 0, 14);
+    this.resolveCityBuildingCollisions(this.fpsPos, 0.35);
+    this.fpsPitch = 0;
+    this.fpsYaw = 0;
+    this.renderer.domElement.style.cursor = 'crosshair';
+    this.emitHudState(true);
+  }
+
+  public fpsCureInfection() {
+    if (this.playMode !== 'fps' || !this.fpsInfected || this.fpsDead) return;
+    this.fpsInfected = false;
+    this.fpsHp = Math.min(this.fpsMaxHp, this.fpsHp + 20);
+    if (this.fpsSkinMat) this.fpsSkinMat.color.setHex(0xe3b193);
+    this.spawnParticles(this.fpsPos.clone().add(new THREE.Vector3(0, 0.6, 0)), 8, 0x38bdf8, 4.2, 0.75);
+    soundEngine.playGtaScopeToggle(true);
+    this.emitHudState(true);
+  }
+
+  private ensurePlayerVehicleMesh(): THREE.Group {
+    if (this.playerVehicleGroup) return this.playerVehicleGroup;
+    const root = new THREE.Group();
+    const geos = this.vehicleDisposables.geometries;
+    const mats = this.vehicleDisposables.materials;
+    const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
+      geos.push(g);
+      return g;
+    };
+    const trackMat = <T extends THREE.Material>(m: T): T => {
+      mats.push(m);
+      return m;
+    };
+
+    const bodyMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.42, metalness: 0.58 }));
+    const trimMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.72, metalness: 0.35 }));
+    const accentMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.35, metalness: 0.62 }));
+    const glassMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.14, metalness: 0.35, transparent: true, opacity: 0.46 })
+    );
+    const tireMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.9, metalness: 0.08 }));
+    const rimMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.3, metalness: 0.85 }));
+    const headLightMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0xfef08a, emissive: 0xfef08a, emissiveIntensity: 1.5, toneMapped: false })
+    );
+
+    const chassis = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.56, 0.5, 3.15)), bodyMat);
+    chassis.position.set(0, 0.42, 0);
+    chassis.castShadow = true;
+    chassis.receiveShadow = true;
+    root.add(chassis);
+
+    const hood = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.42, 0.18, 1.05)), bodyMat);
+    hood.position.set(0, 0.68, -0.98);
+    root.add(hood);
+
+    const bullbar = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.64, 0.24, 0.18)), accentMat);
+    bullbar.position.set(0, 0.38, -1.62);
+    root.add(bullbar);
+
+    const cabin = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.38, 0.48, 1.25)), trimMat);
+    cabin.position.set(0, 0.88, 0.15);
+    root.add(cabin);
+
+    const windshield = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.28, 0.34, 0.08)), glassMat);
+    windshield.position.set(0, 0.88, -0.49);
+    windshield.rotation.x = 0.26;
+    root.add(windshield);
+
+    [-0.56, 0.56].forEach((lx) => {
+      const hl = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.12, 0.06)), headLightMat);
+      hl.position.set(lx, 0.48, -1.59);
+      root.add(hl);
+    });
+
+    // Roof rotating turret with twin rocket pods & autocannon barrels
+    const turret = new THREE.Group();
+    turret.position.set(0, 1.18, 0.18);
+    const turretBase = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.38, 0.44, 0.18, 12)), trimMat);
+    turret.add(turretBase);
+
+    const podGeo = trackGeo(new THREE.BoxGeometry(0.24, 0.22, 0.68));
+    [-0.44, 0.44].forEach((px) => {
+      const pod = new THREE.Mesh(podGeo, accentMat);
+      pod.position.set(px, 0.16, -0.05);
+      turret.add(pod);
+      const cap = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.08, 0.08, 0.06, 8)), tireMat);
+      cap.rotation.x = Math.PI / 2;
+      cap.position.set(px, 0.16, -0.4);
+      turret.add(cap);
+    });
+
+    [-0.14, 0.14].forEach((bx) => {
+      const barrel = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.036, 0.042, 0.85, 8)), rimMat);
+      barrel.rotation.x = Math.PI / 2;
+      barrel.position.set(bx, 0.12, -0.42);
+      turret.add(barrel);
+    });
+
+    root.add(turret);
+    this.playerVehicleRocketPods = turret;
+
+    // 4 oversized tactical off-road wheels
+    this.playerVehicleWheels = [];
+    this.playerVehicleFrontPivots = [];
+    const wheelGeo = trackGeo(new THREE.CylinderGeometry(0.32, 0.32, 0.24, 14));
+    wheelGeo.rotateZ(Math.PI / 2);
+    const hubGeo = trackGeo(new THREE.CylinderGeometry(0.16, 0.16, 0.26, 8));
+    hubGeo.rotateZ(Math.PI / 2);
+
+    const wheelCoords: Array<{ x: number; z: number; front: boolean }> = [
+      { x: -0.84, z: -0.96, front: true },
+      { x: 0.84, z: -0.96, front: true },
+      { x: -0.84, z: 0.96, front: false },
+      { x: 0.84, z: 0.96, front: false },
+    ];
+    for (const wc of wheelCoords) {
+      const pivot = new THREE.Group();
+      pivot.position.set(wc.x, 0.32, wc.z);
+      const wheel = new THREE.Group();
+      wheel.add(new THREE.Mesh(wheelGeo, tireMat), new THREE.Mesh(hubGeo, rimMat));
+      pivot.add(wheel);
+      root.add(pivot);
+      this.playerVehicleWheels.push(wheel);
+      if (wc.front) this.playerVehicleFrontPivots.push(pivot);
+    }
+
+    this.scene.add(root);
+    this.playerVehicleGroup = root;
+    return root;
+  }
+
+  private destroyPlayerVehicle() {
+    this.playerInVehicle = false;
+    this.playerVehicleExists = false;
+    this.playerVehicleSpeed = 0;
+    this.playerVehicleWheels = [];
+    this.playerVehicleFrontPivots = [];
+    this.playerVehicleRocketPods = null;
+    if (this.playerVehicleGroup) {
+      this.scene.remove(this.playerVehicleGroup);
+      this.playerVehicleGroup = null;
+    }
+    this.vehicleDisposables.geometries.forEach((g) => g.dispose());
+    this.vehicleDisposables.materials.forEach((m) => m.dispose());
+    this.vehicleDisposables = { geometries: [], materials: [] };
+  }
+
+  public fpsSummonVehicle() {
+    if (this.playMode !== 'fps' || !this.builtCity || this.fpsDead) return;
+    if (this.playerInVehicle) {
+      this.fpsToggleEnterVehicle();
+    }
+    const sinY = Math.sin(this.fpsYaw);
+    const cosY = Math.cos(this.fpsYaw);
+    this.playerVehiclePos.set(this.fpsPos.x - sinY * 3.8, this.fpsPos.y, this.fpsPos.z - cosY * 3.8);
+    this.resolveCityBuildingCollisions(this.playerVehiclePos, 1.15);
+    this.playerVehicleYaw = this.fpsYaw;
+    this.playerVehicleSpeed = 0;
+    this.playerVehicleSteer = 0;
+    this.playerVehicleExists = true;
+
+    const grp = this.ensurePlayerVehicleMesh();
+    grp.visible = true;
+    grp.position.copy(this.playerVehiclePos);
+    grp.rotation.set(0, this.playerVehicleYaw, 0);
+
+    this.spawnShockwave(this.playerVehiclePos.clone().add(new THREE.Vector3(0, 0.25, 0)), 4.5, '#f59e0b', 0.28);
+    this.spawnParticles(this.playerVehiclePos.clone().add(new THREE.Vector3(0, 0.5, 0)), 14, 0xfbbf24, 6.5, 0.9);
+    soundEngine.playVehicleSummon();
+
+    // Immediately board the summoned armed vehicle so player can drive & fire rockets right away!
+    this.playerInVehicle = true;
+    this.fpsAiming = false;
+    this.fpsViewModelGroup.visible = false;
+    this.emitHudState(true);
+  }
+
+  public fpsToggleEnterVehicle() {
+    if (this.playMode !== 'fps' || !this.builtCity || this.fpsDead || !this.playerVehicleExists) return;
+    if (this.playerInVehicle) {
+      this.playerInVehicle = false;
+      const cosV = Math.cos(this.playerVehicleYaw);
+      const sinV = Math.sin(this.playerVehicleYaw);
+      this.fpsPos.set(
+        this.playerVehiclePos.x - cosV * 1.8,
+        this.playerVehiclePos.y,
+        this.playerVehiclePos.z + sinV * 1.8
+      );
+      this.resolveCityBuildingCollisions(this.fpsPos, 0.35);
+      this.fpsViewModelGroup.visible = true;
+      soundEngine.playGtaWeaponSwap();
+    } else if (this.fpsPos.distanceTo(this.playerVehiclePos) < 5.5) {
+      this.playerInVehicle = true;
+      this.fpsAiming = false;
+      this.fpsViewModelGroup.visible = false;
+      soundEngine.playVehicleSummon();
+    }
+    this.emitHudState(true);
+  }
+
+  public fpsFireVehicleRocket() {
+    if (this.playMode !== 'fps' || !this.builtCity || this.fpsDead || !this.playerInVehicle) return;
+    if (this.vehicleRocketCooldownTimer > 0) return;
+    this.vehicleRocketCooldownTimer = this.vehicleRocketMaxCooldown;
+
+    this.camera.updateMatrixWorld();
+    const camPos = this.camera.position.clone();
+    const camFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+    const camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
+    const targetPt = camPos.clone().addScaledVector(camFwd, 80);
+
+    [-0.45, 0.45].forEach((side) => {
+      const origin = camPos
+        .clone()
+        .addScaledVector(camRight, side)
+        .addScaledVector(camFwd, 1.35)
+        .add(new THREE.Vector3(0, 0.34, 0));
+      this.spawnProjectile('rpg_rocket', origin, targetPt, 54, camFwd.clone().multiplyScalar(54), 1.4);
+    });
+
+    soundEngine.playVehicleRocket();
+    this.shakeIntensity = Math.max(this.shakeIntensity, 0.36);
+    this.emitHudState(true);
+  }
+
+  public fpsFireVehicleAutocannon() {
+    if (this.playMode !== 'fps' || !this.builtCity || this.fpsDead || !this.playerInVehicle) return;
+    if (this.vehicleGunCooldown > 0) return;
+    this.vehicleGunCooldown = 0.085;
+
+    this.camera.updateMatrixWorld();
+    const camPos = this.camera.position.clone();
+    const camFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+    const camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
+
+    [-0.18, 0.18].forEach((side) => {
+      const muzzle = camPos
+        .clone()
+        .addScaledVector(camRight, side)
+        .addScaledVector(camFwd, 1.45)
+        .add(new THREE.Vector3(0, 0.28, 0));
+      const spreadDir = camFwd
+        .clone()
+        .addScaledVector(camRight, (Math.random() - 0.5) * 0.025)
+        .normalize();
+      this.fireSingleBulletRay(camPos, spreadDir, muzzle, 48, 65, 0xfbbf24, 95, 0.024, 1.1);
+    });
+    soundEngine.playGtaGunshot('rifle');
+    this.shakeIntensity = Math.max(this.shakeIntensity, 0.07);
+    this.emitHudState(true);
   }
 
   private updateTransientFx(dt: number) {
@@ -5956,6 +6978,7 @@ export class CityDestructionEngine {
     window.removeEventListener('contextmenu', this.onContextMenu);
 
     soundEngine.stopBackroomsHum();
+    this.destroyPlayerVehicle();
     if (this.backroomsSession) {
       this.scene.remove(this.backroomsSession.group);
       this.backroomsSession.dispose();
@@ -5978,6 +7001,7 @@ export class CityDestructionEngine {
     this.laserBeamShaderMat?.dispose();
     this.rubbleInstanced.geometry.dispose();
     (this.rubbleInstanced.material as THREE.Material).dispose();
+    this.weatherSystem?.dispose();
     this.composerTarget?.dispose();
     this.composer?.dispose();
     this.controls.dispose();

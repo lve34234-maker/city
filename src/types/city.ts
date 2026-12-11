@@ -219,6 +219,20 @@ export interface GtaBackroomsHudState {
   zombieCount: number;
   gtaHits: number;
   stamina: number; // 0-100
+  fpsHp: number; // 0-100
+  fpsMaxHp: number;
+  fpsDead: boolean;
+  fpsDeathCause: 'zombie' | 'fire' | 'creature' | 'explosion' | 'traffic' | null;
+  fpsInfected: boolean;
+  fpsBurning: boolean;
+  fpsDamageFlash: boolean;
+  hasSummonedVehicle: boolean;
+  inVehicle: boolean;
+  vehicleSpeedKmh: number;
+  vehicleRocketCooldown: number; // 0-1 normalized remaining cooldown
+  backroomsLevel: 0 | 2;
+  noclipGlitch: boolean;
+  noclipNotice: string | null;
   monsterDistance: number; // meters in Backrooms
   backroomsSurvivedSec: number;
   crashFlash: boolean;
@@ -237,6 +251,15 @@ export interface CityDestructionStats {
 
 export type ThemeMode = 'dark' | 'light';
 export type GraphicsQuality = 'low' | 'medium' | 'high';
+export type WeatherCondition = 'clear' | 'rain' | 'storm' | 'snow' | 'fog';
+
+export interface WeatherState {
+  condition: WeatherCondition;
+  intensity: number; // 0.2 - 1.0
+  fogDensity: number; // 0.0 - 1.0
+  windSpeed: number; // 0.0 - 1.0
+}
+
 export type SoundChannelId = 'explosion' | 'laser' | 'gunfire' | 'creature' | 'vehicle';
 
 export interface SoundChannelSettings {

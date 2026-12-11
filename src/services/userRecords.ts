@@ -234,6 +234,37 @@ export async function updateUserNickname(uid: string, nickname: string): Promise
   }
 }
 
+export async function syncNicknameToPublicRecords(uid: string, nickname: string): Promise<void> {
+  const safeNick = nickname.trim().slice(0, 32) || '지휘관';
+  if (!db) return;
+  try {
+    const q = query(
+      collection(db, 'publicDestructions'),
+      where('updatedAt', '>=', PUBLIC_RECORDS_MIN_EPOCH),
+      orderBy('updatedAt', 'desc'),
+      limit(50)
+    );
+    const snap = await getDocs(q);
+    const updates: Promise<void>[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      if (d.ownerId === uid && d.playerName !== safeNick) {
+        updates.push(
+          updateDoc(docSnap.ref, {
+            playerName: safeNick,
+            updatedAt: serverTimestamp(),
+          })
+        );
+      }
+    });
+    if (updates.length > 0) {
+      await Promise.all(updates);
+    }
+  } catch (err) {
+    console.error('Failed to sync nickname to public destruction records:', err);
+  }
+}
+
 export async function updateUserSettings(uid: string, settings: GameSettings): Promise<void> {
   if (!db) return;
   const path = `users/${uid}`;

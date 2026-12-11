@@ -168,6 +168,66 @@ const STYLE_SPECS: Record<VehicleStyle, VehicleStyleSpecs> = {
       [-0.48, 0.17],
     ],
   },
+  tank: {
+    length: 1.92,
+    width: 0.92,
+    hoodY: 0.24,
+    roofY: 0.52,
+    wheelRadius: 0.15,
+    wheelWidth: 0.16,
+    frontAxleX: 0.56,
+    rearAxleX: -0.56,
+    bodyProfile: [
+      [-0.9, 0.0],
+      [-0.86, 0.24],
+      [0.72, 0.24],
+      [0.92, 0.1],
+      [0.86, -0.02],
+      [-0.86, -0.02],
+    ],
+    glassProfile: [
+      [-0.1, 0.25],
+      [0.1, 0.25],
+      [0.1, 0.28],
+      [-0.1, 0.28],
+    ],
+  },
+  humvee: {
+    length: 1.62,
+    width: 0.78,
+    hoodY: 0.22,
+    roofY: 0.52,
+    wheelRadius: 0.17,
+    wheelWidth: 0.13,
+    frontAxleX: 0.52,
+    rearAxleX: -0.5,
+    bodyProfile: [
+      [-0.78, -0.02],
+      [-0.78, 0.28],
+      [-0.56, 0.48],
+      [0.14, 0.48],
+      [0.34, 0.25],
+      [0.78, 0.22],
+      [0.81, 0.08],
+      [0.78, -0.04],
+      [0.64, -0.04],
+      [0.6, 0.1],
+      [0.42, 0.1],
+      [0.38, -0.04],
+      [-0.38, -0.04],
+      [-0.42, 0.1],
+      [-0.6, 0.1],
+      [-0.64, -0.04],
+    ],
+    glassProfile: [
+      [-0.5, 0.27],
+      [-0.44, 0.45],
+      [0.12, 0.45],
+      [0.3, 0.27],
+      [0.27, 0.24],
+      [-0.48, 0.24],
+    ],
+  },
 };
 
 function makeExtrudedProfile(
@@ -365,19 +425,140 @@ export function createVehicleRigFactory(
 
   const styles: VehicleStyle[] = ['sedan', 'suv', 'sports', 'compact'];
 
+  const createTankMesh = (car: TrafficCar, root: THREE.Group, verticalOffset: number) => {
+    const armorMat = getPaintMat(car.color || 0x4b5332);
+    const trackMatDark = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x1c1f1a, roughness: 0.88, metalness: 0.25 })
+    );
+    const chassisPivot = new THREE.Group();
+    chassisPivot.position.y = verticalOffset;
+    root.add(chassisPivot);
+
+    // Slanted heavy main hull
+    const lowerHull = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.78, 0.24, 0.62)), armorMat);
+    lowerHull.position.y = 0.08;
+    lowerHull.castShadow = !isSoftwareGl;
+    chassisPivot.add(lowerHull);
+
+    const glacis = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.45, 0.16, 0.6)), armorMat);
+    glacis.position.set(0.84, 0.12, 0);
+    glacis.rotation.z = -0.38;
+    chassisPivot.add(glacis);
+
+    // Armored side skirts & heavy continuous tracks
+    const wheelSpinMeshes: THREE.Object3D[] = [];
+    const roadWheelGeo = trackGeo(new THREE.CylinderGeometry(0.11, 0.11, 0.14, 10));
+    roadWheelGeo.rotateX(Math.PI / 2);
+
+    [-0.39, 0.39].forEach((tz) => {
+      const trackPod = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.86, 0.22, 0.18)), trackMatDark);
+      trackPod.position.set(0, 0.02, tz);
+      trackPod.castShadow = !isSoftwareGl;
+      chassisPivot.add(trackPod);
+
+      const skirt = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.82, 0.13, 0.04)), armorMat);
+      skirt.position.set(0, 0.12, tz + (tz > 0 ? 0.095 : -0.095));
+      chassisPivot.add(skirt);
+
+      for (let rw = -0.68; rw <= 0.68; rw += 0.34) {
+        const wheel = new THREE.Mesh(roadWheelGeo, chromeMat);
+        wheel.position.set(rw, -0.02, tz);
+        chassisPivot.add(wheel);
+        wheelSpinMeshes.push(wheel);
+      }
+    });
+
+    // Rotating 360-degree armored turret + 120mm smoothbore barrel
+    const turretPivot = new THREE.Group();
+    turretPivot.position.set(-0.04, 0.26, 0);
+    chassisPivot.add(turretPivot);
+
+    const turretHull = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.92, 0.22, 0.56)), armorMat);
+    turretHull.castShadow = !isSoftwareGl;
+    turretPivot.add(turretHull);
+
+    const turretCheek = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.32, 0.19, 0.48)), armorMat);
+    turretCheek.position.set(0.46, 0, 0);
+    turretCheek.rotation.z = -0.25;
+    turretPivot.add(turretCheek);
+
+    const cupola = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.12, 0.14, 0.09, 8)), trimMat);
+    cupola.position.set(-0.14, 0.15, 0.12);
+    turretPivot.add(cupola);
+
+    const barrel = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.038, 0.048, 1.32, 10)), trimMat);
+    barrel.rotation.z = Math.PI / 2;
+    barrel.position.set(0.96, 0.02, 0);
+    turretPivot.add(barrel);
+
+    const boreEvac = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.06, 0.06, 0.24, 10)), armorMat);
+    boreEvac.rotation.z = Math.PI / 2;
+    boreEvac.position.set(0.84, 0.02, 0);
+    turretPivot.add(boreEvac);
+
+    // Tactical headlights & rear brake lights
+    const headMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xfefce8,
+        emissive: 0xfef08a,
+        emissiveIntensity: isNight ? 2.8 : 0.75,
+        roughness: 0.25,
+      })
+    );
+    const tailMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x991b1b,
+        emissive: 0xef4444,
+        emissiveIntensity: isNight ? 1.4 : 0.65,
+        roughness: 0.3,
+      })
+    );
+    [-0.24, 0.24].forEach((lz) => {
+      const hl = new THREE.Mesh(lightGeo, headMat);
+      hl.position.set(0.92, 0.16, lz);
+      chassisPivot.add(hl);
+      const tl = new THREE.Mesh(lightGeo, tailMat);
+      tl.position.set(-0.91, 0.15, lz);
+      chassisPivot.add(tl);
+    });
+
+    car.group = root;
+    car.chassisPivot = chassisPivot;
+    car.turretPivot = turretPivot;
+    car.frontWheelPivots = [];
+    car.wheelSpinMeshes = wheelSpinMeshes;
+    car.wheelRadius = 0.11;
+    car.headMat = headMat;
+    car.tailMat = tailMat;
+    car.baseSpeed = car.speed;
+    car.currentSpeed = car.speed;
+    car.prevYaw = car.rot.y;
+    car.steerAngle = 0;
+    car.pitchAngle = 0;
+    car.rollAngle = 0;
+    car.braking = false;
+    car.brakeTimer = Math.random() * 6;
+    car.turnSignalDir = 0;
+    return root;
+  };
+
   const createVehicleMesh = (car: TrafficCar, index: number): THREE.Group => {
     const style = car.style ?? styles[index % styles.length];
     car.style = style;
     const spec = STYLE_SPECS[style];
-    const geos = getStyleGeos(style);
-    const paintMat = getPaintMat(car.color);
-
     const root = new THREE.Group();
     root.position.copy(car.pos);
     root.rotation.copy(car.rot);
+    const verticalOffset = -0.22 + spec.wheelRadius;
+
+    if (style === 'tank') {
+      return createTankMesh(car, root, verticalOffset);
+    }
+
+    const geos = getStyleGeos(style);
+    const paintMat = getPaintMat(car.color);
 
     // Offset so tire contact rests at road top (car.pos.y is ~0.24 above road)
-    const verticalOffset = -0.22 + spec.wheelRadius;
     const chassisPivot = new THREE.Group();
     chassisPivot.position.y = verticalOffset;
     root.add(chassisPivot);
@@ -479,6 +660,31 @@ export function createVehicleRigFactory(
         rail.position.set(-0.2, spec.roofY + 0.02, rz);
         chassisPivot.add(rail);
       });
+    }
+
+    if (style === 'humvee') {
+      // Tactical bullbar + roof gunner ring turret & heavy machine gun
+      const bullbar = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.08, 0.16, 0.56)), trimMat);
+      bullbar.position.set(frontX + 0.04, 0.12, 0);
+      chassisPivot.add(bullbar);
+
+      const turretPivot = new THREE.Group();
+      turretPivot.position.set(-0.18, spec.roofY - 0.02, 0);
+      chassisPivot.add(turretPivot);
+
+      const ring = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.18, 0.19, 0.08, 10)), trimMat);
+      turretPivot.add(ring);
+
+      const gunShield = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.04, 0.16, 0.24)), paintMat);
+      gunShield.position.set(0.16, 0.11, 0);
+      turretPivot.add(gunShield);
+
+      const hmgBarrel = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.018, 0.022, 0.44, 6)), trimMat);
+      hmgBarrel.rotation.z = Math.PI / 2;
+      hmgBarrel.position.set(0.32, 0.13, 0);
+      turretPivot.add(hmgBarrel);
+
+      car.turretPivot = turretPivot;
     }
 
     // 5. Headlights (emit forward), Taillights (brighten on brake), Turn indicators
@@ -648,6 +854,10 @@ export function updateVehicleVisuals(
       9,
       dt
     );
+  }
+
+  if (car.turretPivot && !car.flung) {
+    car.turretPivot.rotation.y = Math.sin(timeNowSec * 0.72 + car.pos.x * 0.15) * 0.52;
   }
 
   if (car.tailMat) {

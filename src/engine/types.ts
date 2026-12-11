@@ -43,7 +43,7 @@ export interface DestructibleBuilding {
   destroyed: boolean;
 }
 
-export type VehicleStyle = 'sedan' | 'suv' | 'sports' | 'compact';
+export type VehicleStyle = 'sedan' | 'suv' | 'sports' | 'compact' | 'tank' | 'humvee';
 
 export interface TrafficCar {
   active: boolean;
@@ -74,6 +74,7 @@ export interface TrafficCar {
   brakeTimer?: number;
   group?: THREE.Group;
   chassisPivot?: THREE.Group;
+  turretPivot?: THREE.Group;
   frontWheelPivots?: THREE.Group[];
   wheelSpinMeshes?: THREE.Object3D[];
   wheelRadius?: number;

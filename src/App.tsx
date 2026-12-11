@@ -39,6 +39,7 @@ import {
   InteractionMode,
   KoreaCitySpec,
   WeaponId,
+  WeatherState,
 } from './types/city';
 import { KoreaGoogleMapModal } from './components/KoreaGoogleMapModal';
 import { ControlDock } from './components/ControlDock';
@@ -49,6 +50,12 @@ import { GtaBackroomsOverlay } from './components/GtaBackroomsOverlay';
 import { LobbyScreen } from './components/LobbyScreen';
 import { SettingsModal } from './components/SettingsModal';
 import { PatchNotesModal } from './components/PatchNotesModal';
+import {
+  DEFAULT_WEATHER_STATE,
+  WEATHER_OPTIONS,
+  WeatherControlPanel,
+  WeatherIcon,
+} from './components/WeatherControlPanel';
 import { useViewportLayout } from './hooks/useViewportLayout';
 import {
   ensureUserProfile,
@@ -59,6 +66,7 @@ import {
   normalizeDocId,
   saveGuestDestroyedCity,
   saveLocalSettings,
+  syncNicknameToPublicRecords,
   syncUserRecordsToPublic,
   updateUserNickname,
   updateUserSettings,
@@ -135,6 +143,20 @@ const INITIAL_HUD_STATE: GtaBackroomsHudState = {
   zombieCount: 0,
   gtaHits: 0,
   stamina: 100,
+  fpsHp: 100,
+  fpsMaxHp: 100,
+  fpsDead: false,
+  fpsDeathCause: null,
+  fpsInfected: false,
+  fpsBurning: false,
+  fpsDamageFlash: false,
+  hasSummonedVehicle: false,
+  inVehicle: false,
+  vehicleSpeedKmh: 0,
+  vehicleRocketCooldown: 0,
+  backroomsLevel: 0,
+  noclipGlitch: false,
+  noclipNotice: null,
   monsterDistance: 99,
   backroomsSurvivedSec: 0,
   crashFlash: false,
@@ -213,6 +235,8 @@ export default function App() {
   const [activeWeapon, setActiveWeapon] = useState<WeaponId>(() => loadSavedHotbar()[0]);
   const [interactionMode, setInteractionMode] = useState<InteractionMode>('attack');
   const [isNight, setIsNight] = useState(false);
+  const [weather, setWeather] = useState<WeatherState>(DEFAULT_WEATHER_STATE);
+  const [weatherPanelOpen, setWeatherPanelOpen] = useState(false);
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const viewport = useViewportLayout();
@@ -264,6 +288,10 @@ export default function App() {
   const latestStatsRef = useRef(stats);
   latestStatsRef.current = stats;
 
+  const activeAuthUidRef = useRef<string | null>(null);
+  const authTransitioningRef = useRef(false);
+  const publicRefreshSeqRef = useRef(0);
+
   const landmarkTimerRef = useRef<number | null>(null);
   const recordSaveTimerRef = useRef<number | null>(null);
   const lastSavedStatsRef = useRef<Record<string, { pct: number; shots: number }>>({});
@@ -290,20 +318,26 @@ export default function App() {
   }, [showLobby, settingsOpen, patchNotesOpen]);
 
   const refreshPublicRecords = useCallback(async (uid?: string | null) => {
+    const reqSeq = ++publicRefreshSeqRef.current;
+    const targetUid = uid !== undefined ? uid : authUserRef.current?.uid ?? null;
     setPublicRecordsLoading(true);
     setPublicRecordsError(null);
     try {
-      const rawPublic = await loadPublicDestroyedCities(uid ?? authUserRef.current?.uid ?? null);
+      const rawPublic = await loadPublicDestroyedCities(targetUid);
+      if (reqSeq !== publicRefreshSeqRef.current) return;
       const resolved = rawPublic.map((r) => ({
         ...r,
         cityId: resolveRecordCityId(r),
       }));
       setPublicDestroyedRecords(resolved);
     } catch (err) {
+      if (reqSeq !== publicRefreshSeqRef.current) return;
       console.error('Failed to load shared destroyed cities:', err);
       setPublicRecordsError('전체 파괴 기록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.');
     } finally {
-      setPublicRecordsLoading(false);
+      if (reqSeq === publicRefreshSeqRef.current) {
+        setPublicRecordsLoading(false);
+      }
     }
   }, []);
 
@@ -329,8 +363,32 @@ export default function App() {
     });
 
     const unsub = onAuthStateChanged(auth, async (user) => {
+      const prevUid = activeAuthUidRef.current;
+      const nextUid = user?.uid ?? null;
+      authUserRef.current = user;
+      activeAuthUidRef.current = nextUid;
       setAuthUser(user);
+
+      if (recordSaveTimerRef.current) {
+        window.clearTimeout(recordSaveTimerRef.current);
+        recordSaveTimerRef.current = null;
+      }
+
+      // Reset in-memory city destruction when logging out or switching between accounts
+      // so the previous user's city state can never be attributed to the next account.
+      if (prevUid !== null && nextUid !== prevUid) {
+        lastSavedStatsRef.current = {};
+        setStats(INITIAL_STATS);
+        latestStatsRef.current = INITIAL_STATS;
+        setCityHistory({});
+        if (engineRef.current) {
+          void engineRef.current.loadCity(currentCityRef.current, true);
+        }
+      }
+
       if (!user) {
+        authTransitioningRef.current = false;
+        userNicknameRef.current = '게스트';
         setUserNickname('게스트');
         const guestRecords = loadGuestDestroyedCities();
         setDestroyedRecords(guestRecords);
@@ -341,18 +399,26 @@ export default function App() {
         return;
       }
 
+      authTransitioningRef.current = true;
+      lastSavedStatsRef.current = {};
+      setDestroyedRecords([]);
+      setCityHistory({});
       setAuthError(null);
       setCanRetryRedirect(false);
       const defaultNick =
         user.displayName?.trim() || user.email?.split('@')[0] || '지휘관';
+      userNicknameRef.current = defaultNick;
       setUserNickname(defaultNick);
 
       try {
         const profile = await ensureUserProfile(user.uid, defaultNick, loadLocalSettings());
+        if (activeAuthUidRef.current !== user.uid) return;
+        userNicknameRef.current = profile.nickname;
         setUserNickname(profile.nickname);
         setSettings(profile.settings);
 
         const rawRecords = await loadUserDestroyedCities(user.uid, profile.nickname);
+        if (activeAuthUidRef.current !== user.uid) return;
         const records = rawRecords.map((r) => ({
           ...r,
           cityId: resolveRecordCityId(r),
@@ -366,10 +432,15 @@ export default function App() {
         if (records.length > 0) {
           await syncUserRecordsToPublic(user.uid, profile.nickname, rawRecords);
         }
+        if (activeAuthUidRef.current !== user.uid) return;
         void refreshPublicRecords(user.uid);
       } catch (err) {
         console.error('Failed to load authenticated profile:', err);
         setAuthError('계정 기록 동기화 중 오류가 발생했습니다.');
+      } finally {
+        if (activeAuthUidRef.current === user.uid) {
+          authTransitioningRef.current = false;
+        }
       }
     });
     return () => unsub();
@@ -377,6 +448,7 @@ export default function App() {
 
   const persistCurrentDestruction = useCallback(
     (immediate = false) => {
+      if (authTransitioningRef.current) return;
       const city = currentCityRef.current;
       const st = latestStatsRef.current;
       if (st.destructionPercent < 0.5 && st.destroyedBuildings === 0 && st.shotsFired === 0) {
@@ -406,6 +478,7 @@ export default function App() {
         return;
       }
 
+      const targetUid = user.uid;
       const normalizedKey = normalizeDocId(city.id);
       setDestroyedRecords((prev) => {
         const idx = prev.findIndex((item) => normalizeDocId(item.cityId) === normalizedKey);
@@ -429,12 +502,23 @@ export default function App() {
       }
 
       const writeNow = () => {
+        if (activeAuthUidRef.current !== targetUid || authTransitioningRef.current) {
+          return;
+        }
+        const latestNick = userNicknameRef.current || currentName;
         lastSavedStatsRef.current[normalizedKey] = {
           pct: entry.destructionPercent,
           shots: entry.shotsFired,
         };
-        void upsertUserDestroyedCity(user.uid, currentName, entry)
-          .then(() => refreshPublicRecords(user.uid))
+        void upsertUserDestroyedCity(targetUid, latestNick, {
+          ...entry,
+          playerName: latestNick,
+        })
+          .then(() => {
+            if (activeAuthUidRef.current === targetUid) {
+              return refreshPublicRecords(targetUid);
+            }
+          })
           .catch((err) => {
             console.error('Failed to persist destroyed city:', err);
           });
@@ -666,6 +750,17 @@ export default function App() {
     });
   }, []);
 
+  const handleSetNight = useCallback((night: boolean) => {
+    if (playModeRef.current !== 'destruction') return;
+    setIsNight(night);
+    engineRef.current?.setNightMode(night);
+  }, []);
+
+  const handleChangeWeather = useCallback((nextWeather: WeatherState) => {
+    setWeather(nextWeather);
+    engineRef.current?.setWeather(nextWeather);
+  }, []);
+
   const handleChangeSettings = useCallback((nextSettings: GameSettings) => {
     setSettings(nextSettings);
     const user = authUserRef.current;
@@ -759,11 +854,16 @@ export default function App() {
       if (!user) return;
       try {
         const saved = await updateUserNickname(user.uid, nextNick);
+        if (activeAuthUidRef.current !== user.uid) return;
         setUserNickname(saved);
         userNicknameRef.current = saved;
         setDestroyedRecords((prev) =>
           prev.map((item) => ({ ...item, playerName: saved }))
         );
+        setPublicDestroyedRecords((prev) =>
+          prev.map((item) => (item.ownerId === user.uid ? { ...item, playerName: saved } : item))
+        );
+        await syncNicknameToPublicRecords(user.uid, saved);
         persistCurrentDestruction(true);
         void refreshPublicRecords(user.uid);
       } catch (err) {
@@ -824,6 +924,7 @@ export default function App() {
     setMapModalOpen(false);
     setInventoryOpen(false);
     setFpsInventoryOpen(false);
+    setWeatherPanelOpen(false);
     setShowLobby(true);
   }, [persistCurrentDestruction, refreshPublicRecords]);
 
@@ -832,6 +933,7 @@ export default function App() {
     setMapModalOpen(false);
     setInventoryOpen(false);
     setFpsInventoryOpen(false);
+    setWeatherPanelOpen(false);
     engineRef.current?.enterFpsMode();
   }, []);
 
@@ -869,6 +971,26 @@ export default function App() {
 
   const handleJump = useCallback(() => {
     engineRef.current?.fpsJump();
+  }, []);
+
+  const handleSummonVehicle = useCallback(() => {
+    engineRef.current?.fpsSummonVehicle();
+  }, []);
+
+  const handleToggleEnterVehicle = useCallback(() => {
+    engineRef.current?.fpsToggleEnterVehicle();
+  }, []);
+
+  const handleFireVehicleRocket = useCallback(() => {
+    engineRef.current?.fpsFireVehicleRocket();
+  }, []);
+
+  const handleRespawnFps = useCallback(() => {
+    engineRef.current?.fpsRespawn();
+  }, []);
+
+  const handleCureInfection = useCallback(() => {
+    engineRef.current?.fpsCureInfection();
   }, []);
 
   const handleFinishBackroomsDeath = useCallback(() => {
@@ -933,6 +1055,10 @@ export default function App() {
           setMapModalOpen(false);
           return;
         }
+        if (weatherPanelOpen) {
+          setWeatherPanelOpen(false);
+          return;
+        }
       }
       if (e.key.toLowerCase() === 'i' && !mapModalOpen) {
         setInventoryOpen((prev) => !prev);
@@ -972,6 +1098,7 @@ export default function App() {
     mapModalOpen,
     patchNotesOpen,
     settingsOpen,
+    weatherPanelOpen,
   ]);
 
   const currentCityLabel = useMemo(
@@ -1049,6 +1176,9 @@ export default function App() {
                 onResetCity={handleResetCity}
                 isNight={isNight}
                 onToggleNight={handleToggleNight}
+                weather={weather}
+                onChangeWeather={handleChangeWeather}
+                onOpenWeatherPanel={() => setWeatherPanelOpen(true)}
                 soundMuted={settings.soundMuted}
                 onToggleMute={handleToggleMute}
                 onOpenSettings={() => setSettingsOpen(true)}
@@ -1114,6 +1244,31 @@ export default function App() {
                         title={isNight ? '주간 모드' : '야간 모드'}
                       >
                         {isNight ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-sky-500 dark:text-sky-300" />}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setWeatherPanelOpen((prev) => !prev)}
+                        aria-expanded={weatherPanelOpen}
+                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                          weatherPanelOpen || weather.condition !== 'clear'
+                            ? 'bg-sky-500/18 border-sky-400/70 text-sky-700 dark:text-sky-200'
+                            : 'bg-slate-100 hover:bg-slate-200 dark:bg-[#162035] dark:hover:bg-[#1e2c47] text-slate-700 dark:text-slate-200 border-slate-200 dark:border-white/10'
+                        }`}
+                        title="비·눈·안개·폭풍우 실시간 기상 제어 패널"
+                      >
+                        <WeatherIcon
+                          condition={weather.condition}
+                          className={`w-3.5 h-3.5 ${
+                            WEATHER_OPTIONS.find((o) => o.id === weather.condition)?.accentClass ??
+                            'text-amber-400'
+                          }`}
+                        />
+                        <span>
+                          {weather.condition === 'clear'
+                            ? '날씨'
+                            : WEATHER_OPTIONS.find((o) => o.id === weather.condition)?.label ?? '날씨'}
+                        </span>
                       </button>
 
                       <button
@@ -1372,6 +1527,16 @@ export default function App() {
               </div>
             )}
 
+            {/* Real-Time Weather Control Panel */}
+            <WeatherControlPanel
+              isOpen={weatherPanelOpen}
+              weather={weather}
+              isNight={isNight}
+              onChangeWeather={handleChangeWeather}
+              onSetNight={handleSetNight}
+              onClose={() => setWeatherPanelOpen(false)}
+            />
+
             {/* Weapon Inventory & 1-7 Hotbar Configurator Modal */}
             <WeaponInventoryModal
               isOpen={inventoryOpen}
@@ -1441,6 +1606,11 @@ export default function App() {
               onFireGun={handleFireGun}
               onPunch={handlePunch}
               onJump={handleJump}
+              onSummonVehicle={handleSummonVehicle}
+              onToggleEnterVehicle={handleToggleEnterVehicle}
+              onFireVehicleRocket={handleFireVehicleRocket}
+              onRespawnFps={handleRespawnFps}
+              onCureInfection={handleCureInfection}
               onExitFps={handleExitFpsMode}
               onFinishBackroomsDeath={handleFinishBackroomsDeath}
             />

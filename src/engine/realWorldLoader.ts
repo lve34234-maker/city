@@ -91,6 +91,7 @@ export interface RealWorldGeoData {
   parks: RealParkPolygon[];
   treePoints: Array<[number, number]>;
   matchedLandmarks: CityLandmarkSpec[];
+  zoneKind: 'civilian' | 'airport' | 'military';
   source: 'overture+ofm' | 'openfreemap' | 'osm';
 }
 
@@ -682,6 +683,9 @@ async function loadFromOvertureAndOpenFreeMap(
   let wIdx = 0;
   let pIdx = 0;
 
+  let hasMilitaryFeature = false;
+  let hasAirportFeature = false;
+
   // Step A: Parse OpenFreeMap roads, bridges, water, parks & build OFM height lookup grid
   for (const { tx, ty, tile } of ofmTiles) {
     const ofmBuildings = tile.layers['building'];
@@ -802,18 +806,27 @@ async function loadFromOvertureAndOpenFreeMap(
       }
     }
 
-    // Parks & Urban Green
+    // Parks & Urban Green + Military/Airport landuse/aeroway detection
+    const aerowayLayer = tile.layers['aeroway'];
+    if (aerowayLayer && aerowayLayer.length > 0) {
+      hasAirportFeature = true;
+    }
     for (const [layerName, allowedClasses] of [
       ['park', null],
-      ['landuse', new Set(['park', 'grass', 'cemetery', 'pitch', 'wood', 'forest'])],
+      ['landuse', new Set(['park', 'grass', 'cemetery', 'pitch', 'wood', 'forest', 'military'])],
     ] as const) {
       const pLayer = tile.layers[layerName];
       if (!pLayer) continue;
       const extent = pLayer.extent || 4096;
       for (let i = 0; i < pLayer.length; i++) {
         const feat = pLayer.feature(i);
+        const cls = String(feat.properties.class || '');
+        if (layerName === 'landuse' && cls === 'military') {
+          hasMilitaryFeature = true;
+          continue;
+        }
         if (feat.type !== 3) continue;
-        if (allowedClasses && !allowedClasses.has(String(feat.properties.class || ''))) continue;
+        if (allowedClasses && !allowedClasses.has(cls)) continue;
         const geom = feat.loadGeometry();
         for (const ring of geom) {
           if (ring.length < 3) continue;
@@ -1056,6 +1069,7 @@ async function loadFromOvertureAndOpenFreeMap(
     parks,
     treePoints,
     matchedLandmarks,
+    zoneKind: hasMilitaryFeature ? 'military' : hasAirportFeature ? 'airport' : 'civilian',
     source: overtureTiles.length > 0 ? 'overture+ofm' : 'openfreemap',
   };
 }
@@ -1106,8 +1120,12 @@ function parseOsmElementsFallback(
   const waterways: RealWaterwayPath[] = [];
   const parks: RealParkPolygon[] = [];
   const treePoints: Array<[number, number]> = [];
+  let hasMilitaryFeature = false;
+  let hasAirportFeature = false;
 
   for (const el of elements) {
+    if (el.tags?.landuse === 'military' || el.tags?.military) hasMilitaryFeature = true;
+    if (el.tags?.aeroway) hasAirportFeature = true;
     if (el.type === 'node') {
       nodesMap.set(el.id, projectLatLngToScene(el.lat, el.lon, centerLat, centerLng));
     }
@@ -1195,6 +1213,7 @@ function parseOsmElementsFallback(
     parks,
     treePoints,
     matchedLandmarks: findLandmarksNearLatLng(centerLat, centerLng, REAL_WORLD_SCALE),
+    zoneKind: hasMilitaryFeature ? 'military' : hasAirportFeature ? 'airport' : 'civilian',
     source: 'osm',
   };
 }

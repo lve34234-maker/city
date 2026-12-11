@@ -8,6 +8,7 @@ import { DestructibleBuilding, DestructibleSegment, PedestrianAgent, TrafficCar 
 import { createVehicleRigFactory } from './vehicles';
 import { createPedestrianCrowd } from './pedestrians';
 import { buildPerimeterMountainRange } from './mountains';
+import { createAircraftPatrolSystem, detectCityZoneKind } from './aircraft';
 
 function createSeededRandom(seedStr: string) {
   let h = 2166136261 >>> 0;
@@ -872,7 +873,9 @@ export function buildRealCityScene(
     cityGroup.add(trunkMesh, crownMesh, crownTopMesh);
   }
 
-  // 9. Detailed Multi-Part PBR Traffic Cars driving along Real-World Curving Streets
+  const zoneKind = detectCityZoneKind(city, geoData.zoneKind);
+
+  // 9. Detailed Multi-Part PBR Traffic Cars (or Military Tanks & Humvees in Military Zones)
   const drivableRoads = geoData.roads.filter(
     (r) =>
       r.points.length >= 2 &&
@@ -882,6 +885,7 @@ export function buildRealCityScene(
   );
   const trafficCars: TrafficCar[] = [];
   const carColors = [0xf8fafc, 0x94a3b8, 0x1e293b, 0x2563eb, 0xf59e0b, 0xdc2626, 0x0d9488];
+  const militaryColors = [0x4b5332, 0x3f4a2c, 0x5c6344, 0x9c8964, 0x7c6f52];
   const vehicleFactory = createVehicleRigFactory(isNight, isSoftwareGl, trackGeo, trackMat);
 
   if (drivableRoads.length > 0) {
@@ -903,6 +907,8 @@ export function buildRealCityScene(
       const pz = z1 + dz * t + nz;
       const yaw = Math.atan2(-dz * dir, dx * dir);
       const baseY = road.isBridge ? 0.44 : 0.26;
+      const isMilitaryUnit = zoneKind === 'military' && i % 5 !== 4;
+      const milStyle = i % 2 === 0 ? 'tank' : 'humvee';
 
       const car: TrafficCar = {
         active: true,
@@ -910,14 +916,21 @@ export function buildRealCityScene(
         dir,
         laneCenter: 0,
         laneOffset: laneOff,
-        speed: 4.2 + rand() * 4.4,
+        style: isMilitaryUnit ? milStyle : undefined,
+        speed: isMilitaryUnit
+          ? milStyle === 'tank'
+            ? 3.0 + rand() * 1.8
+            : 5.2 + rand() * 3.0
+          : 4.2 + rand() * 4.4,
         pos: new THREE.Vector3(px, baseY, pz),
         vel: new THREE.Vector3(),
         rot: new THREE.Euler(0, yaw, 0),
         angVel: new THREE.Vector3(),
         flung: false,
         respawnTimer: 0,
-        color: carColors[Math.floor(rand() * carColors.length)],
+        color: isMilitaryUnit
+          ? militaryColors[Math.floor(rand() * militaryColors.length)]
+          : carColors[Math.floor(rand() * carColors.length)],
         roadPath: road.points,
         roadSegIdx: segIdx,
         roadProgress: t,
@@ -927,6 +940,53 @@ export function buildRealCityScene(
       cityGroup.add(carGroup);
       trafficCars.push(car);
     }
+  } else if (zoneKind === 'military') {
+    // Fallback perimeter patrol grid if an airfield military base polygon has no tagged public roads
+    const patrolRoads: Array<Array<[number, number]>> = [
+      [[-45, -24], [45, -24]],
+      [[-45, 24], [45, 24]],
+      [[-24, -45], [-24, 45]],
+      [[24, -45], [24, 45]],
+    ];
+    for (let i = 0; i < 16; i++) {
+      const roadPts = patrolRoads[i % patrolRoads.length];
+      const t = rand();
+      const [x1, z1] = roadPts[0];
+      const [x2, z2] = roadPts[1];
+      const dir: 1 | -1 = rand() < 0.5 ? 1 : -1;
+      const px = x1 + (x2 - x1) * t;
+      const pz = z1 + (z2 - z1) * t;
+      const yaw = Math.atan2(-(z2 - z1) * dir, (x2 - x1) * dir);
+      const milStyle = i % 2 === 0 ? 'tank' : 'humvee';
+      const car: TrafficCar = {
+        active: true,
+        axis: 'x',
+        dir,
+        laneCenter: 0,
+        laneOffset: dir * 0.65,
+        style: milStyle,
+        speed: milStyle === 'tank' ? 3.2 + rand() * 1.6 : 5.4 + rand() * 2.8,
+        pos: new THREE.Vector3(px, 0.26, pz),
+        vel: new THREE.Vector3(),
+        rot: new THREE.Euler(0, yaw, 0),
+        angVel: new THREE.Vector3(),
+        flung: false,
+        respawnTimer: 0,
+        color: militaryColors[Math.floor(rand() * militaryColors.length)],
+        roadPath: roadPts,
+        roadSegIdx: 0,
+        roadProgress: t,
+        roadDir: dir,
+      };
+      cityGroup.add(vehicleFactory.createVehicleMesh(car, i));
+      trafficCars.push(car);
+    }
+  }
+
+  // 9b. Commercial Airliners (Airports) or Fighter Jets (Military Bases) patrolling sky
+  const aircraftSystem = createAircraftPatrolSystem(zoneKind, isNight, trackGeo, trackMat);
+  if (aircraftSystem.units.length > 0) {
+    cityGroup.add(aircraftSystem.group);
   }
 
   // 10. Articulated Pedestrians walking along Real-World Walkways & Road Sidewalks (인도)
@@ -1012,6 +1072,8 @@ export function buildRealCityScene(
     segments,
     trafficCars,
     pedestrianSystem,
+    zoneKind,
+    aircraftSystem,
     disposables: { geometries, materials },
   };
 }

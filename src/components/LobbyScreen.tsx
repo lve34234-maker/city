@@ -74,9 +74,10 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   const allCombinedRecords = useMemo(() => {
     const merged: DestroyedCityEntry[] = [];
     const seenKeys = new Set<string>();
+    const normalizeKey = (raw: string) => raw.trim().toLowerCase();
 
     for (const item of destroyedCities) {
-      const key = item.recordId || `mine_${item.cityId}`;
+      const key = item.recordId || `mine_${normalizeKey(item.cityId)}`;
       seenKeys.add(key);
       merged.push({
         ...item,
@@ -86,16 +87,22 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
     }
 
     for (const pub of publicDestroyedCities) {
-      const key = pub.recordId || `${pub.ownerId || 'other'}_${pub.cityId}`;
+      const key = pub.recordId || `${pub.ownerId || 'other'}_${normalizeKey(pub.cityId)}`;
       if (pub.isMine) {
         const alreadyMine = merged.some(
-          (m) => m.isMine && (m.cityId === pub.cityId || (m.cityName === pub.cityName && m.districtName === pub.districtName))
+          (m) =>
+            m.isMine &&
+            (normalizeKey(m.cityId) === normalizeKey(pub.cityId) ||
+              (m.cityName === pub.cityName && (m.districtName || '') === (pub.districtName || '')))
         );
         if (alreadyMine) continue;
       }
       if (!seenKeys.has(key)) {
         seenKeys.add(key);
-        merged.push(pub);
+        merged.push({
+          ...pub,
+          playerName: pub.isMine ? (pub.playerName || displayLabel) : (pub.playerName || '플레이어'),
+        });
       }
     }
 
@@ -408,7 +415,9 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
                   {visibleRecords.map((item, idx) => {
-                    const ownerLabel = item.playerName || (item.isMine ? displayLabel : '플레이어');
+                    const ownerLabel = item.isMine
+                      ? item.playerName || displayLabel
+                      : item.playerName || '플레이어';
                     return (
                       <button
                         key={item.recordId || `${item.cityId}-${idx}`}
