@@ -1,16 +1,21 @@
 import { Component, ErrorInfo, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { APIProvider } from '@vis.gl/react-google-maps';
 import {
+  Ban,
   Eye,
   Home,
   LayoutPanelLeft,
   Map,
+  Megaphone,
   Moon,
   RotateCcw,
   Settings,
+  ShieldAlert,
   Sun,
   Volume2,
   VolumeX,
+  Wrench,
+  X,
 } from 'lucide-react';
 import {
   getRedirectResult,
@@ -48,6 +53,7 @@ import { WeaponInventoryModal } from './components/WeaponInventoryModal';
 import { FpsWeaponInventoryModal } from './components/FpsWeaponInventoryModal';
 import { GtaBackroomsOverlay } from './components/GtaBackroomsOverlay';
 import { LobbyScreen } from './components/LobbyScreen';
+import { AdminDashboard } from './components/AdminDashboard';
 import { SettingsModal } from './components/SettingsModal';
 import { PatchNotesModal } from './components/PatchNotesModal';
 import {
@@ -58,12 +64,24 @@ import {
 } from './components/WeatherControlPanel';
 import { useViewportLayout } from './hooks/useViewportLayout';
 import {
+  ActiveBanInfo,
+  DirectNoticeItem,
+  GlobalAnnouncementItem,
+  MaintenanceState,
+  getOrCreateRuntimeSessionId,
+  logoutAdminConsole,
+  sendSessionHeartbeat,
+  sendSessionLeaveBeacon,
+} from './services/adminApi';
+import {
+  deletePublicDestructionRecord,
   ensureUserProfile,
   loadGuestDestroyedCities,
   loadLocalSettings,
   loadPublicDestroyedCities,
   loadUserDestroyedCities,
   normalizeDocId,
+  recordUserLoginMetadata,
   saveGuestDestroyedCity,
   saveLocalSettings,
   syncNicknameToPublicRecords,
@@ -270,6 +288,22 @@ export default function App() {
   const [quotaExceeded, setQuotaExceeded] = useState(false);
   const [mapApiNotActivated, setMapApiNotActivated] = useState(false);
 
+  const runtimeSessionIdRef = useRef<string>(getOrCreateRuntimeSessionId());
+  const [clientIp, setClientIp] = useState<string>('unknown');
+  const [adminSession, setAdminSession] = useState<{ token: string; expiresAtMs: number } | null>(
+    null
+  );
+  const [showAdminDashboard, setShowAdminDashboard] = useState(false);
+  const [activeBan, setActiveBan] = useState<ActiveBanInfo | null>(null);
+  const [kickReason, setKickReason] = useState<string | null>(null);
+  const [maintenanceState, setMaintenanceState] = useState<MaintenanceState | null>(null);
+  const [globalAnnouncements, setGlobalAnnouncements] = useState<GlobalAnnouncementItem[]>([]);
+  const [dismissedAnnIds, setDismissedAnnIds] = useState<Record<string, boolean>>({});
+  const [directNotices, setDirectNotices] = useState<DirectNoticeItem[]>([]);
+  const [dismissedDirectIds, setDismissedDirectIds] = useState<Record<string, boolean>>({});
+  const [hiddenRecordIds, setHiddenRecordIds] = useState<string[]>([]);
+  const [banClockMs, setBanClockMs] = useState(() => Date.now());
+
   const showLobbyRef = useRef(showLobby);
   showLobbyRef.current = showLobby;
 
@@ -310,12 +344,28 @@ export default function App() {
     saveLocalSettings(settings);
   }, [settings]);
 
-  // Pause 3D OrbitControls / engine keys whenever Lobby or modal overlays are open
+  // Pause 3D OrbitControls / engine keys whenever Lobby, Admin, Ban/Lock, or modal overlays are open
   useEffect(() => {
+    const blockedByMaintenance = Boolean(maintenanceState?.enabled && !adminSession);
     engineRef.current?.setUiPaused(
-      showLobby || settingsOpen || patchNotesOpen
+      showLobby ||
+        settingsOpen ||
+        patchNotesOpen ||
+        showAdminDashboard ||
+        Boolean(activeBan) ||
+        Boolean(kickReason) ||
+        blockedByMaintenance
     );
-  }, [showLobby, settingsOpen, patchNotesOpen]);
+  }, [
+    showLobby,
+    settingsOpen,
+    patchNotesOpen,
+    showAdminDashboard,
+    activeBan,
+    kickReason,
+    maintenanceState?.enabled,
+    adminSession,
+  ]);
 
   const refreshPublicRecords = useCallback(async (uid?: string | null) => {
     const reqSeq = ++publicRefreshSeqRef.current;
@@ -433,6 +483,22 @@ export default function App() {
           await syncUserRecordsToPublic(user.uid, profile.nickname, rawRecords);
         }
         if (activeAuthUidRef.current !== user.uid) return;
+        const hb = await sendSessionHeartbeat({
+          sessionId: runtimeSessionIdRef.current,
+          uid: user.uid,
+          email: user.email,
+          playerName: profile.nickname,
+          isAuthenticated: true,
+          currentCity: currentCityRef.current.districtName
+            ? `${currentCityRef.current.name} · ${currentCityRef.current.districtName}`
+            : currentCityRef.current.name,
+          playMode: playModeRef.current,
+          event: 'login',
+        });
+        if (hb?.ip && user.emailVerified) {
+          setClientIp(hb.ip);
+          void recordUserLoginMetadata(user.uid, hb.ip);
+        }
         void refreshPublicRecords(user.uid);
       } catch (err) {
         console.error('Failed to load authenticated profile:', err);
@@ -445,6 +511,70 @@ export default function App() {
     });
     return () => unsub();
   }, [refreshPublicRecords]);
+
+  // Real-time session heartbeat (captures client IP, checks bans/kicks, polls scheduled announcements)
+  const syncRuntimeHeartbeat = useCallback(async (event: 'login' | 'ping' = 'ping') => {
+    const user = authUserRef.current;
+    const city = currentCityRef.current;
+    const cityLabel = city.districtName ? `${city.name} · ${city.districtName}` : city.name;
+    const resp = await sendSessionHeartbeat({
+      sessionId: runtimeSessionIdRef.current,
+      uid: user?.uid || null,
+      email: user?.email || null,
+      playerName: user ? userNicknameRef.current : '게스트',
+      isAuthenticated: Boolean(user),
+      currentCity: cityLabel,
+      playMode: playModeRef.current,
+      event,
+    });
+    if (!resp) return;
+    setClientIp(resp.ip);
+    setActiveBan(resp.banned ? resp.banInfo : null);
+    if (resp.kicked) {
+      setKickReason(resp.kickReason || '관리자에 의해 접속이 강제 종료되었습니다.');
+    }
+    setMaintenanceState(resp.maintenance);
+    setGlobalAnnouncements(resp.announcements || []);
+    setDirectNotices(resp.directNotices || []);
+    setHiddenRecordIds(resp.hiddenRecordIds || []);
+  }, []);
+
+  useEffect(() => {
+    void syncRuntimeHeartbeat('login');
+    const intervalId = window.setInterval(() => {
+      void syncRuntimeHeartbeat('ping');
+    }, 15000);
+    const onUnload = () => {
+      sendSessionLeaveBeacon(runtimeSessionIdRef.current);
+    };
+    window.addEventListener('beforeunload', onUnload);
+    window.addEventListener('pagehide', onUnload);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('beforeunload', onUnload);
+      window.removeEventListener('pagehide', onUnload);
+    };
+  }, [syncRuntimeHeartbeat]);
+
+  useEffect(() => {
+    void syncRuntimeHeartbeat('ping');
+  }, [currentCity.id, hudState.playMode, userNickname, syncRuntimeHeartbeat]);
+
+  useEffect(() => {
+    if (!activeBan?.expiresAtMs && !adminSession) return;
+    const tick = window.setInterval(() => {
+      const now = Date.now();
+      setBanClockMs(now);
+      if (adminSession && adminSession.expiresAtMs <= now) {
+        setAdminSession(null);
+        setShowAdminDashboard(false);
+      }
+      if (activeBan?.expiresAtMs && activeBan.expiresAtMs <= now) {
+        void syncRuntimeHeartbeat('ping');
+      }
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [activeBan?.expiresAtMs, adminSession, syncRuntimeHeartbeat]);
 
   const persistCurrentDestruction = useCallback(
     (immediate = false) => {
@@ -1109,6 +1239,28 @@ export default function App() {
     [currentCity.districtName, currentCity.name]
   );
 
+  const visibleLobbyPublicRecords = useMemo(() => {
+    if (hiddenRecordIds.length === 0) return publicDestroyedRecords;
+    const hiddenSet = new Set(hiddenRecordIds);
+    return publicDestroyedRecords.filter(
+      (rec) => !(rec.recordId && hiddenSet.has(rec.recordId))
+    );
+  }, [publicDestroyedRecords, hiddenRecordIds]);
+
+  const visibleGlobalAnnouncements = useMemo(
+    () => globalAnnouncements.filter((a) => !dismissedAnnIds[a.id]),
+    [globalAnnouncements, dismissedAnnIds]
+  );
+
+  const visibleDirectNotices = useMemo(
+    () => directNotices.filter((n) => !dismissedDirectIds[n.id]),
+    [directNotices, dismissedDirectIds]
+  );
+
+  const isFirebaseAdminUser = Boolean(
+    authUser && authUser.emailVerified && authUser.email === 'lve34234@gmail.com'
+  );
+
   const appViewportContent = (
     <div className="relative w-full h-full overflow-hidden bg-slate-100 dark:bg-[#090d16] text-slate-900 dark:text-slate-100">
         {/* Demo Key Quota Banner (top-level state, persists cleanly) */}
@@ -1637,10 +1789,11 @@ export default function App() {
             canRetryRedirect={canRetryRedirect}
             playerName={activeDisplayName}
             destroyedCities={destroyedRecords}
-            publicDestroyedCities={publicDestroyedRecords}
+            publicDestroyedCities={visibleLobbyPublicRecords}
             publicRecordsLoading={publicRecordsLoading}
             publicRecordsError={publicRecordsError}
             currentCityName={currentCityLabel}
+            hasActiveAdminSession={Boolean(adminSession)}
             onStartGame={handleStartGame}
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenPatchNotes={() => setPatchNotesOpen(true)}
@@ -1650,6 +1803,180 @@ export default function App() {
             onLogout={handleLogout}
             onUpdateNickname={handleUpdateNickname}
             onRefreshPublicRecords={() => void refreshPublicRecords(authUserRef.current?.uid ?? null)}
+            onAdminAuthenticated={(token, expiresAtMs) => {
+              setAdminSession({ token, expiresAtMs });
+              setShowAdminDashboard(true);
+            }}
+            onReopenAdminDashboard={() => setShowAdminDashboard(true)}
+          />
+        )}
+
+        {/* Global Scheduled / Live Announcements & Targeted Admin Direct Notices */}
+        {!showAdminDashboard &&
+          (visibleGlobalAnnouncements.length > 0 || visibleDirectNotices.length > 0) && (
+            <div className="fixed top-14 sm:top-16 left-1/2 -translate-x-1/2 z-[45] w-[min(94vw,760px)] space-y-2 pointer-events-none">
+              {visibleDirectNotices.map((dn) => (
+                <div
+                  key={dn.id}
+                  className="pointer-events-auto rounded-xl bg-[#0d1f36]/95 border border-sky-400/60 px-4 py-2.5 text-xs text-sky-100 shadow-2xl flex items-start justify-between gap-3"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <ShieldAlert className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-extrabold text-sky-300">운영자 개별 메시지: </span>
+                      <span>{dn.message}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setDismissedDirectIds((prev) => ({ ...prev, [dn.id]: true }))}
+                    className="text-sky-300 hover:text-white cursor-pointer shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              ))}
+
+              {visibleGlobalAnnouncements.slice(0, 2).map((ann) => (
+                <div
+                  key={ann.id}
+                  className={`pointer-events-auto rounded-xl px-4 py-2.5 text-xs shadow-2xl border flex items-start justify-between gap-3 ${
+                    ann.severity === 'critical'
+                      ? 'bg-[#2a0b12]/96 border-red-500/75 text-red-100'
+                      : ann.severity === 'warning'
+                        ? 'bg-[#281b07]/96 border-amber-400/75 text-amber-100'
+                        : 'bg-[#0b182e]/96 border-sky-400/60 text-sky-100'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <Megaphone
+                      className={`w-4 h-4 shrink-0 mt-0.5 ${
+                        ann.severity === 'critical'
+                          ? 'text-red-400'
+                          : ann.severity === 'warning'
+                            ? 'text-amber-300'
+                            : 'text-sky-300'
+                      }`}
+                    />
+                    <div className="min-w-0">
+                      <div className="font-extrabold truncate">{ann.title}</div>
+                      <div className="opacity-95 whitespace-pre-wrap mt-0.5">{ann.message}</div>
+                    </div>
+                  </div>
+                  {ann.severity !== 'critical' && (
+                    <button
+                      type="button"
+                      onClick={() => setDismissedAnnIds((prev) => ({ ...prev, [ann.id]: true }))}
+                      className="opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+        {/* Active Ban Enforcement Screen (IP / Account / Temporary Ban) */}
+        {activeBan && !adminSession && (
+          <div className="fixed inset-0 z-[70] bg-[#05070d]/96 backdrop-blur-md flex items-center justify-center p-4">
+            <div className="w-full max-w-md rounded-2xl bg-[#120b12] border border-red-500/50 p-6 text-center shadow-2xl space-y-4">
+              <div className="w-12 h-12 rounded-2xl bg-red-500/20 border border-red-500/40 flex items-center justify-center mx-auto">
+                <Ban className="w-6 h-6 text-red-400" />
+              </div>
+              <div>
+                <h2 className="text-lg font-extrabold text-white">접속이 제한되었습니다</h2>
+                <p className="text-xs text-red-300 font-bold mt-1">
+                  제재 유형:{' '}
+                  {activeBan.type === 'ip'
+                    ? 'IP 차단 (영구)'
+                    : activeBan.type === 'account'
+                      ? '계정 차단 (영구)'
+                      : '임시 이용 제한'}
+                </p>
+              </div>
+              <div className="rounded-xl bg-black/40 border border-white/10 p-3.5 text-xs text-slate-200 space-y-1.5 text-left">
+                <div>
+                  <span className="text-slate-400">사유: </span>
+                  <span className="font-semibold text-white">{activeBan.reason}</span>
+                </div>
+                <div className="font-mono-tabular">
+                  <span className="text-slate-400">접속 IP: </span>
+                  <span>{clientIp}</span>
+                </div>
+                {activeBan.expiresAtMs && (
+                  <div className="font-mono-tabular text-amber-300 font-bold">
+                    해제까지 남은 시간:{' '}
+                    {Math.max(0, Math.ceil((activeBan.expiresAtMs - banClockMs) / 60000))}분 (
+                    {new Date(activeBan.expiresAtMs).toLocaleString('ko-KR')})
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Force-Kick Notice Screen */}
+        {!activeBan && kickReason && !adminSession && (
+          <div className="fixed inset-0 z-[65] bg-[#050811]/95 backdrop-blur-md flex items-center justify-center p-4">
+            <div className="w-full max-w-md rounded-2xl bg-[#0e1525] border border-amber-500/45 p-6 text-center shadow-2xl space-y-4">
+              <ShieldAlert className="w-10 h-10 text-amber-400 mx-auto" />
+              <h2 className="text-lg font-extrabold text-white">접속이 종료되었습니다</h2>
+              <p className="text-xs text-slate-300">{kickReason}</p>
+              <button
+                type="button"
+                onClick={() => {
+                  const newSid = `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+                  try {
+                    sessionStorage.setItem('k_city_runtime_session_id_v1', newSid);
+                  } catch {
+                    // ignore
+                  }
+                  runtimeSessionIdRef.current = newSid;
+                  setKickReason(null);
+                  void syncRuntimeHeartbeat('login');
+                }}
+                className="px-5 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-400 text-xs font-extrabold text-white cursor-pointer"
+              >
+                다시 연결하기
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Maintenance Mode Lockout Screen */}
+        {!activeBan && !kickReason && maintenanceState?.enabled && !adminSession && (
+          <div className="fixed inset-0 z-[60] bg-[#050811]/95 backdrop-blur-md flex items-center justify-center p-4">
+            <div className="w-full max-w-md rounded-2xl bg-[#0d1527] border border-orange-500/45 p-6 text-center shadow-2xl space-y-3">
+              <Wrench className="w-10 h-10 text-orange-400 mx-auto" />
+              <h2 className="text-lg font-extrabold text-white">시스템 점검 중입니다</h2>
+              <p className="text-xs text-slate-300 whitespace-pre-wrap">
+                {maintenanceState.message}
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* Admin Dashboard Screen */}
+        {showAdminDashboard && adminSession && (
+          <AdminDashboard
+            adminToken={adminSession.token}
+            currentIp={clientIp}
+            publicRecords={publicDestroyedRecords}
+            canDeleteFirestorePublicRecords={isFirebaseAdminUser}
+            onDeleteFirestoreRecord={async (recordId) => {
+              await deletePublicDestructionRecord(recordId);
+            }}
+            onHiddenRecordsUpdated={(ids) => setHiddenRecordIds(ids)}
+            onRefreshPublicRecords={() =>
+              void refreshPublicRecords(authUserRef.current?.uid ?? null)
+            }
+            onExitToLobby={() => setShowAdminDashboard(false)}
+            onLogoutAdmin={() => {
+              void logoutAdminConsole(adminSession.token);
+              setAdminSession(null);
+              setShowAdminDashboard(false);
+            }}
           />
         )}
 

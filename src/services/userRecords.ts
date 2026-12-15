@@ -1,8 +1,10 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
+  increment,
   limit,
   orderBy,
   query,
@@ -280,6 +282,33 @@ export async function updateUserSettings(uid: string, settings: GameSettings): P
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function recordUserLoginMetadata(uid: string, ip: string): Promise<void> {
+  if (!db) return;
+  const safeIp = (ip || 'unknown').trim().slice(0, 64);
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      lastIp: safeIp,
+      loginCount: increment(1),
+      lastLoginAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn('Skipped login metadata sync:', path, err);
+  }
+}
+
+export async function deletePublicDestructionRecord(recordId: string): Promise<void> {
+  if (!db) return;
+  const docId = normalizeDocId(recordId);
+  const path = `publicDestructions/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'publicDestructions', docId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 

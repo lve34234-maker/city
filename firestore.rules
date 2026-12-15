@@ -30,6 +30,13 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'lve34234@gmail.com'
+        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
     function isValidSoundChannels(sc) {
       return sc is map
         && sc.keys().hasAll(['explosion', 'laser', 'gunfire', 'creature', 'vehicle'])
@@ -52,6 +59,9 @@ service cloud.firestore {
           'soundVolume',
           'soundMuted',
           'soundChannels',
+          'lastIp',
+          'loginCount',
+          'lastLoginAt',
           'createdAt',
           'updatedAt'
         ])
@@ -64,6 +74,9 @@ service cloud.firestore {
         && (!('soundVolume' in data) || (data.soundVolume is number && data.soundVolume >= 0 && data.soundVolume <= 1))
         && (!('soundMuted' in data) || data.soundMuted is bool)
         && (!('soundChannels' in data) || isValidSoundChannels(data.soundChannels))
+        && (!('lastIp' in data) || (data.lastIp is string && data.lastIp.size() <= 64))
+        && (!('loginCount' in data) || (data.loginCount is int && data.loginCount >= 0 && data.loginCount <= 1000000))
+        && (!('lastLoginAt' in data) || data.lastLoginAt is timestamp)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -156,9 +169,55 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    match /users/{userId} {
-      allow get: if isValidId(userId) && isOwner(userId);
+    function isValidAnnouncement(data, announcementId) {
+      return data.keys().hasAll([
+          'announcementId',
+          'title',
+          'message',
+          'severity',
+          'active',
+          'scheduledAtMs',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'announcementId',
+          'title',
+          'message',
+          'severity',
+          'active',
+          'scheduledAtMs',
+          'expiresAtMs',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.announcementId)
+        && data.announcementId == announcementId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 400
+        && data.severity is string && data.severity in ['info', 'warning', 'critical']
+        && data.active is bool
+        && data.scheduledAtMs is int && data.scheduledAtMs >= 0
+        && (!('expiresAtMs' in data) || (data.expiresAtMs is int && data.expiresAtMs >= 0))
+        && isValidId(data.createdBy)
+        && data.createdBy == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && isVerifiedUser() && request.auth.uid == adminId;
       allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin()
+        && request.query.limit != null
+        && request.query.limit <= 50;
       allow create: if isValidId(userId)
         && isVerifiedUser()
         && isOwner(userId)
@@ -168,12 +227,13 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
         && isVerifiedUser()
-        && isOwner(userId)
+        && (isOwner(userId) || isAdmin())
         && isValidUserProfile(incoming())
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
+          isAdmin() ||
           incoming().diff(existing()).affectedKeys().hasOnly([
             'nickname',
             'theme',
@@ -182,19 +242,22 @@ service cloud.firestore {
             'soundVolume',
             'soundMuted',
             'soundChannels',
+            'lastIp',
+            'loginCount',
+            'lastLoginAt',
             'updatedAt'
           ])
         );
-      allow delete: if isValidId(userId) && isVerifiedUser() && isOwner(userId);
+      allow delete: if isValidId(userId) && isVerifiedUser() && (isOwner(userId) || isAdmin());
 
       match /destroyedCities/{cityId} {
         allow get: if isValidId(userId)
           && isValidId(cityId)
-          && isOwner(userId)
+          && (isOwner(userId) || isAdmin())
           && exists(/databases/$(database)/documents/users/$(userId));
         allow list: if isValidId(userId)
-          && isOwner(userId)
-          && resource.data.ownerId == request.auth.uid
+          && (isOwner(userId) || isAdmin())
+          && resource.data.ownerId == userId
           && exists(/databases/$(database)/documents/users/$(userId));
         allow create: if isValidId(userId)
           && isValidId(cityId)
@@ -231,7 +294,7 @@ service cloud.firestore {
         allow delete: if isValidId(userId)
           && isValidId(cityId)
           && isVerifiedUser()
-          && isOwner(userId)
+          && (isOwner(userId) || isAdmin())
           && exists(/databases/$(database)/documents/users/$(userId));
       }
     }
@@ -273,7 +336,37 @@ service cloud.firestore {
         );
       allow delete: if isValidId(recordId)
         && isVerifiedUser()
-        && isOwner(existing().ownerId);
+        && (isOwner(existing().ownerId) || isAdmin());
+    }
+
+    match /announcements/{announcementId} {
+      allow get: if isValidId(announcementId)
+        && (isAdmin() || resource == null || resource.data.active == true);
+      allow list: if request.query.limit != null
+        && request.query.limit <= 20
+        && (isAdmin() || resource.data.active == true);
+      allow create: if isValidId(announcementId)
+        && isAdmin()
+        && isValidAnnouncement(incoming(), announcementId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(announcementId)
+        && isAdmin()
+        && isValidAnnouncement(incoming(), announcementId)
+        && incoming().announcementId == existing().announcementId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'message',
+          'severity',
+          'active',
+          'scheduledAtMs',
+          'expiresAtMs',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(announcementId) && isAdmin();
     }
   }
 }

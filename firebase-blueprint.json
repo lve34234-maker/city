@@ -1,8 +1,26 @@
 {
   "entities": {
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Trusted administrator directory document granting admin access.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "createdAt"]
+    },
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Authenticated player profile and visual/audio settings.",
+      "description": "Authenticated player profile, visual/audio settings, and owner/admin-only login metadata.",
       "type": "object",
       "properties": {
         "uid": {
@@ -36,6 +54,17 @@
         "soundChannels": {
           "type": "object",
           "description": "Per-category volume map (explosion, laser, gunfire, creature, vehicle) in 0..1"
+        },
+        "lastIp": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "loginCount": {
+          "type": "integer"
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "format": "date-time"
         },
         "createdAt": {
           "type": "string",
@@ -190,12 +219,77 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "GlobalAnnouncement": {
+      "title": "GlobalAnnouncement",
+      "description": "Scheduled or immediate global announcement managed by administrators.",
+      "type": "object",
+      "properties": {
+        "announcementId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["info", "warning", "critical"]
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "scheduledAtMs": {
+          "type": "integer"
+        },
+        "expiresAtMs": {
+          "type": "integer"
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "announcementId",
+        "title",
+        "message",
+        "severity",
+        "active",
+        "scheduledAtMs",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Trusted administrator lookup table readable only by the matching user."
+    },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Private user profile and preferences owned strictly by userId."
+      "description": "Private user profile, settings, and login IP metadata owned by userId or readable by admins."
     },
     "/users/{userId}/destroyedCities/{cityId}": {
       "schema": { "$ref": "#/entities/DestroyedCityRecord" },
@@ -204,6 +298,10 @@
     "/publicDestructions/{recordId}": {
       "schema": { "$ref": "#/entities/PublicDestructionRecord" },
       "description": "Public shared city destruction leaderboard/history visible to all players without exposing PII."
+    },
+    "/announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/GlobalAnnouncement" },
+      "description": "Global announcements writable only by admins and readable when active."
     }
   }
 }

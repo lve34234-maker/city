@@ -3,20 +3,28 @@ import {
   AlertCircle,
   Check,
   Edit3,
+  Eye,
+  EyeOff,
   FileText,
   Globe,
+  KeyRound,
+  Lock,
   LogIn,
   LogOut,
   MapPin,
   Play,
   RefreshCw,
+  Search,
   Settings,
+  ShieldAlert,
   User as UserIcon,
   UserPlus,
+  X,
 } from 'lucide-react';
 import heroSkylineImg from '../assets/images/seoul_skyline_panorama_1796881728586.jpg';
 import { DestroyedCityEntry } from '../types/city';
 import { useViewportLayout } from '../hooks/useViewportLayout';
+import { loginAdminConsole } from '../services/adminApi';
 
 interface LobbyScreenProps {
   isAuthenticated: boolean;
@@ -29,6 +37,7 @@ interface LobbyScreenProps {
   publicRecordsLoading?: boolean;
   publicRecordsError?: string | null;
   currentCityName: string;
+  hasActiveAdminSession?: boolean;
   onStartGame: (entry?: DestroyedCityEntry) => void;
   onOpenSettings: () => void;
   onOpenPatchNotes: () => void;
@@ -38,6 +47,8 @@ interface LobbyScreenProps {
   onLogout: () => void;
   onUpdateNickname: (nickname: string) => void;
   onRefreshPublicRecords?: () => void;
+  onAdminAuthenticated: (token: string, expiresAtMs: number) => void;
+  onReopenAdminDashboard?: () => void;
 }
 
 export const LobbyScreen: React.FC<LobbyScreenProps> = ({
@@ -51,6 +62,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   publicRecordsLoading = false,
   publicRecordsError = null,
   currentCityName,
+  hasActiveAdminSession = false,
   onStartGame,
   onOpenSettings,
   onOpenPatchNotes,
@@ -60,17 +72,30 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   onLogout,
   onUpdateNickname,
   onRefreshPublicRecords,
+  onAdminAuthenticated,
+  onReopenAdminDashboard,
 }) => {
   const [editingNick, setEditingNick] = useState(false);
   const [nickDraft, setNickDraft] = useState(playerName);
   const [imgFailed, setImgFailed] = useState(false);
   const [recordFilter, setRecordFilter] = useState<'all' | 'mine'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // Two-step Admin verification modal state (triggered when entering ADMIN1234 in Lobby Search)
+  const [adminGateOpen, setAdminGateOpen] = useState(false);
+  const [pendingAccessCode, setPendingAccessCode] = useState('');
+  const [password1, setPassword1] = useState('');
+  const [password2, setPassword2] = useState('');
+  const [showPw1, setShowPw1] = useState(false);
+  const [showPw2, setShowPw2] = useState(false);
+  const [adminAuthError, setAdminAuthError] = useState<string | null>(null);
+  const [adminSubmitting, setAdminSubmitting] = useState(false);
+
   const viewport = useViewportLayout();
   const isCompactLobby = viewport.isNarrow || viewport.isShort || viewport.orientation === 'portrait';
 
   const displayLabel = isAuthenticated ? playerName : '게스트';
 
-  // Merge my own records (authenticated or guest) with all players' public records
   const allCombinedRecords = useMemo(() => {
     const merged: DestroyedCityEntry[] = [];
     const seenKeys = new Set<string>();
@@ -101,7 +126,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         seenKeys.add(key);
         merged.push({
           ...pub,
-          playerName: pub.isMine ? (pub.playerName || displayLabel) : (pub.playerName || '플레이어'),
+          playerName: pub.isMine ? pub.playerName || displayLabel : pub.playerName || '플레이어',
         });
       }
     }
@@ -109,10 +134,18 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
     return merged.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
   }, [destroyedCities, publicDestroyedCities, displayLabel]);
 
-  const visibleRecords =
-    recordFilter === 'mine'
-      ? allCombinedRecords.filter((item) => item.isMine)
-      : allCombinedRecords;
+  const visibleRecords = useMemo(() => {
+    const byTab =
+      recordFilter === 'mine'
+        ? allCombinedRecords.filter((item) => item.isMine)
+        : allCombinedRecords;
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return byTab;
+    return byTab.filter((item) => {
+      const text = `${item.cityName} ${item.districtName || ''} ${item.province} ${item.playerName || ''}`.toLowerCase();
+      return text.includes(q);
+    });
+  }, [allCombinedRecords, recordFilter, searchQuery]);
 
   const handleSaveNickname = () => {
     const trimmed = nickDraft.trim();
@@ -120,6 +153,56 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
       onUpdateNickname(trimmed);
     }
     setEditingNick(false);
+  };
+
+  const openAdminGate = (code: string) => {
+    setPendingAccessCode(code);
+    setPassword1('');
+    setPassword2('');
+    setShowPw1(false);
+    setShowPw2(false);
+    setAdminAuthError(null);
+    setSearchQuery('');
+    setAdminGateOpen(true);
+  };
+
+  const handleLobbySearchChange = (value: string) => {
+    const trimmed = value.trim();
+    if (trimmed === 'ADMIN1234') {
+      if (hasActiveAdminSession && onReopenAdminDashboard) {
+        setSearchQuery('');
+        onReopenAdminDashboard();
+        return;
+      }
+      openAdminGate(trimmed);
+      return;
+    }
+    setSearchQuery(value);
+  };
+
+  const handleAdminSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (adminSubmitting) return;
+    if (!password1 || !password2) {
+      setAdminAuthError('1차 비밀번호와 2번째 비밀번호를 모두 입력해 주세요.');
+      return;
+    }
+    setAdminSubmitting(true);
+    setAdminAuthError(null);
+    const result = await loginAdminConsole({
+      accessCode: pendingAccessCode || 'ADMIN1234',
+      password1,
+      password2,
+    });
+    setAdminSubmitting(false);
+    if (!result.ok || !result.token) {
+      setAdminAuthError(result.error || '관리자 인증에 실패했습니다.');
+      return;
+    }
+    setAdminGateOpen(false);
+    setPassword1('');
+    setPassword2('');
+    onAdminAuthenticated(result.token, result.expiresAtMs || Date.now() + 3600_000);
   };
 
   return (
@@ -131,14 +214,27 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
       {/* Top Bar */}
       <header className="shrink-0 h-13 sm:h-14 px-3 sm:px-6 bg-white border-b border-slate-200/90 dark:bg-[#080b12] dark:border-white/10">
         <div className="h-full max-w-[1520px] mx-auto flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={onOpenPatchNotes}
-            className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs sm:text-sm font-semibold text-slate-700 hover:text-slate-950 hover:bg-slate-100 dark:text-slate-200 dark:hover:text-white dark:hover:bg-white/8 transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <FileText className="w-4 h-4 text-orange-500 shrink-0" />
-            <span>Patch notes</span>
-          </button>
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={onOpenPatchNotes}
+              className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs sm:text-sm font-semibold text-slate-700 hover:text-slate-950 hover:bg-slate-100 dark:text-slate-200 dark:hover:text-white dark:hover:bg-white/8 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <FileText className="w-4 h-4 text-orange-500 shrink-0" />
+              <span>Patch notes</span>
+            </button>
+
+            {hasActiveAdminSession && onReopenAdminDashboard && (
+              <button
+                type="button"
+                onClick={onReopenAdminDashboard}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold bg-red-500/15 text-red-600 dark:text-red-300 border border-red-500/40 hover:bg-red-500/25 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                <span>관리자 콘솔</span>
+              </button>
+            )}
+          </div>
 
           <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             {isAuthenticated ? (
@@ -217,7 +313,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
         </div>
       </header>
 
-      {/* Non-truncated Auth Diagnostic Banner (shown if popup/domain error occurs) */}
+      {/* Non-truncated Auth Diagnostic Banner */}
       {authError && (
         <div className="shrink-0 px-4 sm:px-6 py-2 bg-red-500/12 border-b border-red-500/35 flex flex-wrap items-center justify-between gap-2 text-xs text-red-700 dark:text-red-200">
           <div className="flex items-center gap-2">
@@ -323,10 +419,10 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
             </button>
           </nav>
 
-          {/* Bottom-Right Destroyed Places Record Panel (Me + All Players) */}
+          {/* Bottom-Right Destroyed Places Record Panel (Me + All Players + Lobby Search) */}
           <section className="flex-1 min-h-0 flex flex-col">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 px-1">
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
                 <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white tracking-tight">
                   지금까지 파괴된 곳
                 </h2>
@@ -355,6 +451,34 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                     <UserIcon className="w-3 h-3 text-orange-500" />
                     <span>내 기록 ({allCombinedRecords.filter((r) => r.isMine).length})</span>
                   </button>
+                </div>
+
+                {/* Lobby Search Bar */}
+                <div className="relative flex items-center">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => handleLobbySearchChange(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && searchQuery.trim() === 'ADMIN1234') {
+                        openAdminGate('ADMIN1234');
+                      }
+                    }}
+                    placeholder="로비 검색 (도시·플레이어)"
+                    aria-label="로비 검색"
+                    className="w-44 sm:w-56 pl-8 pr-7 py-1.5 rounded-lg bg-white dark:bg-[#111622] border border-slate-300/80 dark:border-white/12 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-orange-500 transition-colors"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      className="absolute right-2 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                      aria-label="검색어 지우기"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -404,9 +528,11 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                   <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">
                     {publicRecordsLoading
                       ? '파괴 기록을 불러오는 중입니다...'
-                      : recordFilter === 'mine'
-                        ? `아직 내 파괴 기록이 없습니다 (${displayLabel})`
-                        : '아직 등록된 파괴 기록이 없습니다'}
+                      : searchQuery.trim()
+                        ? `'${searchQuery.trim()}' 검색 결과가 없습니다.`
+                        : recordFilter === 'mine'
+                          ? `아직 내 파괴 기록이 없습니다 (${displayLabel})`
+                          : '아직 등록된 파괴 기록이 없습니다'}
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                     좌측 <span className="font-bold text-orange-500">start</span> 버튼을 눌러 도시를 파괴하면 나와 다른 플레이어의 기록이 이곳에 누적 표시됩니다.
@@ -478,6 +604,109 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
           </section>
         </div>
       </div>
+
+      {/* Two-Password Admin Entry Gate Modal */}
+      {adminGateOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-[#0b111e] border border-red-500/40 text-white shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 bg-gradient-to-r from-red-950/70 to-slate-900 border-b border-white/10">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-red-500/20 border border-red-500/40 flex items-center justify-center">
+                  <ShieldAlert className="w-4 h-4 text-red-400" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-extrabold text-white">관리자 2단계 보안 인증</h3>
+                  <p className="text-[11px] text-slate-400">1차 비밀번호와 2번째 비밀번호를 모두 입력하세요</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdminGateOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAdminSubmit} className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-300 mb-1.5">
+                  1차 비밀번호
+                </label>
+                <div className="relative flex items-center">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none" />
+                  <input
+                    type={showPw1 ? 'text' : 'password'}
+                    value={password1}
+                    onChange={(e) => setPassword1(e.target.value)}
+                    placeholder="1차 비밀번호 입력"
+                    autoComplete="off"
+                    autoFocus
+                    className="w-full pl-9 pr-10 py-2.5 rounded-xl bg-[#111a2e] border border-white/15 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-red-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPw1((v) => !v)}
+                    className="absolute right-2.5 text-slate-400 hover:text-white cursor-pointer"
+                    tabIndex={-1}
+                  >
+                    {showPw1 ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-300 mb-1.5">
+                  2번째 비밀번호
+                </label>
+                <div className="relative flex items-center">
+                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none" />
+                  <input
+                    type={showPw2 ? 'text' : 'password'}
+                    value={password2}
+                    onChange={(e) => setPassword2(e.target.value)}
+                    placeholder="2번째 비밀번호 입력"
+                    autoComplete="off"
+                    className="w-full pl-9 pr-10 py-2.5 rounded-xl bg-[#111a2e] border border-white/15 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-red-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPw2((v) => !v)}
+                    className="absolute right-2.5 text-slate-400 hover:text-white cursor-pointer"
+                    tabIndex={-1}
+                  >
+                    {showPw2 ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              {adminAuthError && (
+                <div className="px-3 py-2 rounded-xl bg-red-500/15 border border-red-500/40 text-xs text-red-200 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>{adminAuthError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setAdminGateOpen(false)}
+                  className="px-4 py-2 rounded-xl bg-white/8 hover:bg-white/15 text-xs font-semibold text-slate-200 cursor-pointer"
+                >
+                  취소
+                </button>
+                <button
+                  type="submit"
+                  disabled={adminSubmitting}
+                  className="px-5 py-2 rounded-xl bg-gradient-to-r from-red-600 to-orange-600 hover:from-red-500 hover:to-orange-500 disabled:opacity-50 text-xs font-extrabold text-white shadow-lg cursor-pointer"
+                >
+                  {adminSubmitting ? '확인 중...' : '관리자 화면 진입'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
