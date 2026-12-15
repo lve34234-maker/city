@@ -34,6 +34,7 @@ type NoticeSeverity = 'info' | 'warning' | 'critical';
 
 interface LiveSessionRecord {
   sessionId: string;
+  deviceId: string;
   uid: string | null;
   playerName: string;
   email: string | null;
@@ -202,7 +203,11 @@ function extractClientIp(req: Request): string {
   if (Array.isArray(xff) && xff[0]) {
     return normalizeIp(xff[0]);
   }
-  return normalizeIp(req.ip || req.socket.remoteAddress || 'unknown');
+  const xRealIp = req.headers['x-real-ip'];
+  if (typeof xRealIp === 'string' && xRealIp.trim()) {
+    return normalizeIp(xRealIp);
+  }
+  return normalizeIp(req.ip || req.socket.remoteAddress || '127.0.0.1');
 }
 
 function safeCompareString(a: string, b: string): boolean {
@@ -392,6 +397,9 @@ async function startServer() {
       ? rawSessionId
       : `sess_${crypto.createHash('sha1').update(`${ip}_${req.headers['user-agent'] || ''}`).digest('hex').slice(0, 16)}`;
 
+    const rawDeviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
+    const deviceId = /^[a-zA-Z0-9_-]{4,80}$/.test(rawDeviceId) ? rawDeviceId : sessionId;
+
     const uid =
       typeof body.uid === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(body.uid.trim())
         ? body.uid.trim()
@@ -414,7 +422,7 @@ async function startServer() {
     const explicitLoginEvent = Boolean(body.event === 'login');
 
     const prevSession = liveSessions.get(sessionId);
-    const accountKey = uid ? `uid_${uid}` : `guest_${sessionId}`;
+    const accountKey = uid ? `uid_${uid}` : `guest_${deviceId}`;
     const prevAccountForSession = sessionAccounts.get(sessionId);
     const isNewSessionOrAccountSwitch = prevAccountForSession !== accountKey;
     sessionAccounts.set(sessionId, accountKey);
@@ -423,6 +431,7 @@ async function startServer() {
     if (!existingKick) {
       liveSessions.set(sessionId, {
         sessionId,
+        deviceId,
         uid,
         playerName,
         email,
@@ -590,16 +599,15 @@ async function startServer() {
       (a, b) => b.lastSeenAtMs - a.lastSeenAtMs
     );
     const onlineAccountKeys = new Set(
-      liveList.map((s) => (s.uid ? `uid_${s.uid}` : `guest_${s.sessionId}`))
+      liveList.map((s) => (s.uid ? `uid_${s.uid}` : `guest_${s.deviceId}`))
     );
-    const onlineIps = new Set(liveList.map((s) => s.ip));
 
     const historyList = Object.values(persisted.userHistory)
       .map((u) => {
         const ban = findActiveBan(u.lastIp, u.uid);
         return {
           ...u,
-          isOnlineNow: onlineAccountKeys.has(u.accountKey) || onlineIps.has(u.lastIp),
+          isOnlineNow: onlineAccountKeys.has(u.accountKey),
           activeBan: ban
             ? {
                 id: ban.id,

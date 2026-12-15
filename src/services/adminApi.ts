@@ -246,8 +246,32 @@ export function getOrCreateRuntimeSessionId(): string {
   }
 }
 
+const DEVICE_ID_KEY = 'k_city_runtime_device_id_v1';
+let memoryFallbackDeviceId = '';
+
+export function getOrCreateDeviceId(): string {
+  try {
+    const existing = localStorage.getItem(DEVICE_ID_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+      return existing;
+    }
+    const created =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID().replace(/-/g, '')
+        : `d_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    localStorage.setItem(DEVICE_ID_KEY, created);
+    return created;
+  } catch {
+    if (!memoryFallbackDeviceId) {
+      memoryFallbackDeviceId = `dm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    }
+    return memoryFallbackDeviceId;
+  }
+}
+
 export async function sendSessionHeartbeat(params: {
   sessionId: string;
+  deviceId?: string;
   uid?: string | null;
   email?: string | null;
   playerName: string;
@@ -273,7 +297,7 @@ export async function sendSessionHeartbeat(params: {
   const now = Date.now();
   const ip = await resolveFallbackPublicIp();
   const store = loadStaticStore();
-  const accountKey = params.uid ? `uid_${params.uid}` : `guest_${params.sessionId}`;
+  const accountKey = params.uid ? `uid_${params.uid}` : `guest_${params.deviceId || params.sessionId}`;
   const prevSess = store.liveSessions[params.sessionId];
   store.liveSessions[params.sessionId] = {
     sessionId: params.sessionId,

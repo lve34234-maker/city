@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -34,6 +34,7 @@ import {
   AdminOverviewData,
   BanType,
   NoticeSeverity,
+  UserHistoryEntry,
   createAdminAnnouncement,
   createAdminBan,
   deleteAdminAnnouncement,
@@ -46,6 +47,7 @@ import {
   updateAdminAnnouncement,
   updateMaintenanceMode,
 } from '../services/adminApi';
+import { FirestoreAdminUserSummary, loadAllUsersForAdmin } from '../services/userRecords';
 
 interface AdminDashboardProps {
   adminToken: string;
@@ -54,6 +56,8 @@ interface AdminDashboardProps {
   canDeleteFirestorePublicRecords: boolean;
   onDeleteFirestoreRecord?: (recordId: string) => Promise<void>;
   onHiddenRecordsUpdated?: (hiddenIds: string[]) => void;
+  onAdminActionSynced?: () => void;
+  onAuthExpired?: () => void;
   onRefreshPublicRecords?: () => void;
   onExitToLobby: () => void;
   onLogoutAdmin: () => void;
@@ -101,12 +105,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   canDeleteFirestorePublicRecords,
   onDeleteFirestoreRecord,
   onHiddenRecordsUpdated,
+  onAdminActionSynced,
+  onAuthExpired,
   onRefreshPublicRecords,
   onExitToLobby,
   onLogoutAdmin,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTab>('live');
   const [overview, setOverview] = useState<AdminOverviewData | null>(null);
+  const [firestoreUsers, setFirestoreUsers] = useState<FirestoreAdminUserSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -114,18 +121,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [historyFilter, setHistoryFilter] = useState<'all' | 'online' | 'auth' | 'guest' | 'banned'>('all');
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  // Stable refs so callback prop identity changes NEVER cause infinite re-fetch loops
+  const onHiddenRecordsUpdatedRef = useRef(onHiddenRecordsUpdated);
+  onHiddenRecordsUpdatedRef.current = onHiddenRecordsUpdated;
+  const onAdminActionSyncedRef = useRef(onAdminActionSynced);
+  onAdminActionSyncedRef.current = onAdminActionSynced;
+  const onAuthExpiredRef = useRef(onAuthExpired);
+  onAuthExpiredRef.current = onAuthExpired;
+  const maintInitRef = useRef(false);
+  const lastHiddenJsonRef = useRef('[]');
+
   // Ban form state
   const [banType, setBanType] = useState<BanType>('temp');
   const [banTargetIp, setBanTargetIp] = useState('');
   const [banTargetUid, setBanTargetUid] = useState('');
   const [banTargetName, setBanTargetName] = useState('');
   const [banReason, setBanReason] = useState('운영 정책 위반');
-  const [tempDays, setTempDays] = useState(0);
-  const [tempHours, setTempHours] = useState(1);
-  const [tempMins, setTempMins] = useState(0);
+  const [tempDurationMode, setTempDurationMode] = useState<'duration' | 'until'>('duration');
+  const [tempDays, setTempDays] = useState('0');
+  const [tempHours, setTempHours] = useState('1');
+  const [tempMins, setTempMins] = useState('0');
+  const [tempUntilLocal, setTempUntilLocal] = useState(() =>
+    toDatetimeLocalValue(Date.now() + 60 * 60 * 1000)
+  );
   const [banSubmitting, setBanSubmitting] = useState(false);
 
-  // Direct notice modal/inline state
+  // Direct notice modal state
   const [directTarget, setDirectTarget] = useState<{
     sessionId?: string | null;
     uid?: string | null;
@@ -149,7 +170,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [maintDraftMsg, setMaintDraftMsg] = useState(
     '현재 시스템 점검 및 업데이트가 진행 중입니다. 잠시 후 다시 접속해 주세요.'
   );
-  const [maintInit, setMaintInit] = useState(false);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -165,20 +185,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const data = await fetchAdminOverview(adminToken);
         setOverview(data);
         setError(null);
-        if (!maintInit && data.maintenance?.message) {
+        if (!maintInitRef.current && data.maintenance?.message) {
           setMaintDraftMsg(data.maintenance.message);
-          setMaintInit(true);
+          maintInitRef.current = true;
         }
-        onHiddenRecordsUpdated?.(data.hiddenRecordIds || []);
+        const nextHidden = data.hiddenRecordIds || [];
+        const nextJson = JSON.stringify(nextHidden);
+        if (nextJson !== lastHiddenJsonRef.current) {
+          lastHiddenJsonRef.current = nextJson;
+          onHiddenRecordsUpdatedRef.current?.(nextHidden);
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : '관리자 데이터를 불러오지 못했습니다.';
+        if (msg.includes('401') || msg.includes('만료') || msg.includes('유효하지 않습니다')) {
+          onAuthExpiredRef.current?.();
+          return;
+        }
         setError(msg);
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [adminToken, maintInit, onHiddenRecordsUpdated]
+    [adminToken]
   );
+
+  useEffect(() => {
+    if (!canDeleteFirestorePublicRecords) return;
+    void loadAllUsersForAdmin().then(setFirestoreUsers);
+  }, [canDeleteFirestorePublicRecords]);
 
   useEffect(() => {
     void loadOverview(false);
@@ -207,19 +241,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     name?: string | null;
   }) => {
     setBanType(opts.type);
-    setBanTargetIp(opts.ip && opts.ip !== 'unknown' ? opts.ip : '');
+    const safeIp =
+      opts.ip && opts.ip !== 'unknown' && opts.ip !== 'local-client' ? opts.ip : '';
+    setBanTargetIp(safeIp);
     setBanTargetUid(opts.uid || '');
     setBanTargetName(opts.name || '');
+    setTempUntilLocal(toDatetimeLocalValue(Date.now() + 60 * 60 * 1000));
     setActiveTab('bans');
   };
+
+  const totalTempMinutes = useMemo(() => {
+    const d = Math.max(0, Number(tempDays) || 0);
+    const h = Math.max(0, Number(tempHours) || 0);
+    const m = Math.max(0, Number(tempMins) || 0);
+    return d * 1440 + h * 60 + m;
+  }, [tempDays, tempHours, tempMins]);
 
   const handleCreateBan = async (e: React.FormEvent) => {
     e.preventDefault();
     if (banSubmitting) return;
-    const totalMinutes = Math.max(0, tempDays * 1440 + tempHours * 60 + tempMins);
-    if (banType === 'temp' && totalMinutes < 1) {
-      setError('임시 밴 시간은 최소 1분 이상으로 설정해 주세요.');
-      return;
+
+    let durationMinutes: number | undefined;
+    let expiresAtMs: number | undefined;
+    if (banType === 'temp') {
+      if (tempDurationMode === 'until') {
+        const parsed = new Date(tempUntilLocal).getTime();
+        if (!Number.isFinite(parsed) || parsed <= Date.now() + 30_000) {
+          setError('임시 밴 종료 일시는 현재 시각보다 이후로 설정해 주세요.');
+          return;
+        }
+        expiresAtMs = parsed;
+      } else {
+        if (totalTempMinutes < 1) {
+          setError('임시 밴 시간은 최소 1분 이상으로 설정해 주세요.');
+          return;
+        }
+        durationMinutes = totalTempMinutes;
+      }
     }
 
     setBanSubmitting(true);
@@ -230,19 +288,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         targetUid: banTargetUid.trim() || null,
         targetName: banTargetName.trim() || null,
         reason: banReason.trim() || '운영 정책 위반',
-        durationMinutes: banType === 'temp' ? totalMinutes : undefined,
+        durationMinutes,
+        expiresAtMs,
       });
       showToast(
         banType === 'ip'
           ? `IP 차단 완료 (${banTargetIp})`
           : banType === 'account'
             ? `계정 영구 차단 완료 (${banTargetName || banTargetUid})`
-            : `임시 차단 완료 (${totalMinutes}분)`
+            : tempDurationMode === 'until'
+              ? `임시 차단 완료 (${formatDateTime(expiresAtMs)}까지)`
+              : `임시 차단 완료 (${totalTempMinutes}분)`
       );
       setBanTargetIp('');
       setBanTargetUid('');
       setBanTargetName('');
       await loadOverview(true);
+      onAdminActionSyncedRef.current?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : '차단 등록에 실패했습니다.');
     } finally {
@@ -273,6 +335,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       showToast(`${opts.name || opts.ip || opts.uid} 제재 적용 완료`);
       await loadOverview(true);
+      onAdminActionSyncedRef.current?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : '제재 적용 실패');
     }
@@ -283,6 +346,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await revokeAdminBan(adminToken, banId);
       showToast('차단이 해제되었습니다.');
       await loadOverview(true);
+      onAdminActionSyncedRef.current?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : '차단 해제 실패');
     }
@@ -293,6 +357,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await deleteAdminBanRecord(adminToken, banId);
       showToast('차단 기록이 삭제되었습니다.');
       await loadOverview(true);
+      onAdminActionSyncedRef.current?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : '차단 기록 삭제 실패');
     }
@@ -303,6 +368,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await kickLiveSession(adminToken, sessionId, '관리자에 의해 실시간 접속이 강제 종료되었습니다.');
       showToast(`${name} 세션을 강제 퇴장시켰습니다.`);
       await loadOverview(true);
+      onAdminActionSyncedRef.current?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : '강제 퇴장 실패');
     }
@@ -322,6 +388,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setDirectTarget(null);
       setDirectText('');
       await loadOverview(true);
+      onAdminActionSyncedRef.current?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : '알림 전송 실패');
     }
@@ -352,11 +419,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       setAnnMessage('');
       showToast(
-        annMode === 'scheduled'
+        annMode === 'scheduled' && scheduledAtMs > Date.now() + 5000
           ? `${formatDateTime(scheduledAtMs)} 예약 공지가 등록되었습니다.`
           : '전체 공지가 즉시 발송되었습니다.'
       );
       await loadOverview(true);
+      onAdminActionSyncedRef.current?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : '공지 등록 실패');
     } finally {
@@ -374,10 +442,53 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       showToast(nextEnabled ? '점검 모드가 활성화되었습니다.' : '점검 모드가 해제되었습니다.');
       await loadOverview(true);
+      onAdminActionSyncedRef.current?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : '점검 모드 변경 실패');
     }
   };
+
+  const mergedUserHistory = useMemo(() => {
+    const base: UserHistoryEntry[] = [...(overview?.userHistory || [])];
+    const seenUids = new Set(base.map((u) => u.uid).filter(Boolean));
+    for (const fu of firestoreUsers) {
+      if (seenUids.has(fu.uid)) continue;
+      seenUids.add(fu.uid);
+      const matchingBan =
+        (overview?.bans || []).find(
+          (b) =>
+            b.active &&
+            (!b.expiresAtMs || b.expiresAtMs > nowMs) &&
+            ((b.targetUid && b.targetUid === fu.uid) ||
+              (b.targetIp && fu.lastIp !== 'unknown' && b.targetIp === fu.lastIp))
+        ) || null;
+      base.push({
+        accountKey: `uid_${fu.uid}`,
+        uid: fu.uid,
+        playerName: fu.nickname,
+        email: null,
+        isAuthenticated: true,
+        lastIp: fu.lastIp,
+        ipHistory: fu.lastIp !== 'unknown' ? [fu.lastIp] : [],
+        loginCount: fu.loginCount,
+        firstLoginAtMs: fu.createdAtMs || fu.lastLoginAtMs,
+        lastLoginAtMs: fu.lastLoginAtMs,
+        lastSeenAtMs: fu.lastLoginAtMs,
+        lastCity: '-',
+        lastPlayMode: 'destruction',
+        isOnlineNow: false,
+        activeBan: matchingBan
+          ? {
+              id: matchingBan.id,
+              type: matchingBan.type,
+              reason: matchingBan.reason,
+              expiresAtMs: matchingBan.expiresAtMs,
+            }
+          : null,
+      });
+    }
+    return base.sort((a, b) => (b.lastSeenAtMs || 0) - (a.lastSeenAtMs || 0));
+  }, [overview?.userHistory, overview?.bans, firestoreUsers, nowMs]);
 
   const q = searchTerm.trim().toLowerCase();
 
@@ -390,8 +501,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [overview?.liveSessions, q]);
 
   const filteredUserHistory = useMemo(() => {
-    const list = overview?.userHistory || [];
-    return list.filter((u) => {
+    return mergedUserHistory.filter((u) => {
       if (historyFilter === 'online' && !u.isOnlineNow) return false;
       if (historyFilter === 'auth' && !u.isAuthenticated) return false;
       if (historyFilter === 'guest' && u.isAuthenticated) return false;
@@ -401,7 +511,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         .toLowerCase()
         .includes(q);
     });
-  }, [overview?.userHistory, historyFilter, q]);
+  }, [mergedUserHistory, historyFilter, q]);
 
   const activeBansCount = useMemo(
     () => (overview?.bans || []).filter((b) => b.active).length,
@@ -420,6 +530,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     () => new Set(overview?.hiddenRecordIds || []),
     [overview?.hiddenRecordIds]
   );
+
+  const scheduledTimePreview = useMemo(() => {
+    if (annMode !== 'scheduled') return '';
+    const ms = new Date(annScheduledLocal).getTime();
+    if (!Number.isFinite(ms)) return '올바른 일시를 선택하세요.';
+    if (ms <= nowMs) return '지정 시각이 현재와 같거나 이전이므로 등록 즉시 발송됩니다.';
+    return `예약 발송까지 약 ${formatRemaining(ms, nowMs)} 남음`;
+  }, [annMode, annScheduledLocal, nowMs]);
 
   return (
     <div className="fixed inset-0 z-50 bg-[#050811] text-slate-100 flex flex-col overflow-hidden select-none">
@@ -447,7 +565,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => void loadOverview(false)}
+            onClick={() => {
+              void loadOverview(false);
+              if (canDeleteFirestorePublicRecords) {
+                void loadAllUsersForAdmin().then(setFirestoreUsers);
+              }
+            }}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 border border-white/10 text-xs font-semibold text-slate-200 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -492,7 +615,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <Users className="w-3.5 h-3.5 text-sky-400" />
               </div>
               <div className="text-lg font-extrabold text-sky-300 font-mono-tabular mt-0.5">
-                {overview?.userHistory.length ?? 0}계정
+                {mergedUserHistory.length}계정
               </div>
             </div>
 
@@ -624,6 +747,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                   {filteredLiveSessions.map((sess) => {
                     const secAgo = Math.max(0, Math.floor((nowMs - sess.lastSeenAtMs) / 1000));
+                    const canIpBan = Boolean(sess.ip && sess.ip !== 'unknown' && sess.ip !== 'local-client');
                     return (
                       <div
                         key={sess.sessionId}
@@ -678,6 +802,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-white/8">
                           <button
                             type="button"
+                            disabled={!canIpBan}
                             onClick={() =>
                               void handleQuickBan({
                                 type: 'ip',
@@ -685,7 +810,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 name: sess.playerName,
                               })
                             }
-                            className="px-2.5 py-1.5 rounded-lg bg-red-600/20 hover:bg-red-600/35 border border-red-500/40 text-[11px] font-bold text-red-200 cursor-pointer"
+                            className="px-2.5 py-1.5 rounded-lg bg-red-600/20 hover:bg-red-600/35 disabled:opacity-40 border border-red-500/40 text-[11px] font-bold text-red-200 cursor-pointer"
                           >
                             즉시 IP 밴
                           </button>
@@ -803,152 +928,158 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </td>
                         </tr>
                       ) : (
-                        filteredUserHistory.map((user) => (
-                          <tr key={user.accountKey} className="hover:bg-white/[0.03]">
-                            <td className="px-4 py-3 align-top">
-                              <div className="flex items-center gap-2">
-                                <span className="font-extrabold text-white">{user.playerName}</span>
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                                    user.isAuthenticated
-                                      ? 'bg-sky-500/20 text-sky-300'
-                                      : 'bg-slate-700 text-slate-300'
-                                  }`}
-                                >
-                                  {user.isAuthenticated ? 'Google' : '게스트'}
-                                </span>
-                              </div>
-                              {user.email && (
-                                <div className="text-[11px] text-slate-300 mt-0.5">{user.email}</div>
-                              )}
-                              {user.uid && (
-                                <div className="text-[10px] text-slate-400 font-mono-tabular mt-0.5">
-                                  UID: {user.uid}
-                                </div>
-                              )}
-                            </td>
-
-                            <td className="px-4 py-3 align-top">
-                              <button
-                                type="button"
-                                onClick={() => handleCopyText(user.lastIp)}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono-tabular font-bold cursor-pointer"
-                              >
-                                <span>{user.lastIp}</span>
-                                <Copy className="w-3 h-3 opacity-70" />
-                              </button>
-                              {user.ipHistory.length > 1 && (
-                                <div className="flex flex-wrap gap-1 mt-1.5">
-                                  {user.ipHistory.map((ipItem) => (
-                                    <span
-                                      key={ipItem}
-                                      className="px-1.5 py-0.5 rounded bg-white/6 text-[10px] font-mono-tabular text-slate-300"
-                                    >
-                                      {ipItem}
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
-                            </td>
-
-                            <td className="px-4 py-3 align-top text-[11px] text-slate-300 space-y-0.5">
-                              <div>
-                                로그인 <span className="font-bold text-white">{user.loginCount}회</span> ·{' '}
-                                {user.lastCity}
-                              </div>
-                              <div className="text-slate-400">
-                                최근: {formatDateTime(user.lastSeenAtMs)}
-                              </div>
-                              <div className="text-slate-500">
-                                최초: {formatDateTime(user.firstLoginAtMs)}
-                              </div>
-                            </td>
-
-                            <td className="px-4 py-3 align-top">
-                              <div className="flex flex-col gap-1 items-start">
-                                {user.isOnlineNow ? (
-                                  <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-[10px] font-bold text-emerald-300">
-                                    실시간 접속 중
-                                  </span>
-                                ) : (
-                                  <span className="px-2 py-0.5 rounded bg-slate-800 text-[10px] font-semibold text-slate-400">
-                                    오프라인
-                                  </span>
-                                )}
-                                {user.activeBan && (
-                                  <span className="px-2 py-0.5 rounded bg-red-500/20 border border-red-500/40 text-[10px] font-bold text-red-300">
-                                    {user.activeBan.type === 'ip'
-                                      ? 'IP 밴'
-                                      : user.activeBan.type === 'account'
-                                        ? '계정 밴'
-                                        : `임시 밴 (${formatRemaining(user.activeBan.expiresAtMs, nowMs)})`}
-                                  </span>
-                                )}
-                              </div>
-                            </td>
-
-                            <td className="px-4 py-3 align-top text-right">
-                              <div className="inline-flex flex-wrap justify-end gap-1.5">
-                                {user.activeBan ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleUnban(user.activeBan!.id)}
-                                    className="px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-[11px] font-bold text-emerald-200 cursor-pointer"
+                        filteredUserHistory.map((user) => {
+                          const canIpBan = Boolean(
+                            user.lastIp && user.lastIp !== 'unknown' && user.lastIp !== 'local-client'
+                          );
+                          return (
+                            <tr key={user.accountKey} className="hover:bg-white/[0.03]">
+                              <td className="px-4 py-3 align-top">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-extrabold text-white">{user.playerName}</span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                      user.isAuthenticated
+                                        ? 'bg-sky-500/20 text-sky-300'
+                                        : 'bg-slate-700 text-slate-300'
+                                    }`}
                                   >
-                                    차단 해제
-                                  </button>
-                                ) : (
-                                  <>
+                                    {user.isAuthenticated ? 'Google' : '게스트'}
+                                  </span>
+                                </div>
+                                {user.email && (
+                                  <div className="text-[11px] text-slate-300 mt-0.5">{user.email}</div>
+                                )}
+                                {user.uid && (
+                                  <div className="text-[10px] text-slate-400 font-mono-tabular mt-0.5">
+                                    UID: {user.uid}
+                                  </div>
+                                )}
+                              </td>
+
+                              <td className="px-4 py-3 align-top">
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyText(user.lastIp)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono-tabular font-bold cursor-pointer"
+                                >
+                                  <span>{user.lastIp}</span>
+                                  <Copy className="w-3 h-3 opacity-70" />
+                                </button>
+                                {user.ipHistory.length > 1 && (
+                                  <div className="flex flex-wrap gap-1 mt-1.5">
+                                    {user.ipHistory.map((ipItem) => (
+                                      <span
+                                        key={ipItem}
+                                        className="px-1.5 py-0.5 rounded bg-white/6 text-[10px] font-mono-tabular text-slate-300"
+                                      >
+                                        {ipItem}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </td>
+
+                              <td className="px-4 py-3 align-top text-[11px] text-slate-300 space-y-0.5">
+                                <div>
+                                  로그인 <span className="font-bold text-white">{user.loginCount}회</span> ·{' '}
+                                  {user.lastCity}
+                                </div>
+                                <div className="text-slate-400">
+                                  최근: {formatDateTime(user.lastSeenAtMs)}
+                                </div>
+                                <div className="text-slate-500">
+                                  최초: {formatDateTime(user.firstLoginAtMs)}
+                                </div>
+                              </td>
+
+                              <td className="px-4 py-3 align-top">
+                                <div className="flex flex-col gap-1 items-start">
+                                  {user.isOnlineNow ? (
+                                    <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-[10px] font-bold text-emerald-300">
+                                      실시간 접속 중
+                                    </span>
+                                  ) : (
+                                    <span className="px-2 py-0.5 rounded bg-slate-800 text-[10px] font-semibold text-slate-400">
+                                      오프라인
+                                    </span>
+                                  )}
+                                  {user.activeBan && (
+                                    <span className="px-2 py-0.5 rounded bg-red-500/20 border border-red-500/40 text-[10px] font-bold text-red-300">
+                                      {user.activeBan.type === 'ip'
+                                        ? 'IP 밴'
+                                        : user.activeBan.type === 'account'
+                                          ? '계정 밴'
+                                          : `임시 밴 (${formatRemaining(user.activeBan.expiresAtMs, nowMs)})`}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+
+                              <td className="px-4 py-3 align-top text-right">
+                                <div className="inline-flex flex-wrap justify-end gap-1.5">
+                                  {user.activeBan ? (
                                     <button
                                       type="button"
-                                      onClick={() =>
-                                        prefillBanTarget({
-                                          type: 'ip',
-                                          ip: user.lastIp,
-                                          uid: user.uid,
-                                          name: user.playerName,
-                                        })
-                                      }
-                                      className="px-2 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/35 border border-red-500/40 text-[11px] font-bold text-red-200 cursor-pointer"
+                                      onClick={() => void handleUnban(user.activeBan!.id)}
+                                      className="px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-[11px] font-bold text-emerald-200 cursor-pointer"
                                     >
-                                      IP 밴
+                                      차단 해제
                                     </button>
-                                    {user.uid && (
+                                  ) : (
+                                    <>
                                       <button
                                         type="button"
+                                        disabled={!canIpBan}
                                         onClick={() =>
                                           prefillBanTarget({
-                                            type: 'account',
+                                            type: 'ip',
                                             ip: user.lastIp,
                                             uid: user.uid,
                                             name: user.playerName,
                                           })
                                         }
-                                        className="px-2 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-500/40 text-[11px] font-bold text-rose-200 cursor-pointer"
+                                        className="px-2 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/35 disabled:opacity-40 border border-red-500/40 text-[11px] font-bold text-red-200 cursor-pointer"
                                       >
-                                        계정 밴
+                                        IP 밴
                                       </button>
-                                    )}
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        prefillBanTarget({
-                                          type: 'temp',
-                                          ip: user.lastIp,
-                                          uid: user.uid,
-                                          name: user.playerName,
-                                        })
-                                      }
-                                      className="px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-[11px] font-bold text-amber-200 cursor-pointer"
-                                    >
-                                      임시 밴
-                                    </button>
-                                  </>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        ))
+                                      {user.uid && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            prefillBanTarget({
+                                              type: 'account',
+                                              ip: user.lastIp,
+                                              uid: user.uid,
+                                              name: user.playerName,
+                                            })
+                                          }
+                                          className="px-2 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-500/40 text-[11px] font-bold text-rose-200 cursor-pointer"
+                                        >
+                                          계정 밴
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          prefillBanTarget({
+                                            type: 'temp',
+                                            ip: user.lastIp,
+                                            uid: user.uid,
+                                            name: user.playerName,
+                                          })
+                                        }
+                                        className="px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-[11px] font-bold text-amber-200 cursor-pointer"
+                                      >
+                                        임시 밴
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })
                       )}
                     </tbody>
                   </table>
@@ -1042,70 +1173,112 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <span>임시 밴 시간 설정</span>
                       </span>
                       <span className="text-[11px] font-mono-tabular text-slate-300">
-                        총 {tempDays * 1440 + tempHours * 60 + tempMins}분
+                        {tempDurationMode === 'duration' ? `총 ${totalTempMinutes}분` : '종료 일시 지정'}
                       </span>
                     </div>
 
-                    <div className="flex flex-wrap gap-1.5">
-                      {[
-                        { label: '10분', d: 0, h: 0, m: 10 },
-                        { label: '30분', d: 0, h: 0, m: 30 },
-                        { label: '1시간', d: 0, h: 1, m: 0 },
-                        { label: '6시간', d: 0, h: 6, m: 0 },
-                        { label: '24시간', d: 1, h: 0, m: 0 },
-                        { label: '3일', d: 3, h: 0, m: 0 },
-                        { label: '7일', d: 7, h: 0, m: 0 },
-                      ].map((preset) => (
-                        <button
-                          key={preset.label}
-                          type="button"
-                          onClick={() => {
-                            setTempDays(preset.d);
-                            setTempHours(preset.h);
-                            setTempMins(preset.m);
-                          }}
-                          className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 border border-amber-400/30 text-[11px] font-bold text-amber-200 cursor-pointer"
-                        >
-                          {preset.label}
-                        </button>
-                      ))}
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setTempDurationMode('duration')}
+                        className={`py-1.5 rounded-lg text-[11px] font-bold cursor-pointer ${
+                          tempDurationMode === 'duration'
+                            ? 'bg-amber-500 text-slate-950'
+                            : 'bg-[#090f1d] text-slate-300 border border-white/10'
+                        }`}
+                      >
+                        기간 설정 (분·시간·일)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTempDurationMode('until');
+                          const cur = new Date(tempUntilLocal).getTime();
+                          if (!Number.isFinite(cur) || cur <= Date.now()) {
+                            setTempUntilLocal(toDatetimeLocalValue(Date.now() + 60 * 60 * 1000));
+                          }
+                        }}
+                        className={`py-1.5 rounded-lg text-[11px] font-bold cursor-pointer ${
+                          tempDurationMode === 'until'
+                            ? 'bg-amber-500 text-slate-950'
+                            : 'bg-[#090f1d] text-slate-300 border border-white/10'
+                        }`}
+                      >
+                        종료 시각 직접 지정
+                      </button>
                     </div>
 
-                    <div className="grid grid-cols-3 gap-2">
-                      <div>
-                        <label className="block text-[10px] text-slate-400 mb-1">일</label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={365}
-                          value={tempDays}
-                          onChange={(e) => setTempDays(Math.max(0, Number(e.target.value) || 0))}
-                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#090f1d] border border-white/15 text-xs text-white font-mono-tabular"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] text-slate-400 mb-1">시간</label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={23}
-                          value={tempHours}
-                          onChange={(e) => setTempHours(Math.max(0, Number(e.target.value) || 0))}
-                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#090f1d] border border-white/15 text-xs text-white font-mono-tabular"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] text-slate-400 mb-1">분</label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={59}
-                          value={tempMins}
-                          onChange={(e) => setTempMins(Math.max(0, Number(e.target.value) || 0))}
-                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#090f1d] border border-white/15 text-xs text-white font-mono-tabular"
-                        />
-                      </div>
-                    </div>
+                    {tempDurationMode === 'duration' ? (
+                      <>
+                        <div className="flex flex-wrap gap-1.5">
+                          {[
+                            { label: '10분', d: '0', h: '0', m: '10' },
+                            { label: '30분', d: '0', h: '0', m: '30' },
+                            { label: '1시간', d: '0', h: '1', m: '0' },
+                            { label: '6시간', d: '0', h: '6', m: '0' },
+                            { label: '24시간', d: '1', h: '0', m: '0' },
+                            { label: '3일', d: '3', h: '0', m: '0' },
+                            { label: '7일', d: '7', h: '0', m: '0' },
+                          ].map((preset) => (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              onClick={() => {
+                                setTempDays(preset.d);
+                                setTempHours(preset.h);
+                                setTempMins(preset.m);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 border border-amber-400/30 text-[11px] font-bold text-amber-200 cursor-pointer"
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2">
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-1">일</label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={365}
+                              value={tempDays}
+                              onChange={(e) => setTempDays(e.target.value)}
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-[#090f1d] border border-white/15 text-xs text-white font-mono-tabular"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-1">시간</label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={23}
+                              value={tempHours}
+                              onChange={(e) => setTempHours(e.target.value)}
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-[#090f1d] border border-white/15 text-xs text-white font-mono-tabular"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-1">분</label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={59}
+                              value={tempMins}
+                              onChange={(e) => setTempMins(e.target.value)}
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-[#090f1d] border border-white/15 text-xs text-white font-mono-tabular"
+                            />
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <input
+                        type="datetime-local"
+                        value={tempUntilLocal}
+                        onChange={(e) => setTempUntilLocal(e.target.value)}
+                        className="w-full px-3 py-2 rounded-lg bg-[#090f1d] border border-amber-400/40 text-xs text-white font-mono-tabular"
+                      />
+                    )}
                   </div>
                 )}
 
@@ -1298,7 +1471,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setAnnMode('scheduled')}
+                      onClick={() => {
+                        setAnnMode('scheduled');
+                        const cur = new Date(annScheduledLocal).getTime();
+                        if (!Number.isFinite(cur) || cur <= Date.now()) {
+                          setAnnScheduledLocal(toDatetimeLocalValue(Date.now() + 5 * 60_000));
+                        }
+                      }}
                       className={`py-2 px-3 rounded-lg text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer ${
                         annMode === 'scheduled'
                           ? 'bg-amber-500 text-slate-950'
@@ -1321,6 +1500,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         onChange={(e) => setAnnScheduledLocal(e.target.value)}
                         className="w-full px-3 py-2 rounded-lg bg-[#090f1d] border border-amber-400/40 text-xs text-white font-mono-tabular"
                       />
+                      <p className="text-[11px] text-amber-200/90">{scheduledTimePreview}</p>
                       <div className="flex flex-wrap gap-1.5">
                         {[
                           { label: '+1분 뒤', addMs: 60_000 },
@@ -1429,7 +1609,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               onClick={() =>
                                 void updateAdminAnnouncement(adminToken, ann.id, {
                                   active: !ann.active,
-                                }).then(() => loadOverview(true))
+                                }).then(() => {
+                                  void loadOverview(true);
+                                  onAdminActionSyncedRef.current?.();
+                                })
                               }
                               className="px-2.5 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 border border-white/12 text-[11px] font-bold text-slate-200 cursor-pointer"
                             >
@@ -1438,9 +1621,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <button
                               type="button"
                               onClick={() =>
-                                void deleteAdminAnnouncement(adminToken, ann.id).then(() =>
-                                  loadOverview(true)
-                                )
+                                void deleteAdminAnnouncement(adminToken, ann.id).then(() => {
+                                  void loadOverview(true);
+                                  onAdminActionSyncedRef.current?.();
+                                })
                               }
                               className="p-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/30 text-red-300 cursor-pointer"
                               title="공지 삭제"
@@ -1582,7 +1766,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               type="button"
                               onClick={() =>
                                 void moderatePublicRecordVisibility(adminToken, recId, !isHidden).then(
-                                  () => loadOverview(true)
+                                  () => {
+                                    void loadOverview(true);
+                                    onAdminActionSyncedRef.current?.();
+                                  }
                                 )
                               }
                               className="px-2.5 py-1 rounded-lg bg-white/8 hover:bg-white/16 text-[11px] font-bold text-slate-200 cursor-pointer"

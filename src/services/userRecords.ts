@@ -312,6 +312,42 @@ export async function deletePublicDestructionRecord(recordId: string): Promise<v
   }
 }
 
+export interface FirestoreAdminUserSummary {
+  uid: string;
+  nickname: string;
+  lastIp: string;
+  loginCount: number;
+  lastLoginAtMs: number;
+  createdAtMs: number;
+}
+
+export async function loadAllUsersForAdmin(): Promise<FirestoreAdminUserSummary[]> {
+  if (!db) return [];
+  const path = 'users';
+  try {
+    const q = query(collection(db, 'users'), limit(50));
+    const snap = await getDocs(q);
+    const list: FirestoreAdminUserSummary[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      const lastTs = (d.lastLoginAt || d.updatedAt) as { toMillis?: () => number } | undefined;
+      const createdTs = d.createdAt as { toMillis?: () => number } | undefined;
+      list.push({
+        uid: String(d.uid || docSnap.id),
+        nickname: typeof d.nickname === 'string' && d.nickname ? d.nickname : '지휘관',
+        lastIp: typeof d.lastIp === 'string' && d.lastIp ? d.lastIp : 'unknown',
+        loginCount: typeof d.loginCount === 'number' ? d.loginCount : 1,
+        lastLoginAtMs: typeof lastTs?.toMillis === 'function' ? lastTs.toMillis() : 0,
+        createdAtMs: typeof createdTs?.toMillis === 'function' ? createdTs.toMillis() : 0,
+      });
+    });
+    return list;
+  } catch (error) {
+    console.warn('Admin Firestore user list skipped:', path, error);
+    return [];
+  }
+}
+
 export async function loadUserDestroyedCities(
   uid: string,
   playerName: string

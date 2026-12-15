@@ -459,10 +459,17 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                   <input
                     type="text"
                     value={searchQuery}
+                    autoComplete="off"
+                    spellCheck={false}
                     onChange={(e) => handleLobbySearchChange(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' && searchQuery.trim() === 'ADMIN1234') {
-                        openAdminGate('ADMIN1234');
+                      if (e.key === 'Enter' && searchQuery.trim().toUpperCase() === 'ADMIN1234') {
+                        if (hasActiveAdminSession && onReopenAdminDashboard) {
+                          setSearchQuery('');
+                          onReopenAdminDashboard();
+                        } else {
+                          openAdminGate('ADMIN1234');
+                        }
                       }
                     }}
                     placeholder="로비 검색 (도시·플레이어)"

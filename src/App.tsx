@@ -68,6 +68,7 @@ import {
   DirectNoticeItem,
   GlobalAnnouncementItem,
   MaintenanceState,
+  getOrCreateDeviceId,
   getOrCreateRuntimeSessionId,
   logoutAdminConsole,
   sendSessionHeartbeat,
@@ -106,6 +107,18 @@ function resolveRecordCityId(entry: DestroyedCityEntry): string {
   }
   const byHash = ALL_CITIES.find((c) => normalizeDocId(c.id) === entry.cityId);
   return byHash ? byHash.id : entry.cityId;
+}
+
+function formatBanCountdown(msRemaining: number): string {
+  const totalSec = Math.max(0, Math.ceil(msRemaining / 1000));
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (days > 0) return `${days}일 ${hours}시간 ${mins}분`;
+  if (hours > 0) return `${hours}시간 ${mins}분 ${secs}초`;
+  if (mins > 0) return `${mins}분 ${secs}초`;
+  return `${secs}초`;
 }
 
 function loadSavedHotbar(): WeaponId[] {
@@ -289,6 +302,7 @@ export default function App() {
   const [mapApiNotActivated, setMapApiNotActivated] = useState(false);
 
   const runtimeSessionIdRef = useRef<string>(getOrCreateRuntimeSessionId());
+  const runtimeDeviceIdRef = useRef<string>(getOrCreateDeviceId());
   const [clientIp, setClientIp] = useState<string>('unknown');
   const [adminSession, setAdminSession] = useState<{ token: string; expiresAtMs: number } | null>(
     null
@@ -344,18 +358,31 @@ export default function App() {
     saveLocalSettings(settings);
   }, [settings]);
 
-  // Pause 3D OrbitControls / engine keys whenever Lobby, Admin, Ban/Lock, or modal overlays are open
+  // Pause 3D OrbitControls / engine keys & release PointerLock whenever Lobby, Admin, Ban/Lock, or modal overlays are open
   useEffect(() => {
     const blockedByMaintenance = Boolean(maintenanceState?.enabled && !adminSession);
-    engineRef.current?.setUiPaused(
+    const shouldReleasePointerLock =
       showLobby ||
-        settingsOpen ||
-        patchNotesOpen ||
-        showAdminDashboard ||
-        Boolean(activeBan) ||
-        Boolean(kickReason) ||
-        blockedByMaintenance
-    );
+      settingsOpen ||
+      patchNotesOpen ||
+      showAdminDashboard ||
+      Boolean(activeBan) ||
+      Boolean(kickReason) ||
+      blockedByMaintenance;
+
+    engineRef.current?.setUiPaused(shouldReleasePointerLock);
+
+    if (
+      (showAdminDashboard || activeBan || kickReason || blockedByMaintenance) &&
+      typeof document !== 'undefined' &&
+      document.pointerLockElement
+    ) {
+      try {
+        document.exitPointerLock();
+      } catch {
+        // ignore pointer lock release errors
+      }
+    }
   }, [
     showLobby,
     settingsOpen,
@@ -446,6 +473,27 @@ export default function App() {
         for (const r of guestRecords) hist[r.cityId] = r.destructionPercent;
         setCityHistory(hist);
         void refreshPublicRecords(null);
+        void sendSessionHeartbeat({
+          sessionId: runtimeSessionIdRef.current,
+          deviceId: runtimeDeviceIdRef.current,
+          uid: null,
+          email: null,
+          playerName: '게스트',
+          isAuthenticated: false,
+          currentCity: currentCityRef.current.districtName
+            ? `${currentCityRef.current.name} · ${currentCityRef.current.districtName}`
+            : currentCityRef.current.name,
+          playMode: playModeRef.current,
+          event: 'login',
+        }).then((hb) => {
+          if (!hb) return;
+          if (hb.ip) setClientIp(hb.ip);
+          setActiveBan(hb.banned ? hb.banInfo : null);
+          setMaintenanceState(hb.maintenance);
+          setGlobalAnnouncements(hb.announcements || []);
+          setDirectNotices(hb.directNotices || []);
+          setHiddenRecordIds(hb.hiddenRecordIds || []);
+        });
         return;
       }
 
@@ -485,6 +533,7 @@ export default function App() {
         if (activeAuthUidRef.current !== user.uid) return;
         const hb = await sendSessionHeartbeat({
           sessionId: runtimeSessionIdRef.current,
+          deviceId: runtimeDeviceIdRef.current,
           uid: user.uid,
           email: user.email,
           playerName: profile.nickname,
@@ -495,9 +544,16 @@ export default function App() {
           playMode: playModeRef.current,
           event: 'login',
         });
-        if (hb?.ip && user.emailVerified) {
+        if (hb) {
           setClientIp(hb.ip);
-          void recordUserLoginMetadata(user.uid, hb.ip);
+          setActiveBan(hb.banned ? hb.banInfo : null);
+          setMaintenanceState(hb.maintenance);
+          setGlobalAnnouncements(hb.announcements || []);
+          setDirectNotices(hb.directNotices || []);
+          setHiddenRecordIds(hb.hiddenRecordIds || []);
+          if (hb.ip && user.emailVerified) {
+            void recordUserLoginMetadata(user.uid, hb.ip);
+          }
         }
         void refreshPublicRecords(user.uid);
       } catch (err) {
@@ -519,6 +575,7 @@ export default function App() {
     const cityLabel = city.districtName ? `${city.name} · ${city.districtName}` : city.name;
     const resp = await sendSessionHeartbeat({
       sessionId: runtimeSessionIdRef.current,
+      deviceId: runtimeDeviceIdRef.current,
       uid: user?.uid || null,
       email: user?.email || null,
       playerName: user ? userNicknameRef.current : '게스트',
@@ -528,22 +585,36 @@ export default function App() {
       event,
     });
     if (!resp) return;
-    setClientIp(resp.ip);
-    setActiveBan(resp.banned ? resp.banInfo : null);
+    setClientIp((prev) => (prev === resp.ip ? prev : resp.ip));
+    const nextBan = resp.banned ? resp.banInfo : null;
+    setActiveBan((prev) =>
+      JSON.stringify(prev) === JSON.stringify(nextBan) ? prev : nextBan
+    );
     if (resp.kicked) {
       setKickReason(resp.kickReason || '관리자에 의해 접속이 강제 종료되었습니다.');
     }
-    setMaintenanceState(resp.maintenance);
-    setGlobalAnnouncements(resp.announcements || []);
-    setDirectNotices(resp.directNotices || []);
-    setHiddenRecordIds(resp.hiddenRecordIds || []);
+    setMaintenanceState((prev) =>
+      JSON.stringify(prev) === JSON.stringify(resp.maintenance) ? prev : resp.maintenance
+    );
+    const nextAnnouncements = resp.announcements || [];
+    setGlobalAnnouncements((prev) =>
+      JSON.stringify(prev) === JSON.stringify(nextAnnouncements) ? prev : nextAnnouncements
+    );
+    const nextDirectNotices = resp.directNotices || [];
+    setDirectNotices((prev) =>
+      JSON.stringify(prev) === JSON.stringify(nextDirectNotices) ? prev : nextDirectNotices
+    );
+    const nextHidden = resp.hiddenRecordIds || [];
+    setHiddenRecordIds((prev) =>
+      JSON.stringify(prev) === JSON.stringify(nextHidden) ? prev : nextHidden
+    );
   }, []);
 
   useEffect(() => {
     void syncRuntimeHeartbeat('login');
     const intervalId = window.setInterval(() => {
       void syncRuntimeHeartbeat('ping');
-    }, 15000);
+    }, 6000);
     const onUnload = () => {
       sendSessionLeaveBeacon(runtimeSessionIdRef.current);
     };
@@ -1150,7 +1221,15 @@ export default function App() {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (showLobbyRef.current || settingsOpen || patchNotesOpen) {
+      if (
+        showLobbyRef.current ||
+        settingsOpen ||
+        patchNotesOpen ||
+        showAdminDashboard ||
+        Boolean(activeBan) ||
+        Boolean(kickReason) ||
+        Boolean(maintenanceState?.enabled && !adminSession)
+      ) {
         if (e.key === 'Escape') {
           setSettingsOpen(false);
           setPatchNotesOpen(false);
@@ -1218,6 +1297,8 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    activeBan,
+    adminSession,
     fpsInventoryOpen,
     handleChangeMode,
     handleResetCity,
@@ -1225,9 +1306,12 @@ export default function App() {
     hotbarWeapons,
     interactionMode,
     inventoryOpen,
+    kickReason,
+    maintenanceState?.enabled,
     mapModalOpen,
     patchNotesOpen,
     settingsOpen,
+    showAdminDashboard,
     weatherPanelOpen,
   ]);
 
@@ -1242,9 +1326,10 @@ export default function App() {
   const visibleLobbyPublicRecords = useMemo(() => {
     if (hiddenRecordIds.length === 0) return publicDestroyedRecords;
     const hiddenSet = new Set(hiddenRecordIds);
-    return publicDestroyedRecords.filter(
-      (rec) => !(rec.recordId && hiddenSet.has(rec.recordId))
-    );
+    return publicDestroyedRecords.filter((rec, idx) => {
+      const recId = rec.recordId || `${rec.cityId}_${idx}`;
+      return !hiddenSet.has(recId);
+    });
   }, [publicDestroyedRecords, hiddenRecordIds]);
 
   const visibleGlobalAnnouncements = useMemo(
@@ -1260,6 +1345,43 @@ export default function App() {
   const isFirebaseAdminUser = Boolean(
     authUser && authUser.emailVerified && authUser.email === 'lve34234@gmail.com'
   );
+
+  const handleHiddenRecordsUpdated = useCallback((ids: string[]) => {
+    setHiddenRecordIds((prev) =>
+      JSON.stringify(prev) === JSON.stringify(ids) ? prev : ids
+    );
+  }, []);
+
+  const handleAdminActionSynced = useCallback(() => {
+    void syncRuntimeHeartbeat('ping');
+  }, [syncRuntimeHeartbeat]);
+
+  const handleAdminAuthExpired = useCallback(() => {
+    setAdminSession(null);
+    setShowAdminDashboard(false);
+    setShowLobby(true);
+    setAuthError('관리자 인증 세션이 만료되었거나 무효화되었습니다. 다시 로그인해 주세요.');
+  }, []);
+
+  const handleDeleteFirestoreRecord = useCallback(async (recordId: string) => {
+    await deletePublicDestructionRecord(recordId);
+  }, []);
+
+  const handleRefreshAdminPublicRecords = useCallback(() => {
+    void refreshPublicRecords(authUserRef.current?.uid ?? null);
+  }, [refreshPublicRecords]);
+
+  const handleExitAdminToLobby = useCallback(() => {
+    setShowAdminDashboard(false);
+  }, []);
+
+  const handleLogoutAdmin = useCallback(() => {
+    if (adminSession?.token) {
+      void logoutAdminConsole(adminSession.token);
+    }
+    setAdminSession(null);
+    setShowAdminDashboard(false);
+  }, [adminSession?.token]);
 
   const appViewportContent = (
     <div className="relative w-full h-full overflow-hidden bg-slate-100 dark:bg-[#090d16] text-slate-900 dark:text-slate-100">
@@ -1863,15 +1985,14 @@ export default function App() {
                       <div className="opacity-95 whitespace-pre-wrap mt-0.5">{ann.message}</div>
                     </div>
                   </div>
-                  {ann.severity !== 'critical' && (
-                    <button
-                      type="button"
-                      onClick={() => setDismissedAnnIds((prev) => ({ ...prev, [ann.id]: true }))}
-                      className="opacity-75 hover:opacity-100 cursor-pointer shrink-0"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setDismissedAnnIds((prev) => ({ ...prev, [ann.id]: true }))}
+                    className="opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+                    aria-label="공지 닫기"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 </div>
               ))}
             </div>
@@ -1907,11 +2028,20 @@ export default function App() {
                 {activeBan.expiresAtMs && (
                   <div className="font-mono-tabular text-amber-300 font-bold">
                     해제까지 남은 시간:{' '}
-                    {Math.max(0, Math.ceil((activeBan.expiresAtMs - banClockMs) / 60000))}분 (
+                    {formatBanCountdown(activeBan.expiresAtMs - banClockMs)} (
                     {new Date(activeBan.expiresAtMs).toLocaleString('ko-KR')})
                   </div>
                 )}
               </div>
+              {activeBan.type !== 'ip' && authUser && (
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="w-full py-2.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-slate-200 cursor-pointer transition-colors"
+                >
+                  다른 계정으로 전환 (로그아웃)
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -1964,19 +2094,13 @@ export default function App() {
             currentIp={clientIp}
             publicRecords={publicDestroyedRecords}
             canDeleteFirestorePublicRecords={isFirebaseAdminUser}
-            onDeleteFirestoreRecord={async (recordId) => {
-              await deletePublicDestructionRecord(recordId);
-            }}
-            onHiddenRecordsUpdated={(ids) => setHiddenRecordIds(ids)}
-            onRefreshPublicRecords={() =>
-              void refreshPublicRecords(authUserRef.current?.uid ?? null)
-            }
-            onExitToLobby={() => setShowAdminDashboard(false)}
-            onLogoutAdmin={() => {
-              void logoutAdminConsole(adminSession.token);
-              setAdminSession(null);
-              setShowAdminDashboard(false);
-            }}
+            onDeleteFirestoreRecord={handleDeleteFirestoreRecord}
+            onHiddenRecordsUpdated={handleHiddenRecordsUpdated}
+            onAdminActionSynced={handleAdminActionSynced}
+            onAuthExpired={handleAdminAuthExpired}
+            onRefreshPublicRecords={handleRefreshAdminPublicRecords}
+            onExitToLobby={handleExitAdminToLobby}
+            onLogoutAdmin={handleLogoutAdmin}
           />
         )}
 
