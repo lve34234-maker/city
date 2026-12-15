@@ -72,11 +72,15 @@ import {
   DirectNoticeItem,
   GlobalAnnouncementItem,
   MaintenanceState,
+  getCachedPublicIp,
   getOrCreateDeviceId,
   getOrCreateRuntimeSessionId,
+  isRealPublicIp,
   logoutAdminConsole,
+  resolvePublicClientIp,
   sendSessionHeartbeat,
   sendSessionLeaveBeacon,
+  subscribePublicIpResolved,
 } from './services/adminApi';
 import {
   deletePlayerRankingRecord,
@@ -333,7 +337,7 @@ export default function App() {
     city: string;
     playMode: string;
   } | null>(null);
-  const [clientIp, setClientIp] = useState<string>('unknown');
+  const [clientIp, setClientIp] = useState<string>(() => getCachedPublicIp() || 'unknown');
   const [adminSession, setAdminSession] = useState<{ token: string; expiresAtMs: number } | null>(
     null
   );
@@ -609,7 +613,11 @@ export default function App() {
           },
         }).then((hb) => {
           if (!hb) return;
-          if (hb.ip) setClientIp(hb.ip);
+          if (hb.ip) {
+            setClientIp((prev) =>
+              isRealPublicIp(hb.ip) ? hb.ip : isRealPublicIp(prev) ? prev : hb.ip
+            );
+          }
           setActiveBan(hb.banned ? hb.banInfo : null);
           setMaintenanceState(hb.maintenance);
           setGlobalAnnouncements(hb.announcements || []);
@@ -703,8 +711,17 @@ export default function App() {
             rankScore: calculateRankScore(mergedUserCareer),
           },
         });
+        const resolvedLoginIp = isRealPublicIp(hb?.ip)
+          ? hb!.ip
+          : getCachedPublicIp() || hb?.ip || 'unknown';
         if (hb) {
-          setClientIp(hb.ip);
+          setClientIp((prev) =>
+            isRealPublicIp(resolvedLoginIp)
+              ? resolvedLoginIp
+              : isRealPublicIp(prev)
+                ? prev
+                : resolvedLoginIp
+          );
           setActiveBan(hb.banned ? hb.banInfo : null);
           setMaintenanceState(hb.maintenance);
           setGlobalAnnouncements(hb.announcements || []);
@@ -715,12 +732,12 @@ export default function App() {
           lastFirestorePresenceRef.current = {
             uid: user.uid,
             atMs: Date.now(),
-            ip: hb?.ip || 'unknown',
+            ip: resolvedLoginIp,
             city: cityLabel,
             playMode: playModeRef.current,
           };
           void recordUserLoginMetadata(user.uid, {
-            ip: hb?.ip,
+            ip: resolvedLoginIp,
             email: user.email,
             city: cityLabel,
             playMode: playModeRef.current,
@@ -776,7 +793,14 @@ export default function App() {
         .catch(() => {});
     }
     if (!resp) return;
-    setClientIp((prev) => (prev === resp.ip ? prev : resp.ip));
+    const effectiveIp = isRealPublicIp(resp.ip)
+      ? resp.ip
+      : getCachedPublicIp() || resp.ip;
+    setClientIp((prev) => {
+      if (isRealPublicIp(effectiveIp)) return prev === effectiveIp ? prev : effectiveIp;
+      if (isRealPublicIp(prev)) return prev;
+      return prev === effectiveIp ? prev : effectiveIp;
+    });
     const nextBan = resp.banned ? resp.banInfo : null;
     setActiveBan((prev) =>
       JSON.stringify(prev) === JSON.stringify(nextBan) ? prev : nextBan
@@ -803,11 +827,12 @@ export default function App() {
     if (user && user.emailVerified && !authTransitioningRef.current) {
       const now = Date.now();
       const prevSync = lastFirestorePresenceRef.current;
+      const ipChangedToReal = isRealPublicIp(effectiveIp) && prevSync?.ip !== effectiveIp;
       const shouldSyncFirestore =
         !prevSync ||
         prevSync.uid !== user.uid ||
         now - prevSync.atMs >= 35_000 ||
-        (resp.ip !== 'unknown' && prevSync.ip !== resp.ip) ||
+        ipChangedToReal ||
         prevSync.city !== cityLabel ||
         prevSync.playMode !== playModeRef.current;
 
@@ -815,33 +840,51 @@ export default function App() {
         lastFirestorePresenceRef.current = {
           uid: user.uid,
           atMs: now,
-          ip: resp.ip,
+          ip: isRealPublicIp(effectiveIp) ? effectiveIp : prevSync?.ip || effectiveIp,
           city: cityLabel,
           playMode: playModeRef.current,
         };
         void heartbeatUserPresenceInFirestore(user.uid, {
-          ip: resp.ip,
+          ip: effectiveIp,
           email: user.email,
           city: cityLabel,
           playMode: playModeRef.current,
+          includeHistory: ipChangedToReal,
         });
       }
     }
   }, []);
 
   useEffect(() => {
+    void resolvePublicClientIp().then((resolved) => {
+      if (isRealPublicIp(resolved)) {
+        setClientIp(resolved);
+      }
+    });
+    const unsubIp = subscribePublicIpResolved((resolved) => {
+      setClientIp(resolved);
+      void syncRuntimeHeartbeat('ping');
+    });
     void syncRuntimeHeartbeat('login');
     const intervalId = window.setInterval(() => {
       void syncRuntimeHeartbeat('ping');
     }, 6000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void syncRuntimeHeartbeat('ping');
+      }
+    };
     const onUnload = () => {
       flushCareerStatsSync(true);
       sendSessionLeaveBeacon(runtimeSessionIdRef.current);
     };
+    document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('beforeunload', onUnload);
     window.addEventListener('pagehide', onUnload);
     return () => {
+      unsubIp();
       window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('beforeunload', onUnload);
       window.removeEventListener('pagehide', onUnload);
     };

@@ -137,6 +137,29 @@ const STATIC_STORE_KEY = 'k_city_static_admin_store_v1';
 let memoryFallbackSessionId = '';
 let cachedPublicIp: string | null = null;
 let publicIpPromise: Promise<string> | null = null;
+const publicIpListeners = new Set<(ip: string) => void>();
+
+export function subscribePublicIpResolved(listener: (ip: string) => void): () => void {
+  publicIpListeners.add(listener);
+  return () => {
+    publicIpListeners.delete(listener);
+  };
+}
+
+function setCachedPublicIp(ip: string) {
+  if (!isRealPublicIp(ip)) return;
+  const changed = cachedPublicIp !== ip;
+  cachedPublicIp = ip;
+  if (changed) {
+    for (const listener of publicIpListeners) {
+      try {
+        listener(ip);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+}
 
 // Salted SHA-256 digests used only when running on static hosting (e.g. GitHub Pages) without /api backend
 const STATIC_CODE_DIGEST =
@@ -236,23 +259,35 @@ export function getCachedPublicIp(): string | null {
   return isRealPublicIp(cachedPublicIp) ? cachedPublicIp : null;
 }
 
-function isRealPublicIp(ip: string | null | undefined): ip is string {
+export function isRealPublicIp(ip: string | null | undefined): ip is string {
   if (!ip || typeof ip !== 'string') return false;
-  const t = ip.trim();
+  let t = ip.trim().toLowerCase();
+  if (t.startsWith('::ffff:')) t = t.slice(7);
   if (
     !t ||
     t === 'unknown' ||
     t === 'local-client' ||
-    t === '127.0.0.1' ||
-    t === '::1' ||
     t === 'localhost' ||
+    t === '0.0.0.0' ||
+    t === '::' ||
+    t === '::1' ||
+    t.startsWith('127.') ||
     t.startsWith('10.') ||
     t.startsWith('192.168.') ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(t)
+    t.startsWith('169.254.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(t) ||
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(t) ||
+    t.startsWith('fe80:') ||
+    t.startsWith('fc') ||
+    t.startsWith('fd')
   ) {
     return false;
   }
   return /^[0-9a-fA-F:.]{3,64}$/.test(t);
+}
+
+function isIpv4(ip: string): boolean {
+  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip);
 }
 
 export async function resolvePublicClientIp(): Promise<string> {
@@ -262,43 +297,77 @@ export async function resolvePublicClientIp(): Promise<string> {
   publicIpPromise = (async () => {
     const fetchJsonIp = async (url: string): Promise<string | null> => {
       try {
-        const r = await fetch(url, { signal: AbortSignal.timeout(2500) });
+        const r = await fetch(url, { signal: AbortSignal.timeout(4500) });
         if (!r.ok) return null;
         const d = (await r.json()) as { ip?: string; ipAddress?: string };
-        const candidate = d.ip || d.ipAddress;
+        const candidate = (d.ip || d.ipAddress || '').trim();
         return isRealPublicIp(candidate) ? candidate : null;
       } catch {
         return null;
       }
     };
 
-    const fetchCloudflareTraceIp = async (): Promise<string | null> => {
+    const fetchTextIp = async (url: string): Promise<string | null> => {
       try {
-        const r = await fetch('https://www.cloudflare.com/cdn-cgi/trace', {
-          signal: AbortSignal.timeout(2500),
-        });
+        const r = await fetch(url, { signal: AbortSignal.timeout(4500) });
         if (!r.ok) return null;
-        const txt = await r.text();
-        const m = txt.match(/^ip=([^\r\n]+)/m);
-        const candidate = m?.[1]?.trim();
-        return isRealPublicIp(candidate) ? candidate : null;
+        const txt = (await r.text()).trim().split(/\s+/)[0] || '';
+        return isRealPublicIp(txt) ? txt : null;
       } catch {
         return null;
       }
     };
 
-    const candidates = await Promise.all([
-      fetchCloudflareTraceIp(),
-      fetchJsonIp('https://api64.ipify.org?format=json'),
+    const tasks = [
       fetchJsonIp('https://api.ipify.org?format=json'),
-      fetchJsonIp('https://api.seeip.org/jsonip'),
+      fetchJsonIp('https://ipinfo.io/json'),
+      fetchJsonIp('https://freeipapi.com/api/json'),
+      fetchJsonIp('https://api.ip.sb/jsonip'),
       fetchJsonIp('https://ipwho.is/'),
-    ]);
+      fetchJsonIp('https://api64.ipify.org?format=json'),
+      fetchJsonIp('https://api.seeip.org/jsonip'),
+      fetchTextIp('https://icanhazip.com'),
+      fetchTextIp('https://ifconfig.me/ip'),
+    ];
 
-    const found = candidates.find((ip): ip is string => Boolean(ip));
-    if (found) {
-      cachedPublicIp = found;
-      return found;
+    const resolved = await new Promise<string | null>((done) => {
+      let settled = false;
+      let remaining = tasks.length;
+      let firstV6: string | null = null;
+      let v6GraceTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = (ip: string | null) => {
+        if (settled) return;
+        settled = true;
+        if (v6GraceTimer) clearTimeout(v6GraceTimer);
+        done(ip);
+      };
+
+      for (const task of tasks) {
+        void task.then((ip) => {
+          if (settled) return;
+          if (ip) {
+            if (isIpv4(ip)) {
+              finish(ip);
+              return;
+            }
+            if (!firstV6) {
+              firstV6 = ip;
+              // Wait briefly (600ms) for an IPv4 result before settling with IPv6
+              v6GraceTimer = setTimeout(() => finish(firstV6), 600);
+            }
+          }
+          remaining -= 1;
+          if (remaining <= 0) {
+            finish(firstV6);
+          }
+        });
+      }
+    });
+
+    if (resolved && isRealPublicIp(resolved)) {
+      setCachedPublicIp(resolved);
+      return resolved;
     }
     return 'unknown';
   })().finally(() => {
@@ -427,14 +496,17 @@ function recordStaticMirrorSession(
     lastSeenAtMs: now,
     statsSummary: mergedStats,
   };
-  const resolvedIp =
-    ip !== 'unknown' && ip !== 'local-client'
-      ? ip
-      : prevHist?.lastIp && prevHist.lastIp !== 'unknown'
-        ? prevHist.lastIp
+  const resolvedIp = isRealPublicIp(ip)
+    ? ip
+    : isRealPublicIp(prevHist?.lastIp)
+      ? prevHist.lastIp
+      : ip && ip !== 'unknown' && ip !== 'local-client'
+        ? ip
         : 'unknown';
-  const ips = new Set(prevHist?.ipHistory || []);
-  if (resolvedIp !== 'unknown') {
+  const ips = new Set(
+    (prevHist?.ipHistory || []).filter((x) => isRealPublicIp(x))
+  );
+  if (isRealPublicIp(resolvedIp)) {
     ips.delete(resolvedIp);
     ips.add(resolvedIp);
   }
@@ -473,7 +545,10 @@ export async function sendSessionHeartbeat(params: {
   statsSummary?: SessionStatsSummary;
 }): Promise<SessionHeartbeatResponse | null> {
   if (!isRealPublicIp(cachedPublicIp)) {
-    void resolvePublicClientIp();
+    await Promise.race([
+      resolvePublicClientIp(),
+      new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 1600)),
+    ]);
   }
 
   try {
@@ -489,7 +564,9 @@ export async function sendSessionHeartbeat(params: {
     if (res.ok && ct.includes('application/json')) {
       const serverResp = (await res.json()) as SessionHeartbeatResponse;
       if (isRealPublicIp(serverResp.ip)) {
-        cachedPublicIp = serverResp.ip;
+        setCachedPublicIp(serverResp.ip);
+      } else if (isRealPublicIp(cachedPublicIp)) {
+        serverResp.ip = cachedPublicIp;
       }
       recordStaticMirrorSession(params, serverResp.ip, serverResp.serverTimeMs || Date.now());
       return serverResp;

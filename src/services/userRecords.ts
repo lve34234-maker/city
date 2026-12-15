@@ -22,7 +22,7 @@ import {
   PlayerRankingEntry,
   SoundChannelSettings,
 } from '../types/city';
-import { GlobalAnnouncementItem, NoticeSeverity } from './adminApi';
+import { GlobalAnnouncementItem, isRealPublicIp, NoticeSeverity } from './adminApi';
 import {
   EMPTY_CAREER_STATS,
   calculateRankScore,
@@ -300,14 +300,7 @@ export async function updateUserSettings(uid: string, settings: GameSettings): P
 }
 
 function isValidIpString(ip: string | undefined | null): ip is string {
-  if (!ip || typeof ip !== 'string') return false;
-  const trimmed = ip.trim();
-  return (
-    Boolean(trimmed) &&
-    trimmed !== 'unknown' &&
-    trimmed !== 'local-client' &&
-    trimmed.length <= 64
-  );
+  return isRealPublicIp(ip);
 }
 
 export async function recordUserLoginMetadata(
@@ -345,6 +338,8 @@ export async function recordUserLoginMetadata(
     if (safeIp) {
       payload.lastIp = safeIp;
       payload.ipHistory = nextIpHistory;
+    } else if (isValidIpString(existingData.lastIp)) {
+      payload.lastIp = existingData.lastIp.trim().slice(0, 64);
     }
     if (opts.email && opts.email.trim()) {
       payload.email = opts.email.trim().slice(0, 120);
@@ -369,17 +364,31 @@ export async function heartbeatUserPresenceInFirestore(
     email?: string | null;
     city?: string;
     playMode?: string;
+    includeHistory?: boolean;
   }
 ): Promise<void> {
   if (!db) return;
   const path = `users/${uid}`;
+  const ref = doc(db, 'users', uid);
   try {
     const payload: Record<string, unknown> = {
       lastSeenAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
     if (isValidIpString(opts.ip)) {
-      payload.lastIp = opts.ip.trim().slice(0, 64);
+      const safeIp = opts.ip.trim().slice(0, 64);
+      payload.lastIp = safeIp;
+      if (opts.includeHistory) {
+        const snap = await getDoc(ref);
+        const existingData = snap.exists() ? snap.data() : {};
+        const prevIps = Array.isArray(existingData.ipHistory)
+          ? existingData.ipHistory.filter((x): x is string => isValidIpString(x))
+          : [];
+        const ipSet = new Set<string>(prevIps);
+        ipSet.delete(safeIp);
+        ipSet.add(safeIp);
+        payload.ipHistory = Array.from(ipSet).slice(-15);
+      }
     }
     if (opts.email && opts.email.trim()) {
       payload.email = opts.email.trim().slice(0, 120);
@@ -390,7 +399,7 @@ export async function heartbeatUserPresenceInFirestore(
     if (opts.playMode && opts.playMode.trim()) {
       payload.lastPlayMode = opts.playMode.trim().slice(0, 32);
     }
-    await updateDoc(doc(db, 'users', uid), payload);
+    await updateDoc(ref, payload);
   } catch (err) {
     console.warn('Skipped presence heartbeat sync:', path, err);
   }
@@ -435,10 +444,12 @@ export async function loadAllUsersForAdmin(): Promise<FirestoreAdminUserSummary[
         | { toMillis?: () => number }
         | undefined;
       const createdTs = d.createdAt as { toMillis?: () => number } | undefined;
-      const lastIp = isValidIpString(d.lastIp) ? d.lastIp.trim() : 'unknown';
       const rawHistory = Array.isArray(d.ipHistory)
         ? d.ipHistory.filter((x): x is string => isValidIpString(x))
         : [];
+      const lastIp = isValidIpString(d.lastIp)
+        ? d.lastIp.trim()
+        : rawHistory[rawHistory.length - 1] || 'unknown';
       if (lastIp !== 'unknown' && !rawHistory.includes(lastIp)) {
         rawHistory.push(lastIp);
       }

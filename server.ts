@@ -26,7 +26,7 @@ const ENV_ADMIN_SIGNING_SECRET =
     : null;
 
 const STORE_FILE_PATH = path.join(os.tmpdir(), 'kcity_destruction_admin_state_v1.json');
-const LIVE_SESSION_TTL_MS = 45_000;
+const LIVE_SESSION_TTL_MS = 90_000;
 const ADMIN_TOKEN_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
 type BanType = 'ip' | 'account' | 'temp';
@@ -204,39 +204,66 @@ function scheduleSaveState(state: PersistedAdminState) {
   }, 400);
 }
 
-function normalizeIp(raw: string | undefined | null): string {
+function normalizeSingleIpToken(raw: string | undefined | null): string {
   if (!raw || typeof raw !== 'string') return 'unknown';
-  let candidate = raw.split(',')[0]?.trim() || '';
+  let candidate = raw.trim();
+  if (!candidate || candidate.toLowerCase() === 'unknown') return 'unknown';
   if (candidate.startsWith('"') && candidate.endsWith('"')) {
     candidate = candidate.slice(1, -1).trim();
   }
   if (candidate.startsWith('[') && candidate.includes(']')) {
     candidate = candidate.slice(1, candidate.indexOf(']'));
+  } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(candidate)) {
+    candidate = candidate.slice(0, candidate.lastIndexOf(':'));
   }
-  if (candidate.startsWith('::ffff:')) {
+  if (candidate.toLowerCase().startsWith('::ffff:')) {
     candidate = candidate.slice(7);
   }
   if (candidate === '::1') {
     candidate = '127.0.0.1';
   }
-  return candidate.slice(0, 64) || 'unknown';
+  candidate = candidate.slice(0, 64);
+  if (!candidate || !/^[0-9a-fA-F:.]{3,64}$/.test(candidate)) {
+    return 'unknown';
+  }
+  return candidate;
 }
 
 function isLoopbackOrPrivateIp(ip: string): boolean {
+  if (!ip) return true;
+  const lower = ip.trim().toLowerCase();
   return (
-    !ip ||
-    ip === 'unknown' ||
-    ip === '127.0.0.1' ||
-    ip === 'localhost' ||
-    ip.startsWith('10.') ||
-    ip.startsWith('192.168.') ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ||
-    ip.startsWith('fc') ||
-    ip.startsWith('fd')
+    !lower ||
+    lower === 'unknown' ||
+    lower === 'local-client' ||
+    lower === 'localhost' ||
+    lower === '0.0.0.0' ||
+    lower === '::' ||
+    lower === '::1' ||
+    lower.startsWith('127.') ||
+    lower.startsWith('10.') ||
+    lower.startsWith('192.168.') ||
+    lower.startsWith('169.254.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(lower) ||
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(lower) ||
+    lower.startsWith('fe80:') ||
+    lower.startsWith('fc') ||
+    lower.startsWith('fd')
   );
 }
 
-function extractClientIp(req: Request): string {
+function collectHeaderIpCandidates(req: Request): string[] {
+  const candidates: string[] = [];
+  const pushRaw = (raw: string | undefined | null) => {
+    if (!raw || typeof raw !== 'string') return;
+    for (const part of raw.split(',')) {
+      const normalized = normalizeSingleIpToken(part);
+      if (normalized !== 'unknown') {
+        candidates.push(normalized);
+      }
+    }
+  };
+
   const headerKeys = [
     'cf-connecting-ip',
     'true-client-ip',
@@ -245,25 +272,39 @@ function extractClientIp(req: Request): string {
     'x-forwarded-for',
     'x-real-ip',
   ] as const;
+
   for (const key of headerKeys) {
     const val = req.headers[key];
-    if (typeof val === 'string' && val.trim()) {
-      const normalized = normalizeIp(val);
-      if (normalized !== 'unknown') return normalized;
-    } else if (Array.isArray(val) && val[0]) {
-      const normalized = normalizeIp(val[0]);
-      if (normalized !== 'unknown') return normalized;
+    if (typeof val === 'string') {
+      pushRaw(val);
+    } else if (Array.isArray(val)) {
+      for (const item of val) pushRaw(item);
     }
   }
+
   const forwarded = req.headers.forwarded;
-  if (typeof forwarded === 'string') {
-    const m = forwarded.match(/for=([^;,\s]+)/i);
-    if (m?.[1]) {
-      const normalized = normalizeIp(m[1]);
-      if (normalized !== 'unknown') return normalized;
+  const forwardedList = Array.isArray(forwarded) ? forwarded : forwarded ? [forwarded] : [];
+  for (const fwd of forwardedList) {
+    const matches = fwd.matchAll(/for=([^;,\s]+)/gi);
+    for (const m of matches) {
+      pushRaw(m[1]);
     }
   }
-  return normalizeIp(req.ip || req.socket.remoteAddress || '127.0.0.1');
+
+  if (Array.isArray(req.ips)) {
+    for (const item of req.ips) pushRaw(item);
+  }
+  pushRaw(req.ip);
+  pushRaw(req.socket.remoteAddress);
+
+  return candidates;
+}
+
+function extractClientIp(req: Request): string {
+  const candidates = collectHeaderIpCandidates(req);
+  const publicIp = candidates.find((c) => !isLoopbackOrPrivateIp(c));
+  if (publicIp) return publicIp;
+  return candidates[0] || '127.0.0.1';
 }
 
 function safeCompareString(a: string, b: string): boolean {
@@ -461,18 +502,15 @@ async function startServer() {
     const now = Date.now();
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const serverIp = extractClientIp(req);
+    const rawReported =
+      typeof body.reportedPublicIp === 'string' ? normalizeSingleIpToken(body.reportedPublicIp) : 'unknown';
     const reportedIp =
-      typeof body.reportedPublicIp === 'string' &&
-      /^[0-9a-fA-F:.]{3,64}$/.test(body.reportedPublicIp.trim()) &&
-      !isLoopbackOrPrivateIp(body.reportedPublicIp.trim())
-        ? body.reportedPublicIp.trim()
-        : null;
-    const ip = isLoopbackOrPrivateIp(serverIp) && reportedIp ? reportedIp : serverIp;
-
+      rawReported !== 'unknown' && !isLoopbackOrPrivateIp(rawReported) ? rawReported : null;
     const rawSessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+    const tempIpForSid = isLoopbackOrPrivateIp(serverIp) && reportedIp ? reportedIp : serverIp;
     const sessionId = /^[a-zA-Z0-9_-]{4,80}$/.test(rawSessionId)
       ? rawSessionId
-      : `sess_${crypto.createHash('sha1').update(`${ip}_${req.headers['user-agent'] || ''}`).digest('hex').slice(0, 16)}`;
+      : `sess_${crypto.createHash('sha1').update(`${tempIpForSid}_${req.headers['user-agent'] || ''}`).digest('hex').slice(0, 16)}`;
 
     const rawDeviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
     const deviceId = /^[a-zA-Z0-9_-]{4,80}$/.test(rawDeviceId) ? rawDeviceId : sessionId;
@@ -521,6 +559,16 @@ async function startServer() {
     sessionAccounts.set(sessionId, accountKey);
 
     const prevHist = persisted.userHistory[accountKey];
+    const prevPublicIp =
+      prevHist?.lastIp && !isLoopbackOrPrivateIp(prevHist.lastIp)
+        ? prevHist.lastIp
+        : (prevHist?.ipHistory || []).find((x) => !isLoopbackOrPrivateIp(x)) || null;
+    const ip =
+      reportedIp && isLoopbackOrPrivateIp(serverIp)
+        ? reportedIp
+        : !isLoopbackOrPrivateIp(serverIp)
+          ? serverIp
+          : prevPublicIp || prevSession?.ip || serverIp;
     const mergedStats: SessionStatsSummary | undefined =
       incomingStats || prevHist?.statsSummary
         ? {
@@ -572,15 +620,16 @@ async function startServer() {
       liveSessions.delete(sessionId);
     }
 
-    const resolvedLastIp =
-      ip !== 'unknown'
-        ? ip
-        : prevHist?.lastIp && prevHist.lastIp !== 'unknown'
-          ? prevHist.lastIp
-          : 'unknown';
-    const ipSet = new Set<string>(prevHist?.ipHistory || []);
-    if (resolvedLastIp !== 'unknown') {
+    const resolvedLastIp = !isLoopbackOrPrivateIp(ip)
+      ? ip
+      : prevPublicIp || (ip !== 'unknown' ? ip : prevHist?.lastIp || 'unknown');
+    const ipSet = new Set<string>(
+      (prevHist?.ipHistory || []).filter((x) => x && x !== 'unknown' && !isLoopbackOrPrivateIp(x))
+    );
+    if (resolvedLastIp !== 'unknown' && !isLoopbackOrPrivateIp(resolvedLastIp)) {
       ipSet.delete(resolvedLastIp);
+      ipSet.add(resolvedLastIp);
+    } else if (ipSet.size === 0 && resolvedLastIp !== 'unknown') {
       ipSet.add(resolvedLastIp);
     }
     const nextIpHistory = Array.from(ipSet).slice(-15);

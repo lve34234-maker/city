@@ -45,8 +45,11 @@ import {
   deleteAdminAnnouncement,
   deleteAdminBanRecord,
   fetchAdminOverview,
+  getCachedPublicIp,
+  isRealPublicIp,
   kickLiveSession,
   moderatePublicRecordVisibility,
+  resolvePublicClientIp,
   revokeAdminBan,
   sendDirectSessionNotice,
   updateAdminAnnouncement,
@@ -170,6 +173,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [historyFilter, setHistoryFilter] = useState<'all' | 'online' | 'auth' | 'guest' | 'banned'>('all');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [resolvedSelfIp, setResolvedSelfIp] = useState<string | null>(() => getCachedPublicIp());
+
+  useEffect(() => {
+    if (isRealPublicIp(currentIp)) {
+      setResolvedSelfIp(currentIp);
+      return;
+    }
+    void resolvePublicClientIp().then((ip) => {
+      if (isRealPublicIp(ip)) {
+        setResolvedSelfIp(ip);
+      }
+    });
+  }, [currentIp]);
+
+  const displaySelfIp = isRealPublicIp(currentIp) ? currentIp : resolvedSelfIp || currentIp;
 
   // Stable refs so callback prop identity changes NEVER cause infinite re-fetch loops
   const onHiddenRecordsUpdatedRef = useRef(onHiddenRecordsUpdated);
@@ -623,7 +641,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const mergedUserHistory = useMemo(() => {
     const byKey = new Map<string, UserHistoryEntry>();
     for (const u of overview?.userHistory || []) {
-      byKey.set(u.accountKey, { ...u, ipHistory: [...(u.ipHistory || [])] });
+      const cleanPublic = (u.ipHistory || []).filter((x) => isRealPublicIp(x));
+      const bestExistingIp = isRealPublicIp(u.lastIp)
+        ? u.lastIp
+        : cleanPublic[cleanPublic.length - 1] || u.lastIp;
+      byKey.set(u.accountKey, {
+        ...u,
+        lastIp: bestExistingIp,
+        ipHistory: cleanPublic.length > 0 ? cleanPublic : [...(u.ipHistory || [])],
+      });
     }
 
     const resolveBanFor = (uid: string | null, ip: string, ipList: string[] = []) => {
@@ -646,15 +672,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const existing = byKey.get(key);
       const isOnlineFirestore = fu.lastSeenAtMs > 0 && nowMs - fu.lastSeenAtMs <= 90_000;
       if (existing) {
-        const mergedIpSet = new Set<string>(existing.ipHistory || []);
-        for (const hIp of fu.ipHistory || []) {
-          if (hIp && hIp !== 'unknown') mergedIpSet.add(hIp);
+        const mergedIpSet = new Set<string>();
+        for (const hIp of existing.ipHistory || []) {
+          if (isRealPublicIp(hIp)) mergedIpSet.add(hIp);
         }
-        if (fu.lastIp !== 'unknown') mergedIpSet.add(fu.lastIp);
-        const bestIp =
-          existing.lastIp && existing.lastIp !== 'unknown' && existing.lastIp !== 'local-client'
-            ? existing.lastIp
-            : fu.lastIp;
+        for (const hIp of fu.ipHistory || []) {
+          if (isRealPublicIp(hIp)) mergedIpSet.add(hIp);
+        }
+        if (isRealPublicIp(fu.lastIp)) mergedIpSet.add(fu.lastIp);
+        if (isRealPublicIp(existing.lastIp)) mergedIpSet.add(existing.lastIp);
+
+        const bestIp = isRealPublicIp(existing.lastIp)
+          ? existing.lastIp
+          : isRealPublicIp(fu.lastIp)
+            ? fu.lastIp
+            : existing.lastIp && existing.lastIp !== 'unknown' && existing.lastIp !== 'local-client'
+              ? existing.lastIp
+              : fu.lastIp;
         const mergedIps = Array.from(mergedIpSet).slice(-15);
         const bestSeen = Math.max(existing.lastSeenAtMs || 0, fu.lastSeenAtMs || 0);
         const bestBan = existing.activeBan || resolveBanFor(fu.uid, bestIp, mergedIps);
@@ -743,7 +777,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [overview?.userHistory, overview?.bans, firestoreUsers, publicRecords, nowMs]);
 
   const mergedLiveSessions = useMemo(() => {
-    const list: LiveSessionEntry[] = [...(overview?.liveSessions || [])];
+    const fsByUid = new Map(firestoreUsers.map((fu) => [fu.uid, fu]));
+    const list: LiveSessionEntry[] = (overview?.liveSessions || []).map((sess) => {
+      if (isRealPublicIp(sess.ip)) return sess;
+      const fsMatch = sess.uid ? fsByUid.get(sess.uid) : undefined;
+      if (fsMatch && isRealPublicIp(fsMatch.lastIp)) {
+        return { ...sess, ip: fsMatch.lastIp };
+      }
+      if (sess.uid && adminUid && sess.uid === adminUid && isRealPublicIp(resolvedSelfIp)) {
+        return { ...sess, ip: resolvedSelfIp };
+      }
+      return sess;
+    });
     const seenUids = new Set(list.map((s) => s.uid).filter(Boolean));
     for (const fu of firestoreUsers) {
       if (!fu.lastSeenAtMs || nowMs - fu.lastSeenAtMs > 90_000) continue;
@@ -764,7 +809,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
     }
     return list.sort((a, b) => b.lastSeenAtMs - a.lastSeenAtMs);
-  }, [overview?.liveSessions, firestoreUsers, nowMs]);
+  }, [overview?.liveSessions, firestoreUsers, nowMs, adminUid, resolvedSelfIp]);
 
   const q = searchTerm.trim().toLowerCase();
 
@@ -849,7 +894,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 관리자 통합 통제 센터
               </h1>
               <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-[10px] font-bold text-emerald-300">
-                LIVE · {currentIp}
+                LIVE · {displaySelfIp}
               </span>
               <span
                 className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
@@ -1134,16 +1179,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </div>
 
                             <div className="text-right shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => handleCopyText(sess.ip)}
-                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#152038] hover:bg-[#1e2d4d] border border-emerald-500/35 text-xs font-bold text-emerald-300 font-mono-tabular cursor-pointer"
-                                title="IP 복사"
-                              >
-                                <Globe className="w-3.5 h-3.5" />
-                                <span>{sess.ip}</span>
-                                <Copy className="w-3 h-3 opacity-70" />
-                              </button>
+                              {isRealPublicIp(sess.ip) ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyText(sess.ip)}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#152038] hover:bg-[#1e2d4d] border border-emerald-500/35 text-xs font-bold text-emerald-300 font-mono-tabular cursor-pointer"
+                                  title="IP 복사"
+                                >
+                                  <Globe className="w-3.5 h-3.5" />
+                                  <span>{sess.ip}</span>
+                                  <Copy className="w-3 h-3 opacity-70" />
+                                </button>
+                              ) : (
+                                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/12 border border-amber-400/35 text-[11px] font-bold text-amber-300 font-mono-tabular">
+                                  <Globe className="w-3.5 h-3.5" />
+                                  <span>
+                                    {sess.ip && sess.ip !== 'unknown'
+                                      ? `${sess.ip} (공인 IP 확인 중)`
+                                      : '공인 IP 확인 중...'}
+                                  </span>
+                                </span>
+                              )}
                               <div className="text-[10px] text-slate-400 mt-1 font-mono-tabular">
                                 응답 {secAgo}초 전 · 접속 {formatPlayTime(Math.max(0, Math.floor((nowMs - sess.firstSeenAtMs) / 1000)))}
                               </div>
@@ -1327,14 +1383,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   )}
                                 </td>
                                 <td className="px-4 py-2.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCopyText(u.lastIp)}
-                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono-tabular font-bold cursor-pointer"
-                                  >
-                                    <span>{u.lastIp}</span>
-                                    <Copy className="w-3 h-3 opacity-70" />
-                                  </button>
+                                  {isRealPublicIp(u.lastIp) ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyText(u.lastIp)}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono-tabular font-bold cursor-pointer"
+                                    >
+                                      <span>{u.lastIp}</span>
+                                      <Copy className="w-3 h-3 opacity-70" />
+                                    </button>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 border border-white/10 text-slate-400 text-[11px] font-semibold">
+                                      {u.lastIp && u.lastIp !== 'unknown'
+                                        ? `${u.lastIp} (프록시/로컬)`
+                                        : !canDeleteFirestorePublicRecords && u.isAuthenticated
+                                          ? 'Google 관리자 로그인 필요'
+                                          : '미수집 (재접속 대기)'}
+                                    </span>
+                                  )}
                                 </td>
                                 <td className="px-4 py-2.5 text-[11px] text-slate-300">
                                   <div>{formatDateTime(u.lastSeenAtMs)}</div>
@@ -1467,14 +1533,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               </td>
 
                               <td className="px-4 py-3 align-top">
-                                <button
-                                  type="button"
-                                  onClick={() => handleCopyText(user.lastIp)}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono-tabular font-bold cursor-pointer"
-                                >
-                                  <span>{user.lastIp}</span>
-                                  <Copy className="w-3 h-3 opacity-70" />
-                                </button>
+                                {isRealPublicIp(user.lastIp) ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCopyText(user.lastIp)}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono-tabular font-bold cursor-pointer"
+                                  >
+                                    <span>{user.lastIp}</span>
+                                    <Copy className="w-3 h-3 opacity-70" />
+                                  </button>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 border border-white/10 text-slate-400 text-[11px] font-semibold">
+                                    {user.lastIp && user.lastIp !== 'unknown'
+                                      ? `${user.lastIp} (프록시/로컬)`
+                                      : !canDeleteFirestorePublicRecords && user.isAuthenticated
+                                        ? 'Google 관리자 로그인 필요'
+                                        : '미수집 (재접속 대기)'}
+                                  </span>
+                                )}
                                 {user.ipHistory.length > 1 && (
                                   <div className="flex flex-wrap gap-1 mt-1.5">
                                     {user.ipHistory.map((ipItem) => (
