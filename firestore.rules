@@ -53,6 +53,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'uid',
           'nickname',
+          'email',
           'theme',
           'graphicsQuality',
           'reflectionIntensity',
@@ -60,14 +61,19 @@ service cloud.firestore {
           'soundMuted',
           'soundChannels',
           'lastIp',
+          'ipHistory',
           'loginCount',
           'lastLoginAt',
+          'lastSeenAt',
+          'lastCity',
+          'lastPlayMode',
           'createdAt',
           'updatedAt'
         ])
         && isValidId(data.uid)
         && data.uid == request.auth.uid
         && data.nickname is string && data.nickname.size() >= 1 && data.nickname.size() <= 32
+        && (!('email' in data) || (data.email is string && data.email.size() <= 120))
         && (!('theme' in data) || (data.theme is string && data.theme in ['dark', 'light']))
         && (!('graphicsQuality' in data) || (data.graphicsQuality is string && data.graphicsQuality in ['low', 'medium', 'high']))
         && (!('reflectionIntensity' in data) || (data.reflectionIntensity is number && data.reflectionIntensity >= 0 && data.reflectionIntensity <= 2))
@@ -75,8 +81,16 @@ service cloud.firestore {
         && (!('soundMuted' in data) || data.soundMuted is bool)
         && (!('soundChannels' in data) || isValidSoundChannels(data.soundChannels))
         && (!('lastIp' in data) || (data.lastIp is string && data.lastIp.size() <= 64))
+        && (!('ipHistory' in data) || (
+          data.ipHistory is list
+          && data.ipHistory.size() <= 15
+          && (data.ipHistory.size() == 0 || (data.ipHistory[0] is string && data.ipHistory[0].size() <= 64))
+        ))
         && (!('loginCount' in data) || (data.loginCount is int && data.loginCount >= 0 && data.loginCount <= 1000000))
         && (!('lastLoginAt' in data) || data.lastLoginAt is timestamp)
+        && (!('lastSeenAt' in data) || data.lastSeenAt is timestamp)
+        && (!('lastCity' in data) || (data.lastCity is string && data.lastCity.size() <= 80))
+        && (!('lastPlayMode' in data) || (data.lastPlayMode is string && data.lastPlayMode.size() <= 32))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -207,6 +221,48 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidPlayerRanking(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'playerName',
+          'totalShotsFired',
+          'totalFpsHits',
+          'totalCompletedCities',
+          'totalDestroyedBuildings',
+          'maxDestructionPercent',
+          'totalPlayTimeSec',
+          'rankScore',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'playerName',
+          'totalShotsFired',
+          'totalFpsHits',
+          'totalCompletedCities',
+          'totalDestroyedBuildings',
+          'maxDestructionPercent',
+          'totalPlayTimeSec',
+          'rankScore',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && (data.uid == request.auth.uid || isAdmin())
+        && data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 32
+        && data.totalShotsFired is int && data.totalShotsFired >= 0 && data.totalShotsFired <= 100000000
+        && data.totalFpsHits is int && data.totalFpsHits >= 0 && data.totalFpsHits <= 100000000
+        && data.totalCompletedCities is int && data.totalCompletedCities >= 0 && data.totalCompletedCities <= 1000000
+        && data.totalDestroyedBuildings is int && data.totalDestroyedBuildings >= 0 && data.totalDestroyedBuildings <= 100000000
+        && data.maxDestructionPercent is number && data.maxDestructionPercent >= 0 && data.maxDestructionPercent <= 100
+        && data.totalPlayTimeSec is int && data.totalPlayTimeSec >= 0 && data.totalPlayTimeSec <= 100000000
+        && data.rankScore is int && data.rankScore >= 0 && data.rankScore <= 2000000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /admins/{adminId} {
       allow get: if isValidId(adminId) && isVerifiedUser() && request.auth.uid == adminId;
       allow list: if false;
@@ -236,6 +292,7 @@ service cloud.firestore {
           isAdmin() ||
           incoming().diff(existing()).affectedKeys().hasOnly([
             'nickname',
+            'email',
             'theme',
             'graphicsQuality',
             'reflectionIntensity',
@@ -243,8 +300,12 @@ service cloud.firestore {
             'soundMuted',
             'soundChannels',
             'lastIp',
+            'ipHistory',
             'loginCount',
             'lastLoginAt',
+            'lastSeenAt',
+            'lastCity',
+            'lastPlayMode',
             'updatedAt'
           ])
         );
@@ -367,6 +428,45 @@ service cloud.firestore {
           'updatedAt'
         ]);
       allow delete: if isValidId(announcementId) && isAdmin();
+    }
+
+    match /playerRankings/{userId} {
+      allow get: if isValidId(userId)
+        && (resource == null || resource.data.updatedAt >= timestamp.date(2020, 1, 1));
+      allow list: if request.query.limit != null
+        && request.query.limit <= 50
+        && resource.data.updatedAt >= timestamp.date(2020, 1, 1);
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidPlayerRanking(incoming(), userId)
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && (isOwner(userId) || isAdmin())
+        && isValidPlayerRanking(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'playerName',
+            'totalShotsFired',
+            'totalFpsHits',
+            'totalCompletedCities',
+            'totalDestroyedBuildings',
+            'maxDestructionPercent',
+            'totalPlayTimeSec',
+            'rankScore',
+            'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(userId)
+        && isVerifiedUser()
+        && (isOwner(userId) || isAdmin());
     }
   }
 }

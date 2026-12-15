@@ -294,3 +294,22 @@ export interface DestroyedCityEntry {
   shotsFired: number;
   updatedAtMs: number;
 }
+
+export interface PlayerCareerStats {
+  totalShotsFired: number;
+  totalFpsHits: number;
+  totalCompletedCities: number;
+  totalDestroyedBuildings: number;
+  maxDestructionPercent: number;
+  totalPlayTimeSec: number;
+}
+
+export interface PlayerRankingEntry extends PlayerCareerStats {
+  uid: string;
+  playerName: string;
+  rankScore: number;
+  updatedAtMs: number;
+  isMine?: boolean;
+  isFallback?: boolean;
+}
+

@@ -15,9 +15,23 @@ import {
   where,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { DestroyedCityEntry, GameSettings, SoundChannelSettings } from '../types/city';
+import {
+  DestroyedCityEntry,
+  GameSettings,
+  PlayerCareerStats,
+  PlayerRankingEntry,
+  SoundChannelSettings,
+} from '../types/city';
+import { GlobalAnnouncementItem, NoticeSeverity } from './adminApi';
+import {
+  EMPTY_CAREER_STATS,
+  calculateRankScore,
+  mergeCareerStats,
+  sanitizeCareerStats,
+} from '../utils/ranking';
 
 const GUEST_RECORDS_KEY = 'k_city_guest_destroyed_v1';
+const GUEST_CAREER_STATS_KEY = 'k_city_guest_career_stats_v1';
 const SETTINGS_STORAGE_KEY = 'k_city_settings_v1';
 
 export const DEFAULT_SOUND_CHANNELS: SoundChannelSettings = {
@@ -285,19 +299,100 @@ export async function updateUserSettings(uid: string, settings: GameSettings): P
   }
 }
 
-export async function recordUserLoginMetadata(uid: string, ip: string): Promise<void> {
+function isValidIpString(ip: string | undefined | null): ip is string {
+  if (!ip || typeof ip !== 'string') return false;
+  const trimmed = ip.trim();
+  return (
+    Boolean(trimmed) &&
+    trimmed !== 'unknown' &&
+    trimmed !== 'local-client' &&
+    trimmed.length <= 64
+  );
+}
+
+export async function recordUserLoginMetadata(
+  uid: string,
+  opts: {
+    ip?: string;
+    email?: string | null;
+    city?: string;
+    playMode?: string;
+  }
+): Promise<void> {
   if (!db) return;
-  const safeIp = (ip || 'unknown').trim().slice(0, 64);
   const path = `users/${uid}`;
+  const ref = doc(db, 'users', uid);
   try {
-    await updateDoc(doc(db, 'users', uid), {
-      lastIp: safeIp,
+    const snap = await getDoc(ref);
+    const existingData = snap.exists() ? snap.data() : {};
+    const prevIps = Array.isArray(existingData.ipHistory)
+      ? existingData.ipHistory.filter((x): x is string => isValidIpString(x))
+      : [];
+    const safeIp = isValidIpString(opts.ip) ? opts.ip.trim().slice(0, 64) : null;
+    const ipSet = new Set<string>(prevIps);
+    if (safeIp) {
+      ipSet.delete(safeIp);
+      ipSet.add(safeIp);
+    }
+    const nextIpHistory = Array.from(ipSet).slice(-15);
+
+    const payload: Record<string, unknown> = {
       loginCount: increment(1),
       lastLoginAt: serverTimestamp(),
+      lastSeenAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (safeIp) {
+      payload.lastIp = safeIp;
+      payload.ipHistory = nextIpHistory;
+    }
+    if (opts.email && opts.email.trim()) {
+      payload.email = opts.email.trim().slice(0, 120);
+    }
+    if (opts.city && opts.city.trim()) {
+      payload.lastCity = opts.city.trim().slice(0, 80);
+    }
+    if (opts.playMode && opts.playMode.trim()) {
+      payload.lastPlayMode = opts.playMode.trim().slice(0, 32);
+    }
+
+    await updateDoc(ref, payload);
   } catch (err) {
     console.warn('Skipped login metadata sync:', path, err);
+  }
+}
+
+export async function heartbeatUserPresenceInFirestore(
+  uid: string,
+  opts: {
+    ip?: string;
+    email?: string | null;
+    city?: string;
+    playMode?: string;
+  }
+): Promise<void> {
+  if (!db) return;
+  const path = `users/${uid}`;
+  try {
+    const payload: Record<string, unknown> = {
+      lastSeenAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (isValidIpString(opts.ip)) {
+      payload.lastIp = opts.ip.trim().slice(0, 64);
+    }
+    if (opts.email && opts.email.trim()) {
+      payload.email = opts.email.trim().slice(0, 120);
+    }
+    if (opts.city && opts.city.trim()) {
+      payload.lastCity = opts.city.trim().slice(0, 80);
+    }
+    if (opts.playMode && opts.playMode.trim()) {
+      payload.lastPlayMode = opts.playMode.trim().slice(0, 32);
+    }
+    await updateDoc(doc(db, 'users', uid), payload);
+  } catch (err) {
+    console.warn('Skipped presence heartbeat sync:', path, err);
   }
 }
 
@@ -315,10 +410,15 @@ export async function deletePublicDestructionRecord(recordId: string): Promise<v
 export interface FirestoreAdminUserSummary {
   uid: string;
   nickname: string;
+  email: string | null;
   lastIp: string;
+  ipHistory: string[];
   loginCount: number;
   lastLoginAtMs: number;
+  lastSeenAtMs: number;
   createdAtMs: number;
+  lastCity: string;
+  lastPlayMode: string;
 }
 
 export async function loadAllUsersForAdmin(): Promise<FirestoreAdminUserSummary[]> {
@@ -330,15 +430,31 @@ export async function loadAllUsersForAdmin(): Promise<FirestoreAdminUserSummary[
     const list: FirestoreAdminUserSummary[] = [];
     snap.forEach((docSnap) => {
       const d = docSnap.data();
-      const lastTs = (d.lastLoginAt || d.updatedAt) as { toMillis?: () => number } | undefined;
+      const loginTs = d.lastLoginAt as { toMillis?: () => number } | undefined;
+      const seenTs = (d.lastSeenAt || d.updatedAt || d.lastLoginAt) as
+        | { toMillis?: () => number }
+        | undefined;
       const createdTs = d.createdAt as { toMillis?: () => number } | undefined;
+      const lastIp = isValidIpString(d.lastIp) ? d.lastIp.trim() : 'unknown';
+      const rawHistory = Array.isArray(d.ipHistory)
+        ? d.ipHistory.filter((x): x is string => isValidIpString(x))
+        : [];
+      if (lastIp !== 'unknown' && !rawHistory.includes(lastIp)) {
+        rawHistory.push(lastIp);
+      }
       list.push({
         uid: String(d.uid || docSnap.id),
         nickname: typeof d.nickname === 'string' && d.nickname ? d.nickname : '지휘관',
-        lastIp: typeof d.lastIp === 'string' && d.lastIp ? d.lastIp : 'unknown',
+        email: typeof d.email === 'string' && d.email ? d.email : null,
+        lastIp,
+        ipHistory: rawHistory,
         loginCount: typeof d.loginCount === 'number' ? d.loginCount : 1,
-        lastLoginAtMs: typeof lastTs?.toMillis === 'function' ? lastTs.toMillis() : 0,
+        lastLoginAtMs: typeof loginTs?.toMillis === 'function' ? loginTs.toMillis() : 0,
+        lastSeenAtMs: typeof seenTs?.toMillis === 'function' ? seenTs.toMillis() : 0,
         createdAtMs: typeof createdTs?.toMillis === 'function' ? createdTs.toMillis() : 0,
+        lastCity: typeof d.lastCity === 'string' && d.lastCity ? d.lastCity : '-',
+        lastPlayMode:
+          typeof d.lastPlayMode === 'string' && d.lastPlayMode ? d.lastPlayMode : 'destruction',
       });
     });
     return list;
@@ -584,3 +700,268 @@ export async function syncUserRecordsToPublic(
     }
   }
 }
+
+export function loadGuestCareerStats(): PlayerCareerStats {
+  try {
+    const raw = localStorage.getItem(GUEST_CAREER_STATS_KEY);
+    if (!raw) return { ...EMPTY_CAREER_STATS };
+    return sanitizeCareerStats(JSON.parse(raw) as Partial<PlayerCareerStats>);
+  } catch {
+    return { ...EMPTY_CAREER_STATS };
+  }
+}
+
+export function saveGuestCareerStats(stats: PlayerCareerStats): PlayerCareerStats {
+  const safe = sanitizeCareerStats(stats);
+  try {
+    localStorage.setItem(GUEST_CAREER_STATS_KEY, JSON.stringify(safe));
+  } catch {
+    // ignore storage errors
+  }
+  return safe;
+}
+
+export async function loadUserRankingStats(uid: string): Promise<PlayerCareerStats | null> {
+  if (!db) return null;
+  const path = `playerRankings/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'playerRankings', uid));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return sanitizeCareerStats({
+      totalShotsFired: Number(d.totalShotsFired || 0),
+      totalFpsHits: Number(d.totalFpsHits || 0),
+      totalCompletedCities: Number(d.totalCompletedCities || 0),
+      totalDestroyedBuildings: Number(d.totalDestroyedBuildings || 0),
+      maxDestructionPercent: Number(d.maxDestructionPercent || 0),
+      totalPlayTimeSec: Number(d.totalPlayTimeSec || 0),
+    });
+  } catch (err) {
+    console.warn('Skipped loading user ranking stats:', path, err);
+    return null;
+  }
+}
+
+export async function upsertUserRankingStats(
+  uid: string,
+  playerName: string,
+  stats: PlayerCareerStats
+): Promise<PlayerCareerStats> {
+  const safeStats = sanitizeCareerStats(stats);
+  if (!db) return safeStats;
+  const path = `playerRankings/${uid}`;
+  const ref = doc(db, 'playerRankings', uid);
+  const safeName = (playerName.trim() || '지휘관').slice(0, 32);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      const rankScore = calculateRankScore(safeStats);
+      await setDoc(ref, {
+        uid,
+        playerName: safeName,
+        ...safeStats,
+        rankScore,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      return safeStats;
+    }
+
+    const d = snap.data();
+    const merged = mergeCareerStats(
+      {
+        totalShotsFired: Number(d.totalShotsFired || 0),
+        totalFpsHits: Number(d.totalFpsHits || 0),
+        totalCompletedCities: Number(d.totalCompletedCities || 0),
+        totalDestroyedBuildings: Number(d.totalDestroyedBuildings || 0),
+        maxDestructionPercent: Number(d.maxDestructionPercent || 0),
+        totalPlayTimeSec: Number(d.totalPlayTimeSec || 0),
+      },
+      safeStats
+    );
+    const rankScore = calculateRankScore(merged);
+    await updateDoc(ref, {
+      playerName: safeName,
+      ...merged,
+      rankScore,
+      updatedAt: serverTimestamp(),
+    });
+    return merged;
+  } catch (err) {
+    console.warn('Failed to sync player ranking stats:', path, err);
+    return safeStats;
+  }
+}
+
+export async function syncNicknameToRanking(uid: string, nickname: string): Promise<void> {
+  if (!db) return;
+  const safeName = (nickname.trim() || '지휘관').slice(0, 32);
+  try {
+    const ref = doc(db, 'playerRankings', uid);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        playerName: safeName,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    console.warn('Failed to sync nickname to ranking:', err);
+  }
+}
+
+export async function loadPublicPlayerRankings(
+  currentUid?: string | null
+): Promise<PlayerRankingEntry[]> {
+  if (!db) return [];
+  const path = 'playerRankings';
+  try {
+    const q = query(
+      collection(db, 'playerRankings'),
+      where('updatedAt', '>=', PUBLIC_RECORDS_MIN_EPOCH),
+      orderBy('updatedAt', 'desc'),
+      limit(50)
+    );
+    const snap = await getDocs(q);
+    const list: PlayerRankingEntry[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      const updatedTs = d.updatedAt as { toMillis?: () => number } | undefined;
+      const uid = String(d.uid || docSnap.id);
+      const safeStats = sanitizeCareerStats({
+        totalShotsFired: Number(d.totalShotsFired || 0),
+        totalFpsHits: Number(d.totalFpsHits || 0),
+        totalCompletedCities: Number(d.totalCompletedCities || 0),
+        totalDestroyedBuildings: Number(d.totalDestroyedBuildings || 0),
+        maxDestructionPercent: Number(d.maxDestructionPercent || 0),
+        totalPlayTimeSec: Number(d.totalPlayTimeSec || 0),
+      });
+      list.push({
+        uid,
+        playerName: typeof d.playerName === 'string' && d.playerName ? d.playerName : '플레이어',
+        ...safeStats,
+        rankScore:
+          typeof d.rankScore === 'number' && Number.isFinite(d.rankScore)
+            ? Math.max(0, Math.round(d.rankScore))
+            : calculateRankScore(safeStats),
+        updatedAtMs: typeof updatedTs?.toMillis === 'function' ? updatedTs.toMillis() : 0,
+        isMine: Boolean(currentUid && currentUid === uid),
+      });
+    });
+    return list.sort((a, b) => b.rankScore - a.rankScore);
+  } catch (err) {
+    console.warn('Skipped loading public player rankings:', path, err);
+    return [];
+  }
+}
+
+export async function deletePlayerRankingRecord(uid: string): Promise<void> {
+  if (!db) return;
+  const docId = normalizeDocId(uid);
+  const path = `playerRankings/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'playerRankings', docId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function loadAnnouncementsFromFirestore(
+  isAdminUser = false
+): Promise<GlobalAnnouncementItem[]> {
+  if (!db) return [];
+  const path = 'announcements';
+  try {
+    const q = isAdminUser
+      ? query(collection(db, 'announcements'), limit(20))
+      : query(collection(db, 'announcements'), where('active', '==', true), limit(20));
+    const snap = await getDocs(q);
+    const items: GlobalAnnouncementItem[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      const createdTs = d.createdAt as { toMillis?: () => number } | undefined;
+      items.push({
+        id: String(d.announcementId || docSnap.id),
+        title: typeof d.title === 'string' && d.title ? d.title : '전체 공지',
+        message: typeof d.message === 'string' ? d.message : '',
+        severity:
+          d.severity === 'warning' || d.severity === 'critical'
+            ? (d.severity as NoticeSeverity)
+            : 'info',
+        active: Boolean(d.active),
+        createdAtMs: typeof createdTs?.toMillis === 'function' ? createdTs.toMillis() : Date.now(),
+        scheduledAtMs: Number(d.scheduledAtMs || Date.now()),
+        expiresAtMs: typeof d.expiresAtMs === 'number' ? d.expiresAtMs : null,
+      });
+    });
+    return items.sort((a, b) => b.scheduledAtMs - a.scheduledAtMs);
+  } catch (err) {
+    console.warn('Skipped loading Firestore announcements:', path, err);
+    return [];
+  }
+}
+
+export async function saveAnnouncementToFirestore(
+  adminUid: string,
+  ann: GlobalAnnouncementItem
+): Promise<void> {
+  if (!db) return;
+  const docId = normalizeDocId(ann.id);
+  const path = `announcements/${docId}`;
+  const payload: Record<string, unknown> = {
+    announcementId: docId,
+    title: (ann.title.trim() || '전체 공지').slice(0, 80),
+    message: ann.message.trim().slice(0, 400),
+    severity: ann.severity,
+    active: Boolean(ann.active),
+    scheduledAtMs: Math.max(0, Math.round(ann.scheduledAtMs)),
+    createdBy: adminUid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof ann.expiresAtMs === 'number' && Number.isFinite(ann.expiresAtMs) && ann.expiresAtMs >= 0) {
+    payload.expiresAtMs = Math.round(ann.expiresAtMs);
+  }
+  try {
+    await setDoc(doc(db, 'announcements', docId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function updateAnnouncementInFirestore(
+  annId: string,
+  updates: { active?: boolean; scheduledAtMs?: number }
+): Promise<void> {
+  if (!db) return;
+  const docId = normalizeDocId(annId);
+  const path = `announcements/${docId}`;
+  try {
+    const ref = doc(db, 'announcements', docId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const payload: Record<string, unknown> = {
+      updatedAt: serverTimestamp(),
+    };
+    if (typeof updates.active === 'boolean') payload.active = updates.active;
+    if (typeof updates.scheduledAtMs === 'number' && Number.isFinite(updates.scheduledAtMs)) {
+      payload.scheduledAtMs = Math.max(0, Math.round(updates.scheduledAtMs));
+    }
+    await updateDoc(ref, payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteAnnouncementFromFirestore(annId: string): Promise<void> {
+  if (!db) return;
+  const docId = normalizeDocId(annId);
+  const path = `announcements/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'announcements', docId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+

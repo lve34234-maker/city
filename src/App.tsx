@@ -12,6 +12,7 @@ import {
   Settings,
   ShieldAlert,
   Sun,
+  Trophy,
   Volume2,
   VolumeX,
   Wrench,
@@ -43,6 +44,8 @@ import {
   GtaBackroomsHudState,
   InteractionMode,
   KoreaCitySpec,
+  PlayerCareerStats,
+  PlayerRankingEntry,
   WeaponId,
   WeatherState,
 } from './types/city';
@@ -54,6 +57,7 @@ import { FpsWeaponInventoryModal } from './components/FpsWeaponInventoryModal';
 import { GtaBackroomsOverlay } from './components/GtaBackroomsOverlay';
 import { LobbyScreen } from './components/LobbyScreen';
 import { AdminDashboard } from './components/AdminDashboard';
+import { RankingsModal } from './components/RankingsModal';
 import { SettingsModal } from './components/SettingsModal';
 import { PatchNotesModal } from './components/PatchNotesModal';
 import {
@@ -75,22 +79,37 @@ import {
   sendSessionLeaveBeacon,
 } from './services/adminApi';
 import {
+  deletePlayerRankingRecord,
   deletePublicDestructionRecord,
   ensureUserProfile,
+  heartbeatUserPresenceInFirestore,
+  loadAnnouncementsFromFirestore,
+  loadGuestCareerStats,
   loadGuestDestroyedCities,
   loadLocalSettings,
   loadPublicDestroyedCities,
+  loadPublicPlayerRankings,
   loadUserDestroyedCities,
+  loadUserRankingStats,
   normalizeDocId,
   recordUserLoginMetadata,
+  saveGuestCareerStats,
   saveGuestDestroyedCity,
   saveLocalSettings,
   syncNicknameToPublicRecords,
+  syncNicknameToRanking,
   syncUserRecordsToPublic,
   updateUserNickname,
   updateUserSettings,
   upsertUserDestroyedCity,
+  upsertUserRankingStats,
 } from './services/userRecords';
+import {
+  buildLeaderboardEntries,
+  calculateRankScore,
+  mergeCareerStats,
+  sanitizeCareerStats,
+} from './utils/ranking';
 
 const HOTBAR_STORAGE_KEY = 'k_city_hotbar_v1';
 const FPS_HOTBAR_STORAGE_KEY = 'k_city_fps_hotbar_v1';
@@ -260,6 +279,10 @@ export default function App() {
   const [publicDestroyedRecords, setPublicDestroyedRecords] = useState<DestroyedCityEntry[]>([]);
   const [publicRecordsLoading, setPublicRecordsLoading] = useState(false);
   const [publicRecordsError, setPublicRecordsError] = useState<string | null>(null);
+  const [careerStats, setCareerStats] = useState<PlayerCareerStats>(loadGuestCareerStats);
+  const [publicRankings, setPublicRankings] = useState<PlayerRankingEntry[]>([]);
+  const [rankingsLoading, setRankingsLoading] = useState(false);
+  const [rankingsOpen, setRankingsOpen] = useState(false);
 
   const [currentCity, setCurrentCity] = useState<KoreaCitySpec>(KOREA_CITIES[0]);
   const [hotbarWeapons, setHotbarWeapons] = useState<WeaponId[]>(loadSavedHotbar);
@@ -303,6 +326,13 @@ export default function App() {
 
   const runtimeSessionIdRef = useRef<string>(getOrCreateRuntimeSessionId());
   const runtimeDeviceIdRef = useRef<string>(getOrCreateDeviceId());
+  const lastFirestorePresenceRef = useRef<{
+    uid: string;
+    atMs: number;
+    ip: string;
+    city: string;
+    playMode: string;
+  } | null>(null);
   const [clientIp, setClientIp] = useState<string>('unknown');
   const [adminSession, setAdminSession] = useState<{ token: string; expiresAtMs: number } | null>(
     null
@@ -312,6 +342,7 @@ export default function App() {
   const [kickReason, setKickReason] = useState<string | null>(null);
   const [maintenanceState, setMaintenanceState] = useState<MaintenanceState | null>(null);
   const [globalAnnouncements, setGlobalAnnouncements] = useState<GlobalAnnouncementItem[]>([]);
+  const [firestoreAnnouncements, setFirestoreAnnouncements] = useState<GlobalAnnouncementItem[]>([]);
   const [dismissedAnnIds, setDismissedAnnIds] = useState<Record<string, boolean>>({});
   const [directNotices, setDirectNotices] = useState<DirectNoticeItem[]>([]);
   const [dismissedDirectIds, setDismissedDirectIds] = useState<Record<string, boolean>>({});
@@ -336,9 +367,24 @@ export default function App() {
   const latestStatsRef = useRef(stats);
   latestStatsRef.current = stats;
 
+  const careerStatsRef = useRef<PlayerCareerStats>(careerStats);
+  careerStatsRef.current = careerStats;
+
+  const prevRunStatsRef = useRef({
+    cityKey: KOREA_CITIES[0].id,
+    shotsFired: 0,
+    destroyedBuildings: 0,
+    completedThisRun: false,
+  });
+  const prevGtaHitsRef = useRef(0);
+  const lastRankingSyncAtRef = useRef(0);
+  const lastRankingSyncScoreRef = useRef(0);
+  const lastFsAnnPollRef = useRef(0);
+
   const activeAuthUidRef = useRef<string | null>(null);
   const authTransitioningRef = useRef(false);
   const publicRefreshSeqRef = useRef(0);
+  const rankingRefreshSeqRef = useRef(0);
 
   const landmarkTimerRef = useRef<number | null>(null);
   const recordSaveTimerRef = useRef<number | null>(null);
@@ -365,6 +411,7 @@ export default function App() {
       showLobby ||
       settingsOpen ||
       patchNotesOpen ||
+      rankingsOpen ||
       showAdminDashboard ||
       Boolean(activeBan) ||
       Boolean(kickReason) ||
@@ -373,7 +420,7 @@ export default function App() {
     engineRef.current?.setUiPaused(shouldReleasePointerLock);
 
     if (
-      (showAdminDashboard || activeBan || kickReason || blockedByMaintenance) &&
+      (showAdminDashboard || rankingsOpen || activeBan || kickReason || blockedByMaintenance) &&
       typeof document !== 'undefined' &&
       document.pointerLockElement
     ) {
@@ -387,12 +434,67 @@ export default function App() {
     showLobby,
     settingsOpen,
     patchNotesOpen,
+    rankingsOpen,
     showAdminDashboard,
     activeBan,
     kickReason,
     maintenanceState?.enabled,
     adminSession,
   ]);
+
+  const refreshPlayerRankings = useCallback(async (uid?: string | null) => {
+    const reqSeq = ++rankingRefreshSeqRef.current;
+    const targetUid = uid !== undefined ? uid : authUserRef.current?.uid ?? null;
+    setRankingsLoading(true);
+    try {
+      const list = await loadPublicPlayerRankings(targetUid);
+      if (reqSeq !== rankingRefreshSeqRef.current) return;
+      setPublicRankings(list);
+    } catch (err) {
+      console.warn('Failed to load rankings:', err);
+    } finally {
+      if (reqSeq === rankingRefreshSeqRef.current) {
+        setRankingsLoading(false);
+      }
+    }
+  }, []);
+
+  const flushCareerStatsSync = useCallback(
+    (force = false) => {
+      if (authTransitioningRef.current) return;
+      const cur = careerStatsRef.current;
+      const user = authUserRef.current;
+      if (!user) {
+        saveGuestCareerStats(cur);
+        return;
+      }
+      const targetUid = user.uid;
+      const curScore = calculateRankScore(cur);
+      const now = Date.now();
+      if (
+        !force &&
+        now - lastRankingSyncAtRef.current < 8_000 &&
+        Math.abs(curScore - lastRankingSyncScoreRef.current) < 40
+      ) {
+        return;
+      }
+      lastRankingSyncAtRef.current = now;
+      lastRankingSyncScoreRef.current = curScore;
+      const safeName = userNicknameRef.current || '지휘관';
+      void upsertUserRankingStats(targetUid, safeName, cur)
+        .then((merged) => {
+          if (activeAuthUidRef.current !== targetUid) return;
+          const combined = mergeCareerStats(careerStatsRef.current, merged);
+          careerStatsRef.current = combined;
+          setCareerStats(combined);
+          if (force) {
+            void refreshPlayerRankings(targetUid);
+          }
+        })
+        .catch(() => {});
+    },
+    [refreshPlayerRankings]
+  );
 
   const refreshPublicRecords = useCallback(async (uid?: string | null) => {
     const reqSeq = ++publicRefreshSeqRef.current;
@@ -418,12 +520,13 @@ export default function App() {
     }
   }, []);
 
-  // Load shared public destruction records immediately on startup
+  // Load shared public destruction records & rankings immediately on startup
   useEffect(() => {
     void refreshPublicRecords(null);
-  }, [refreshPublicRecords]);
+    void refreshPlayerRankings(null);
+  }, [refreshPublicRecords, refreshPlayerRankings]);
 
-  // Firebase Auth subscriber & user profile / destroyed city records sync
+  // Firebase Auth subscriber & user profile / destroyed city records / ranking sync
   useEffect(() => {
     if (!auth) return;
     googleProvider?.setCustomParameters({ prompt: 'select_account' });
@@ -458,6 +561,13 @@ export default function App() {
         setStats(INITIAL_STATS);
         latestStatsRef.current = INITIAL_STATS;
         setCityHistory({});
+        prevRunStatsRef.current = {
+          cityKey: currentCityRef.current.id,
+          shotsFired: 0,
+          destroyedBuildings: 0,
+          completedThisRun: false,
+        };
+        prevGtaHitsRef.current = 0;
         if (engineRef.current) {
           void engineRef.current.loadCity(currentCityRef.current, true);
         }
@@ -472,7 +582,11 @@ export default function App() {
         const hist: Record<string, number> = {};
         for (const r of guestRecords) hist[r.cityId] = r.destructionPercent;
         setCityHistory(hist);
+        const guestCareer = loadGuestCareerStats();
+        careerStatsRef.current = guestCareer;
+        setCareerStats(guestCareer);
         void refreshPublicRecords(null);
+        void refreshPlayerRankings(null);
         void sendSessionHeartbeat({
           sessionId: runtimeSessionIdRef.current,
           deviceId: runtimeDeviceIdRef.current,
@@ -485,6 +599,14 @@ export default function App() {
             : currentCityRef.current.name,
           playMode: playModeRef.current,
           event: 'login',
+          statsSummary: {
+            totalShotsFired: guestCareer.totalShotsFired,
+            totalFpsHits: guestCareer.totalFpsHits,
+            totalCompletedCities: guestCareer.totalCompletedCities,
+            totalDestroyedBuildings: guestCareer.totalDestroyedBuildings,
+            totalPlayTimeSec: guestCareer.totalPlayTimeSec,
+            rankScore: calculateRankScore(guestCareer),
+          },
         }).then((hb) => {
           if (!hb) return;
           if (hb.ip) setClientIp(hb.ip);
@@ -515,7 +637,10 @@ export default function App() {
         setUserNickname(profile.nickname);
         setSettings(profile.settings);
 
-        const rawRecords = await loadUserDestroyedCities(user.uid, profile.nickname);
+        const [rawRecords, remoteRankStats] = await Promise.all([
+          loadUserDestroyedCities(user.uid, profile.nickname),
+          loadUserRankingStats(user.uid),
+        ]);
         if (activeAuthUidRef.current !== user.uid) return;
         const records = rawRecords.map((r) => ({
           ...r,
@@ -530,7 +655,35 @@ export default function App() {
         if (records.length > 0) {
           await syncUserRecordsToPublic(user.uid, profile.nickname, rawRecords);
         }
-        if (activeAuthUidRef.current !== user.uid) return;
+
+        // Backfill career stats from user's historical destroyedCities if /playerRankings is newer/behind
+        const backfillCareer = sanitizeCareerStats({
+          totalShotsFired: rawRecords.reduce((acc, r) => acc + (r.shotsFired || 0), 0),
+          totalFpsHits: 0,
+          totalCompletedCities: rawRecords.filter(
+            (r) => r.destructionPercent >= 99.5 || (r.totalBuildings > 0 && r.destroyedBuildings >= r.totalBuildings)
+          ).length,
+          totalDestroyedBuildings: rawRecords.reduce((acc, r) => acc + (r.destroyedBuildings || 0), 0),
+          maxDestructionPercent: rawRecords.reduce(
+            (mx, r) => Math.max(mx, r.destructionPercent || 0),
+            0
+          ),
+          totalPlayTimeSec: 0,
+        });
+        const mergedUserCareer = remoteRankStats
+          ? mergeCareerStats(remoteRankStats, backfillCareer)
+          : backfillCareer;
+        careerStatsRef.current = mergedUserCareer;
+        setCareerStats(mergedUserCareer);
+        lastRankingSyncAtRef.current = Date.now();
+        lastRankingSyncScoreRef.current = calculateRankScore(mergedUserCareer);
+        if (!remoteRankStats && (mergedUserCareer.totalShotsFired > 0 || records.length > 0)) {
+          void upsertUserRankingStats(user.uid, profile.nickname, mergedUserCareer);
+        }
+
+        const cityLabel = currentCityRef.current.districtName
+          ? `${currentCityRef.current.name} · ${currentCityRef.current.districtName}`
+          : currentCityRef.current.name;
         const hb = await sendSessionHeartbeat({
           sessionId: runtimeSessionIdRef.current,
           deviceId: runtimeDeviceIdRef.current,
@@ -538,11 +691,17 @@ export default function App() {
           email: user.email,
           playerName: profile.nickname,
           isAuthenticated: true,
-          currentCity: currentCityRef.current.districtName
-            ? `${currentCityRef.current.name} · ${currentCityRef.current.districtName}`
-            : currentCityRef.current.name,
+          currentCity: cityLabel,
           playMode: playModeRef.current,
           event: 'login',
+          statsSummary: {
+            totalShotsFired: mergedUserCareer.totalShotsFired,
+            totalFpsHits: mergedUserCareer.totalFpsHits,
+            totalCompletedCities: mergedUserCareer.totalCompletedCities,
+            totalDestroyedBuildings: mergedUserCareer.totalDestroyedBuildings,
+            totalPlayTimeSec: mergedUserCareer.totalPlayTimeSec,
+            rankScore: calculateRankScore(mergedUserCareer),
+          },
         });
         if (hb) {
           setClientIp(hb.ip);
@@ -551,11 +710,24 @@ export default function App() {
           setGlobalAnnouncements(hb.announcements || []);
           setDirectNotices(hb.directNotices || []);
           setHiddenRecordIds(hb.hiddenRecordIds || []);
-          if (hb.ip && user.emailVerified) {
-            void recordUserLoginMetadata(user.uid, hb.ip);
-          }
+        }
+        if (user.emailVerified) {
+          lastFirestorePresenceRef.current = {
+            uid: user.uid,
+            atMs: Date.now(),
+            ip: hb?.ip || 'unknown',
+            city: cityLabel,
+            playMode: playModeRef.current,
+          };
+          void recordUserLoginMetadata(user.uid, {
+            ip: hb?.ip,
+            email: user.email,
+            city: cityLabel,
+            playMode: playModeRef.current,
+          });
         }
         void refreshPublicRecords(user.uid);
+        void refreshPlayerRankings(user.uid);
       } catch (err) {
         console.error('Failed to load authenticated profile:', err);
         setAuthError('계정 기록 동기화 중 오류가 발생했습니다.');
@@ -566,13 +738,14 @@ export default function App() {
       }
     });
     return () => unsub();
-  }, [refreshPublicRecords]);
+  }, [refreshPublicRecords, refreshPlayerRankings]);
 
   // Real-time session heartbeat (captures client IP, checks bans/kicks, polls scheduled announcements)
   const syncRuntimeHeartbeat = useCallback(async (event: 'login' | 'ping' = 'ping') => {
     const user = authUserRef.current;
     const city = currentCityRef.current;
     const cityLabel = city.districtName ? `${city.name} · ${city.districtName}` : city.name;
+    const curCareer = careerStatsRef.current;
     const resp = await sendSessionHeartbeat({
       sessionId: runtimeSessionIdRef.current,
       deviceId: runtimeDeviceIdRef.current,
@@ -583,7 +756,25 @@ export default function App() {
       currentCity: cityLabel,
       playMode: playModeRef.current,
       event,
+      statsSummary: {
+        totalShotsFired: curCareer.totalShotsFired,
+        totalFpsHits: curCareer.totalFpsHits,
+        totalCompletedCities: curCareer.totalCompletedCities,
+        totalDestroyedBuildings: curCareer.totalDestroyedBuildings,
+        totalPlayTimeSec: curCareer.totalPlayTimeSec,
+        rankScore: calculateRankScore(curCareer),
+      },
     });
+    if (event === 'login' || Date.now() - lastFsAnnPollRef.current >= 15_000) {
+      lastFsAnnPollRef.current = Date.now();
+      void loadAnnouncementsFromFirestore(false)
+        .then((items) => {
+          setFirestoreAnnouncements((prev) =>
+            JSON.stringify(prev) === JSON.stringify(items) ? prev : items
+          );
+        })
+        .catch(() => {});
+    }
     if (!resp) return;
     setClientIp((prev) => (prev === resp.ip ? prev : resp.ip));
     const nextBan = resp.banned ? resp.banInfo : null;
@@ -608,6 +799,34 @@ export default function App() {
     setHiddenRecordIds((prev) =>
       JSON.stringify(prev) === JSON.stringify(nextHidden) ? prev : nextHidden
     );
+
+    if (user && user.emailVerified && !authTransitioningRef.current) {
+      const now = Date.now();
+      const prevSync = lastFirestorePresenceRef.current;
+      const shouldSyncFirestore =
+        !prevSync ||
+        prevSync.uid !== user.uid ||
+        now - prevSync.atMs >= 35_000 ||
+        (resp.ip !== 'unknown' && prevSync.ip !== resp.ip) ||
+        prevSync.city !== cityLabel ||
+        prevSync.playMode !== playModeRef.current;
+
+      if (shouldSyncFirestore) {
+        lastFirestorePresenceRef.current = {
+          uid: user.uid,
+          atMs: now,
+          ip: resp.ip,
+          city: cityLabel,
+          playMode: playModeRef.current,
+        };
+        void heartbeatUserPresenceInFirestore(user.uid, {
+          ip: resp.ip,
+          email: user.email,
+          city: cityLabel,
+          playMode: playModeRef.current,
+        });
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -616,6 +835,7 @@ export default function App() {
       void syncRuntimeHeartbeat('ping');
     }, 6000);
     const onUnload = () => {
+      flushCareerStatsSync(true);
       sendSessionLeaveBeacon(runtimeSessionIdRef.current);
     };
     window.addEventListener('beforeunload', onUnload);
@@ -625,7 +845,52 @@ export default function App() {
       window.removeEventListener('beforeunload', onUnload);
       window.removeEventListener('pagehide', onUnload);
     };
-  }, [syncRuntimeHeartbeat]);
+  }, [syncRuntimeHeartbeat, flushCareerStatsSync]);
+
+  // Active play time tracker (1s cadence when inside simulation)
+  useEffect(() => {
+    const blockedByMaintenance = Boolean(maintenanceState?.enabled && !adminSession);
+    const isPlaying =
+      !showLobby &&
+      !showAdminDashboard &&
+      !activeBan &&
+      !kickReason &&
+      !blockedByMaintenance &&
+      !settingsOpen &&
+      !patchNotesOpen &&
+      !rankingsOpen;
+    if (!isPlaying) return;
+
+    let ticksSinceSave = 0;
+    const id = window.setInterval(() => {
+      const next: PlayerCareerStats = {
+        ...careerStatsRef.current,
+        totalPlayTimeSec: careerStatsRef.current.totalPlayTimeSec + 1,
+      };
+      careerStatsRef.current = next;
+      setCareerStats(next);
+      ticksSinceSave += 1;
+      if (ticksSinceSave >= 5) {
+        ticksSinceSave = 0;
+        flushCareerStatsSync(false);
+      }
+    }, 1000);
+    return () => {
+      window.clearInterval(id);
+      flushCareerStatsSync(false);
+    };
+  }, [
+    showLobby,
+    showAdminDashboard,
+    activeBan,
+    kickReason,
+    maintenanceState?.enabled,
+    adminSession,
+    settingsOpen,
+    patchNotesOpen,
+    rankingsOpen,
+    flushCareerStatsSync,
+  ]);
 
   useEffect(() => {
     void syncRuntimeHeartbeat('ping');
@@ -780,6 +1045,64 @@ export default function App() {
             ...prev,
             [statsCityId]: nextStats.destructionPercent,
           }));
+
+          // Track cumulative career hits, destroyed buildings, complete demolitions, max %
+          const prevRun = prevRunStatsRef.current;
+          const isResetOrSwitch =
+            prevRun.cityKey !== statsCityId ||
+            nextStats.shotsFired < prevRun.shotsFired ||
+            nextStats.destroyedBuildings < prevRun.destroyedBuildings;
+
+          if (isResetOrSwitch) {
+            prevRunStatsRef.current = {
+              cityKey: statsCityId,
+              shotsFired: nextStats.shotsFired,
+              destroyedBuildings: nextStats.destroyedBuildings,
+              completedThisRun: false,
+            };
+          } else {
+            const deltaShots = Math.max(0, nextStats.shotsFired - prevRun.shotsFired);
+            const deltaBuildings = Math.max(
+              0,
+              nextStats.destroyedBuildings - prevRun.destroyedBuildings
+            );
+            const isCompleteNow =
+              nextStats.totalBuildings > 0 &&
+              (nextStats.destroyedBuildings >= nextStats.totalBuildings ||
+                nextStats.destructionPercent >= 99.5);
+            const deltaComplete = isCompleteNow && !prevRun.completedThisRun ? 1 : 0;
+
+            prevRunStatsRef.current = {
+              cityKey: statsCityId,
+              shotsFired: nextStats.shotsFired,
+              destroyedBuildings: nextStats.destroyedBuildings,
+              completedThisRun: prevRun.completedThisRun || isCompleteNow,
+            };
+
+            const curCareer = careerStatsRef.current;
+            const nextMaxPct = Math.max(
+              curCareer.maxDestructionPercent,
+              Number(nextStats.destructionPercent.toFixed(1))
+            );
+            if (
+              deltaShots > 0 ||
+              deltaBuildings > 0 ||
+              deltaComplete > 0 ||
+              nextMaxPct > curCareer.maxDestructionPercent
+            ) {
+              const updatedCareer: PlayerCareerStats = {
+                ...curCareer,
+                totalShotsFired: curCareer.totalShotsFired + deltaShots,
+                totalDestroyedBuildings: curCareer.totalDestroyedBuildings + deltaBuildings,
+                totalCompletedCities: curCareer.totalCompletedCities + deltaComplete,
+                maxDestructionPercent: nextMaxPct,
+              };
+              careerStatsRef.current = updatedCareer;
+              setCareerStats(updatedCareer);
+              flushCareerStatsSync(deltaComplete > 0);
+            }
+          }
+
           persistCurrentDestruction(false);
         },
         onLandmarkDestroyed: (name) => {
@@ -791,7 +1114,24 @@ export default function App() {
         },
         onWebGLContextError: (msg) => setWebglError(msg),
         onRealWorldStatus: (status) => setRealWorldStatus(status),
-        onPlayModeChange: (nextHud) => setHudState(nextHud),
+        onPlayModeChange: (nextHud) => {
+          setHudState(nextHud);
+          if (nextHud.playMode !== 'fps') {
+            prevGtaHitsRef.current = 0;
+          } else if (nextHud.gtaHits > prevGtaHitsRef.current) {
+            const deltaHits = nextHud.gtaHits - prevGtaHitsRef.current;
+            prevGtaHitsRef.current = nextHud.gtaHits;
+            const updatedCareer: PlayerCareerStats = {
+              ...careerStatsRef.current,
+              totalFpsHits: careerStatsRef.current.totalFpsHits + deltaHits,
+            };
+            careerStatsRef.current = updatedCareer;
+            setCareerStats(updatedCareer);
+            flushCareerStatsSync(false);
+          } else if (nextHud.gtaHits < prevGtaHitsRef.current) {
+            prevGtaHitsRef.current = nextHud.gtaHits;
+          }
+        },
         onCreatureBattleChange: (nextBattle) => setBattleState(nextBattle),
       });
 
@@ -816,7 +1156,7 @@ export default function App() {
     } catch {
       setWebglError('이 브라우저 환경에서 WebGL 3D 가속을 초기화할 수 없습니다.');
     }
-  }, [persistCurrentDestruction]);
+  }, [persistCurrentDestruction, flushCareerStatsSync]);
 
   useEffect(() => {
     engineRef.current?.setFpsHotbar(fpsHotbarWeapons);
@@ -838,11 +1178,18 @@ export default function App() {
     (city: KoreaCitySpec) => {
       if (playModeRef.current !== 'destruction') return;
       persistCurrentDestruction(true);
+      flushCareerStatsSync(true);
+      prevRunStatsRef.current = {
+        cityKey: city.id,
+        shotsFired: 0,
+        destroyedBuildings: 0,
+        completedThisRun: false,
+      };
       setCurrentCity(city);
       setLandmarkNotice(null);
       void engineRef.current?.loadCity(city, true);
     },
-    [persistCurrentDestruction]
+    [persistCurrentDestruction, flushCareerStatsSync]
   );
 
   const handleSelectWeapon = useCallback((weapon: WeaponId) => {
@@ -938,9 +1285,16 @@ export default function App() {
   const handleResetCity = useCallback(() => {
     if (playModeRef.current !== 'destruction') return;
     persistCurrentDestruction(true);
+    flushCareerStatsSync(true);
+    prevRunStatsRef.current = {
+      cityKey: currentCityRef.current.id,
+      shotsFired: 0,
+      destroyedBuildings: 0,
+      completedThisRun: false,
+    };
     setLandmarkNotice(null);
     engineRef.current?.resetCity();
-  }, [persistCurrentDestruction]);
+  }, [persistCurrentDestruction, flushCareerStatsSync]);
 
   const handleToggleNight = useCallback(() => {
     if (playModeRef.current !== 'destruction') return;
@@ -1065,13 +1419,16 @@ export default function App() {
           prev.map((item) => (item.ownerId === user.uid ? { ...item, playerName: saved } : item))
         );
         await syncNicknameToPublicRecords(user.uid, saved);
+        await syncNicknameToRanking(user.uid, saved);
         persistCurrentDestruction(true);
+        flushCareerStatsSync(true);
         void refreshPublicRecords(user.uid);
+        void refreshPlayerRankings(user.uid);
       } catch (err) {
         console.error('Nickname update error:', err);
       }
     },
-    [persistCurrentDestruction, refreshPublicRecords]
+    [persistCurrentDestruction, flushCareerStatsSync, refreshPublicRecords, refreshPlayerRankings]
   );
 
   const handleStartGame = useCallback(
@@ -1121,13 +1478,15 @@ export default function App() {
       engineRef.current?.finishBackroomsDeath();
     }
     persistCurrentDestruction(true);
+    flushCareerStatsSync(true);
     void refreshPublicRecords(authUserRef.current?.uid ?? null);
+    void refreshPlayerRankings(authUserRef.current?.uid ?? null);
     setMapModalOpen(false);
     setInventoryOpen(false);
     setFpsInventoryOpen(false);
     setWeatherPanelOpen(false);
     setShowLobby(true);
-  }, [persistCurrentDestruction, refreshPublicRecords]);
+  }, [persistCurrentDestruction, flushCareerStatsSync, refreshPublicRecords, refreshPlayerRankings]);
 
   const handleEnterFpsMode = useCallback(() => {
     if (playModeRef.current !== 'destruction') return;
@@ -1332,9 +1691,35 @@ export default function App() {
     });
   }, [publicDestroyedRecords, hiddenRecordIds]);
 
-  const visibleGlobalAnnouncements = useMemo(
-    () => globalAnnouncements.filter((a) => !dismissedAnnIds[a.id]),
-    [globalAnnouncements, dismissedAnnIds]
+  const visibleGlobalAnnouncements = useMemo(() => {
+    const now = Date.now();
+    const map = new globalThis.Map<string, GlobalAnnouncementItem>();
+    for (const a of globalAnnouncements) {
+      map.set(a.id, a);
+    }
+    for (const fa of firestoreAnnouncements) {
+      if (
+        fa.active &&
+        fa.scheduledAtMs <= now &&
+        (!fa.expiresAtMs || fa.expiresAtMs > now) &&
+        !map.has(fa.id)
+      ) {
+        map.set(fa.id, fa);
+      }
+    }
+    return Array.from(map.values()).filter((a) => !dismissedAnnIds[a.id]);
+  }, [globalAnnouncements, firestoreAnnouncements, dismissedAnnIds]);
+
+  const combinedLeaderboard = useMemo(
+    () =>
+      buildLeaderboardEntries({
+        remoteRankings: publicRankings,
+        publicRecords: visibleLobbyPublicRecords,
+        currentUid: authUser?.uid ?? null,
+        currentPlayerName: activeDisplayName,
+        currentCareerStats: careerStats,
+      }),
+    [publicRankings, visibleLobbyPublicRecords, authUser?.uid, activeDisplayName, careerStats]
   );
 
   const visibleDirectNotices = useMemo(
@@ -1367,9 +1752,17 @@ export default function App() {
     await deletePublicDestructionRecord(recordId);
   }, []);
 
+  const handleDeleteRankingRecord = useCallback(async (uid: string) => {
+    await deletePlayerRankingRecord(uid);
+  }, []);
+
   const handleRefreshAdminPublicRecords = useCallback(() => {
     void refreshPublicRecords(authUserRef.current?.uid ?? null);
   }, [refreshPublicRecords]);
+
+  const handleRefreshRankings = useCallback(() => {
+    void refreshPlayerRankings(authUserRef.current?.uid ?? null);
+  }, [refreshPlayerRankings]);
 
   const handleExitAdminToLobby = useCallback(() => {
     setShowAdminDashboard(false);
@@ -1456,6 +1849,10 @@ export default function App() {
                 soundMuted={settings.soundMuted}
                 onToggleMute={handleToggleMute}
                 onOpenSettings={() => setSettingsOpen(true)}
+                onOpenRankings={() => {
+                  void refreshPlayerRankings(authUserRef.current?.uid ?? null);
+                  setRankingsOpen(true);
+                }}
                 onReturnToLobby={handleReturnToLobby}
                 onEnterFpsMode={handleEnterFpsMode}
               />
@@ -1565,6 +1962,18 @@ export default function App() {
                         title="사이드바 UI로 전환"
                       >
                         <LayoutPanelLeft className="w-4 h-4" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void refreshPlayerRankings(authUserRef.current?.uid ?? null);
+                          setRankingsOpen(true);
+                        }}
+                        className="p-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-600 dark:text-amber-300 border border-amber-500/35 transition-colors cursor-pointer"
+                        title="전체 플레이어 랭킹"
+                      >
+                        <Trophy className="w-4 h-4" />
                       </button>
 
                       <button
@@ -1914,17 +2323,25 @@ export default function App() {
             publicDestroyedCities={visibleLobbyPublicRecords}
             publicRecordsLoading={publicRecordsLoading}
             publicRecordsError={publicRecordsError}
+            careerStats={careerStats}
+            playerRankings={combinedLeaderboard}
+            rankingsLoading={rankingsLoading}
             currentCityName={currentCityLabel}
             hasActiveAdminSession={Boolean(adminSession)}
             onStartGame={handleStartGame}
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenPatchNotes={() => setPatchNotesOpen(true)}
+            onOpenRankingsModal={() => {
+              void refreshPlayerRankings(authUserRef.current?.uid ?? null);
+              setRankingsOpen(true);
+            }}
             onLogin={handleGoogleAuth}
             onSignUp={handleGoogleAuth}
             onRedirectLogin={handleRedirectAuth}
             onLogout={handleLogout}
             onUpdateNickname={handleUpdateNickname}
             onRefreshPublicRecords={() => void refreshPublicRecords(authUserRef.current?.uid ?? null)}
+            onRefreshRankings={handleRefreshRankings}
             onAdminAuthenticated={(token, expiresAtMs) => {
               setAdminSession({ token, expiresAtMs });
               setShowAdminDashboard(true);
@@ -2091,10 +2508,15 @@ export default function App() {
         {showAdminDashboard && adminSession && (
           <AdminDashboard
             adminToken={adminSession.token}
+            adminUid={authUser?.uid ?? null}
             currentIp={clientIp}
             publicRecords={publicDestroyedRecords}
+            rankings={combinedLeaderboard}
             canDeleteFirestorePublicRecords={isFirebaseAdminUser}
+            onRequestAdminGoogleLogin={handleGoogleAuth}
             onDeleteFirestoreRecord={handleDeleteFirestoreRecord}
+            onDeleteRankingRecord={handleDeleteRankingRecord}
+            onRefreshRankings={handleRefreshRankings}
             onHiddenRecordsUpdated={handleHiddenRecordsUpdated}
             onAdminActionSynced={handleAdminActionSynced}
             onAuthExpired={handleAdminAuthExpired}
@@ -2105,6 +2527,19 @@ export default function App() {
         )}
 
         {/* Global Modals (accessible from Lobby or In-Game) */}
+        <RankingsModal
+          isOpen={rankingsOpen}
+          onClose={() => setRankingsOpen(false)}
+          rankings={combinedLeaderboard}
+          loading={rankingsLoading}
+          myStats={careerStats}
+          myName={activeDisplayName}
+          myUid={authUser?.uid ?? null}
+          isAuthenticated={Boolean(authUser)}
+          onRefresh={handleRefreshRankings}
+          onLogin={handleGoogleAuth}
+        />
+
         <SettingsModal
           isOpen={settingsOpen}
           settings={settings}

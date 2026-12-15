@@ -17,14 +17,20 @@ import {
   Search,
   Settings,
   ShieldAlert,
+  Trophy,
   User as UserIcon,
   UserPlus,
   X,
 } from 'lucide-react';
 import heroSkylineImg from '../assets/images/seoul_skyline_panorama_1796881728586.jpg';
-import { DestroyedCityEntry } from '../types/city';
+import { DestroyedCityEntry, PlayerCareerStats, PlayerRankingEntry } from '../types/city';
 import { useViewportLayout } from '../hooks/useViewportLayout';
 import { loginAdminConsole } from '../services/adminApi';
+import {
+  calculateRankScore,
+  formatPlayTime,
+  getRankTierInfo,
+} from '../utils/ranking';
 
 interface LobbyScreenProps {
   isAuthenticated: boolean;
@@ -36,17 +42,22 @@ interface LobbyScreenProps {
   publicDestroyedCities: DestroyedCityEntry[];
   publicRecordsLoading?: boolean;
   publicRecordsError?: string | null;
+  careerStats: PlayerCareerStats;
+  playerRankings: PlayerRankingEntry[];
+  rankingsLoading?: boolean;
   currentCityName: string;
   hasActiveAdminSession?: boolean;
   onStartGame: (entry?: DestroyedCityEntry) => void;
   onOpenSettings: () => void;
   onOpenPatchNotes: () => void;
+  onOpenRankingsModal?: () => void;
   onLogin: () => void;
   onSignUp: () => void;
   onRedirectLogin: () => void;
   onLogout: () => void;
   onUpdateNickname: (nickname: string) => void;
   onRefreshPublicRecords?: () => void;
+  onRefreshRankings?: () => void;
   onAdminAuthenticated: (token: string, expiresAtMs: number) => void;
   onReopenAdminDashboard?: () => void;
 }
@@ -61,24 +72,32 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   publicDestroyedCities,
   publicRecordsLoading = false,
   publicRecordsError = null,
+  careerStats,
+  playerRankings,
+  rankingsLoading = false,
   currentCityName,
   hasActiveAdminSession = false,
   onStartGame,
   onOpenSettings,
   onOpenPatchNotes,
+  onOpenRankingsModal,
   onLogin,
   onSignUp,
   onRedirectLogin,
   onLogout,
   onUpdateNickname,
   onRefreshPublicRecords,
+  onRefreshRankings,
   onAdminAuthenticated,
   onReopenAdminDashboard,
 }) => {
   const [editingNick, setEditingNick] = useState(false);
   const [nickDraft, setNickDraft] = useState(playerName);
   const [imgFailed, setImgFailed] = useState(false);
-  const [recordFilter, setRecordFilter] = useState<'all' | 'mine'>('all');
+  const [recordFilter, setRecordFilter] = useState<'all' | 'mine' | 'rank'>('all');
+  const [rankSortBy, setRankSortBy] = useState<
+    'rankScore' | 'totalShotsFired' | 'totalCompletedCities' | 'totalPlayTimeSec'
+  >('rankScore');
   const [searchQuery, setSearchQuery] = useState('');
 
   // Two-step Admin verification modal state (triggered when entering ADMIN1234 in Lobby Search)
@@ -147,6 +166,24 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
     });
   }, [allCombinedRecords, recordFilter, searchQuery]);
 
+  const myRankScore = useMemo(() => calculateRankScore(careerStats), [careerStats]);
+  const myRankTier = useMemo(() => getRankTierInfo(myRankScore), [myRankScore]);
+  const myRankPosition = useMemo(() => {
+    const sorted = [...playerRankings].sort((a, b) => b.rankScore - a.rankScore);
+    const idx = sorted.findIndex((r) => r.isMine);
+    return idx >= 0 ? idx + 1 : null;
+  }, [playerRankings]);
+
+  const visibleRankings = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const sorted = [...playerRankings].sort((a, b) => {
+      const diff = (b[rankSortBy] || 0) - (a[rankSortBy] || 0);
+      return diff !== 0 ? diff : b.rankScore - a.rankScore;
+    });
+    if (!q) return sorted;
+    return sorted.filter((r) => r.playerName.toLowerCase().includes(q));
+  }, [playerRankings, rankSortBy, searchQuery]);
+
   const handleSaveNickname = () => {
     const trimmed = nickDraft.trim();
     if (trimmed) {
@@ -168,13 +205,13 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
 
   const handleLobbySearchChange = (value: string) => {
     const trimmed = value.trim();
-    if (trimmed === 'ADMIN1234') {
+    if (trimmed.toUpperCase() === 'ADMIN1234') {
       if (hasActiveAdminSession && onReopenAdminDashboard) {
         setSearchQuery('');
         onReopenAdminDashboard();
         return;
       }
-      openAdminGate(trimmed);
+      openAdminGate('ADMIN1234');
       return;
     }
     setSearchQuery(value);
@@ -419,12 +456,12 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
             </button>
           </nav>
 
-          {/* Bottom-Right Destroyed Places Record Panel (Me + All Players + Lobby Search) */}
+          {/* Bottom-Right Destroyed Places & Rank Panel */}
           <section className="flex-1 min-h-0 flex flex-col">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5 px-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2 px-1">
               <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
                 <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white tracking-tight">
-                  지금까지 파괴된 곳
+                  {recordFilter === 'rank' ? '전체 플레이어 랭킹' : '지금까지 파괴된 곳'}
                 </h2>
                 <div className="flex items-center rounded-lg bg-slate-200/80 dark:bg-[#111520] border border-slate-300/60 dark:border-white/8 p-0.5 text-[11px] font-bold">
                   <button
@@ -450,6 +487,18 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                   >
                     <UserIcon className="w-3 h-3 text-orange-500" />
                     <span>내 기록 ({allCombinedRecords.filter((r) => r.isMine).length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRecordFilter('rank')}
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded-md cursor-pointer transition-colors font-mono-tabular ${
+                      recordFilter === 'rank'
+                        ? 'bg-white dark:bg-[#222938] text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Trophy className="w-3 h-3 text-amber-500" />
+                    <span>랭킹 ({playerRankings.length})</span>
                   </button>
                 </div>
 
@@ -490,19 +539,36 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
               </div>
 
               <div className="flex items-center gap-2 text-xs sm:text-sm">
-                {onRefreshPublicRecords && (
+                {onOpenRankingsModal && (
                   <button
                     type="button"
-                    disabled={publicRecordsLoading}
-                    onClick={onRefreshPublicRecords}
-                    className="p-1.5 rounded-lg bg-slate-200/80 hover:bg-slate-300 dark:bg-[#141925] dark:hover:bg-[#1d2536] border border-slate-300/50 dark:border-white/10 text-slate-700 dark:text-slate-300 disabled:opacity-50 transition-colors cursor-pointer"
-                    title="파괴 기록 새로고침"
+                    onClick={onOpenRankingsModal}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-xs font-bold text-amber-700 dark:text-amber-300 transition-colors cursor-pointer"
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 ${publicRecordsLoading ? 'animate-spin' : ''}`} />
+                    <Trophy className="w-3.5 h-3.5" />
+                    <span>전체 랭킹표</span>
                   </button>
                 )}
-                <span className="text-slate-500 dark:text-slate-400 font-medium">내 계정</span>
-                <span className="text-slate-400 dark:text-slate-600">·</span>
+                {(onRefreshPublicRecords || onRefreshRankings) && (
+                  <button
+                    type="button"
+                    disabled={publicRecordsLoading || rankingsLoading}
+                    onClick={() => {
+                      onRefreshPublicRecords?.();
+                      onRefreshRankings?.();
+                    }}
+                    className="p-1.5 rounded-lg bg-slate-200/80 hover:bg-slate-300 dark:bg-[#141925] dark:hover:bg-[#1d2536] border border-slate-300/50 dark:border-white/10 text-slate-700 dark:text-slate-300 disabled:opacity-50 transition-colors cursor-pointer"
+                    title="기록 및 랭킹 새로고침"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${publicRecordsLoading || rankingsLoading ? 'animate-spin' : ''}`}
+                    />
+                  </button>
+                )}
+                <span className="text-slate-500 dark:text-slate-400 font-medium hidden md:inline">
+                  내 계정
+                </span>
+                <span className="text-slate-400 dark:text-slate-600 hidden md:inline">·</span>
                 <span
                   className={`font-bold ${
                     isAuthenticated
@@ -515,97 +581,265 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
               </div>
             </div>
 
-            <div className="flex-1 min-h-[220px] rounded-2xl bg-white border border-slate-200/90 dark:bg-[#0e1118] dark:border-white/10 p-3.5 sm:p-4 overflow-y-auto custom-scrollbar">
-              {publicRecordsError && (
-                <div className="mb-3 px-3 py-2 rounded-xl bg-red-500/10 border border-red-500/30 flex items-center justify-between gap-2 text-xs text-red-600 dark:text-red-300">
-                  <span>{publicRecordsError}</span>
-                  {onRefreshPublicRecords && (
-                    <button
-                      type="button"
-                      onClick={onRefreshPublicRecords}
-                      className="px-2 py-1 rounded bg-red-500 text-white font-bold cursor-pointer shrink-0"
-                    >
-                      다시 시도
-                    </button>
+            {/* Compact My Career Rank Summary Strip */}
+            <div className="mb-2.5 px-3.5 py-2 rounded-xl bg-white dark:bg-[#0c111d] border border-slate-200/90 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span
+                  className="font-mono-tabular text-[11px] font-extrabold px-2 py-0.5 rounded border"
+                  style={{
+                    borderColor: `${myRankTier.colorHex}55`,
+                    color: myRankTier.colorHex,
+                    backgroundColor: `${myRankTier.colorHex}14`,
+                  }}
+                >
+                  {myRankTier.shortCode}
+                </span>
+                <span className={`font-extrabold ${myRankTier.textClass}`}>{myRankTier.label}</span>
+                {myRankPosition && (
+                  <>
+                    <span className="text-slate-400 dark:text-slate-600">·</span>
+                    <span className="font-mono-tabular font-bold text-amber-600 dark:text-amber-300">
+                      #{myRankPosition}위
+                    </span>
+                  </>
+                )}
+                <span className="text-slate-400 dark:text-slate-600">·</span>
+                <span className="font-mono-tabular font-bold text-slate-700 dark:text-slate-200">
+                  {myRankScore.toLocaleString('ko-KR')} pts
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono-tabular text-slate-600 dark:text-slate-300">
+                <span>타격 {careerStats.totalShotsFired.toLocaleString('ko-KR')}회</span>
+                <span>1인칭 {careerStats.totalFpsHits.toLocaleString('ko-KR')}회</span>
+                <span>완파 {careerStats.totalCompletedCities.toLocaleString('ko-KR')}개</span>
+                <span>파괴 {careerStats.totalDestroyedBuildings.toLocaleString('ko-KR')}동</span>
+                <span className="text-sky-600 dark:text-sky-300 font-bold">
+                  {formatPlayTime(careerStats.totalPlayTimeSec)}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-[200px] rounded-2xl bg-white border border-slate-200/90 dark:bg-[#0e1118] dark:border-white/10 p-3.5 sm:p-4 overflow-y-auto custom-scrollbar">
+              {recordFilter === 'rank' ? (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 dark:bg-[#141925] border border-slate-200 dark:border-white/8 p-0.5 text-[11px] font-bold">
+                      {(
+                        [
+                          { id: 'rankScore', label: '종합 점수' },
+                          { id: 'totalShotsFired', label: '타격 횟수' },
+                          { id: 'totalCompletedCities', label: '완파 수' },
+                          { id: 'totalPlayTimeSec', label: '플레이타임' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setRankSortBy(opt.id)}
+                          className={`px-2.5 py-1 rounded-md cursor-pointer transition-colors ${
+                            rankSortBy === opt.id
+                              ? 'bg-orange-500 text-white'
+                              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    {onOpenRankingsModal && (
+                      <button
+                        type="button"
+                        onClick={onOpenRankingsModal}
+                        className="text-[11px] font-bold text-orange-600 dark:text-orange-300 hover:underline cursor-pointer"
+                      >
+                        상세 계급 · 전체 통계 보기 →
+                      </button>
+                    )}
+                  </div>
+
+                  {visibleRankings.length === 0 ? (
+                    <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                      {rankingsLoading
+                        ? '랭킹 정보를 불러오는 중입니다...'
+                        : '표시할 랭킹 기록이 없습니다.'}
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="border-b border-slate-200 dark:border-white/10 text-[11px] text-slate-500 dark:text-slate-400">
+                            <th className="py-2 pr-3 font-bold">순위</th>
+                            <th className="py-2 pr-3 font-bold">플레이어 · 계급</th>
+                            <th className="py-2 px-2 font-bold text-right">점수</th>
+                            <th className="py-2 px-2 font-bold text-right">타격</th>
+                            <th className="py-2 px-2 font-bold text-right">완파</th>
+                            <th className="py-2 px-2 font-bold text-right">건물</th>
+                            <th className="py-2 pl-2 font-bold text-right">플레이타임</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200/80 dark:divide-white/8">
+                          {visibleRankings.map((row, idx) => {
+                            const tier = getRankTierInfo(row.rankScore);
+                            const rankNum = idx + 1;
+                            return (
+                              <tr
+                                key={row.uid}
+                                className={
+                                  row.isMine
+                                    ? 'bg-orange-500/10'
+                                    : 'hover:bg-slate-50 dark:hover:bg-white/[0.03]'
+                                }
+                              >
+                                <td className="py-2 pr-3 font-mono-tabular font-extrabold">
+                                  <span
+                                    className={
+                                      rankNum === 1
+                                        ? 'text-amber-500 dark:text-amber-300'
+                                        : rankNum === 2
+                                          ? 'text-slate-600 dark:text-slate-200'
+                                          : rankNum === 3
+                                            ? 'text-amber-700 dark:text-amber-500'
+                                            : 'text-slate-400'
+                                    }
+                                  >
+                                    #{rankNum}
+                                  </span>
+                                </td>
+                                <td className="py-2 pr-3">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-bold text-slate-900 dark:text-white truncate max-w-[140px]">
+                                      {row.playerName}
+                                    </span>
+                                    {row.isMine && (
+                                      <span className="text-[10px] font-bold text-orange-500">
+                                        (나)
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className={`text-[10px] font-bold ${tier.textClass}`}>
+                                    {tier.label}
+                                  </div>
+                                </td>
+                                <td className="py-2 px-2 text-right font-mono-tabular font-extrabold text-amber-600 dark:text-amber-300">
+                                  {row.rankScore.toLocaleString('ko-KR')}
+                                </td>
+                                <td className="py-2 px-2 text-right font-mono-tabular text-slate-700 dark:text-slate-200">
+                                  {row.totalShotsFired.toLocaleString('ko-KR')}회
+                                </td>
+                                <td className="py-2 px-2 text-right font-mono-tabular font-bold text-emerald-600 dark:text-emerald-300">
+                                  {row.totalCompletedCities.toLocaleString('ko-KR')}
+                                </td>
+                                <td className="py-2 px-2 text-right font-mono-tabular text-slate-600 dark:text-slate-300">
+                                  {row.totalDestroyedBuildings.toLocaleString('ko-KR')}
+                                </td>
+                                <td className="py-2 pl-2 text-right font-mono-tabular text-sky-600 dark:text-sky-300">
+                                  {formatPlayTime(row.totalPlayTimeSec)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
                   )}
                 </div>
-              )}
-              {visibleRecords.length === 0 ? (
-                <div className="h-full flex flex-col items-center justify-center text-center py-6 px-4">
-                  <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">
-                    {publicRecordsLoading
-                      ? '파괴 기록을 불러오는 중입니다...'
-                      : searchQuery.trim()
-                        ? `'${searchQuery.trim()}' 검색 결과가 없습니다.`
-                        : recordFilter === 'mine'
-                          ? `아직 내 파괴 기록이 없습니다 (${displayLabel})`
-                          : '아직 등록된 파괴 기록이 없습니다'}
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    좌측 <span className="font-bold text-orange-500">start</span> 버튼을 눌러 도시를 파괴하면 나와 다른 플레이어의 기록이 이곳에 누적 표시됩니다.
-                  </p>
-                </div>
               ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                  {visibleRecords.map((item, idx) => {
-                    const ownerLabel = item.isMine
-                      ? item.playerName || displayLabel
-                      : item.playerName || '플레이어';
-                    return (
-                      <button
-                        key={item.recordId || `${item.cityId}-${idx}`}
-                        type="button"
-                        onClick={() => onStartGame(item)}
-                        className={`text-left rounded-xl p-3.5 border transition-colors cursor-pointer ${
-                          item.isMine
-                            ? 'bg-orange-500/[0.04] hover:bg-orange-500/[0.09] border-orange-400/40 dark:bg-[#181412] dark:hover:bg-[#221a15] dark:border-orange-500/40'
-                            : 'bg-slate-50 hover:bg-slate-100 border-slate-200 hover:border-sky-400/60 dark:bg-[#141822] dark:hover:bg-[#1b2130] dark:border-white/8 dark:hover:border-sky-400/50'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                              {item.cityName}
-                              {item.districtName ? ` · ${item.districtName}` : ''}
-                            </div>
-                            <div className="flex items-center gap-1.5 mt-0.5 text-[11px] truncate">
-                              <span
-                                className={`font-semibold truncate max-w-[130px] ${
-                                  item.isMine
-                                    ? 'text-orange-600 dark:text-orange-300'
-                                    : 'text-sky-600 dark:text-sky-300'
-                                }`}
-                              >
-                                {item.isMine ? `내 기록 · ${ownerLabel}` : ownerLabel}
+                <>
+                  {publicRecordsError && (
+                    <div className="mb-3 px-3 py-2 rounded-xl bg-red-500/10 border border-red-500/30 flex items-center justify-between gap-2 text-xs text-red-600 dark:text-red-300">
+                      <span>{publicRecordsError}</span>
+                      {onRefreshPublicRecords && (
+                        <button
+                          type="button"
+                          onClick={onRefreshPublicRecords}
+                          className="px-2 py-1 rounded bg-red-500 text-white font-bold cursor-pointer shrink-0"
+                        >
+                          다시 시도
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {visibleRecords.length === 0 ? (
+                    <div className="h-full flex flex-col items-center justify-center text-center py-6 px-4">
+                      <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">
+                        {publicRecordsLoading
+                          ? '파괴 기록을 불러오는 중입니다...'
+                          : searchQuery.trim()
+                            ? `'${searchQuery.trim()}' 검색 결과가 없습니다.`
+                            : recordFilter === 'mine'
+                              ? `아직 내 파괴 기록이 없습니다 (${displayLabel})`
+                              : '아직 등록된 파괴 기록이 없습니다'}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                        좌측 <span className="font-bold text-orange-500">start</span> 버튼을 눌러 도시를 파괴하면 나와 다른 플레이어의 기록이 이곳에 누적 표시됩니다.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      {visibleRecords.map((item, idx) => {
+                        const ownerLabel = item.isMine
+                          ? item.playerName || displayLabel
+                          : item.playerName || '플레이어';
+                        return (
+                          <button
+                            key={item.recordId || `${item.cityId}-${idx}`}
+                            type="button"
+                            onClick={() => onStartGame(item)}
+                            className={`text-left rounded-xl p-3.5 border transition-colors cursor-pointer ${
+                              item.isMine
+                                ? 'bg-orange-500/[0.04] hover:bg-orange-500/[0.09] border-orange-400/40 dark:bg-[#181412] dark:hover:bg-[#221a15] dark:border-orange-500/40'
+                                : 'bg-slate-50 hover:bg-slate-100 border-slate-200 hover:border-sky-400/60 dark:bg-[#141822] dark:hover:bg-[#1b2130] dark:border-white/8 dark:hover:border-sky-400/50'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                                  {item.cityName}
+                                  {item.districtName ? ` · ${item.districtName}` : ''}
+                                </div>
+                                <div className="flex items-center gap-1.5 mt-0.5 text-[11px] truncate">
+                                  <span
+                                    className={`font-semibold truncate max-w-[130px] ${
+                                      item.isMine
+                                        ? 'text-orange-600 dark:text-orange-300'
+                                        : 'text-sky-600 dark:text-sky-300'
+                                    }`}
+                                  >
+                                    {item.isMine ? `내 기록 · ${ownerLabel}` : ownerLabel}
+                                  </span>
+                                  <span className="text-slate-400 dark:text-slate-600">·</span>
+                                  <span className="text-slate-500 dark:text-slate-400 truncate">
+                                    {item.province}
+                                  </span>
+                                </div>
+                              </div>
+                              <span className="font-mono-tabular text-sm font-extrabold text-orange-600 dark:text-orange-400 shrink-0">
+                                {item.destructionPercent.toFixed(1)}%
                               </span>
-                              <span className="text-slate-400 dark:text-slate-600">·</span>
-                              <span className="text-slate-500 dark:text-slate-400 truncate">
-                                {item.province}
-                              </span>
                             </div>
-                          </div>
-                          <span className="font-mono-tabular text-sm font-extrabold text-orange-600 dark:text-orange-400 shrink-0">
-                            {item.destructionPercent.toFixed(1)}%
-                          </span>
-                        </div>
 
-                        <div className="mt-2.5 h-1.5 w-full rounded-sm bg-slate-200 dark:bg-black/50 overflow-hidden">
-                          <div
-                            className={`h-full ${item.isMine ? 'bg-orange-500' : 'bg-sky-500'}`}
-                            style={{ width: `${Math.min(100, Math.max(2, item.destructionPercent))}%` }}
-                          />
-                        </div>
+                            <div className="mt-2.5 h-1.5 w-full rounded-sm bg-slate-200 dark:bg-black/50 overflow-hidden">
+                              <div
+                                className={`h-full ${item.isMine ? 'bg-orange-500' : 'bg-sky-500'}`}
+                                style={{
+                                  width: `${Math.min(100, Math.max(2, item.destructionPercent))}%`,
+                                }}
+                              />
+                            </div>
 
-                        <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-mono-tabular">
-                          <span>
-                            붕괴 {item.destroyedBuildings} / {item.totalBuildings}동
-                          </span>
-                          <span>타격 {item.shotsFired}회</span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
+                            <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-mono-tabular">
+                              <span>
+                                붕괴 {item.destroyedBuildings} / {item.totalBuildings}동
+                              </span>
+                              <span>타격 {item.shotsFired}회</span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </section>

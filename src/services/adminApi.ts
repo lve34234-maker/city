@@ -48,8 +48,18 @@ export interface SessionHeartbeatResponse {
   hiddenRecordIds: string[];
 }
 
+export interface SessionStatsSummary {
+  totalShotsFired: number;
+  totalFpsHits: number;
+  totalCompletedCities: number;
+  totalDestroyedBuildings: number;
+  totalPlayTimeSec: number;
+  rankScore: number;
+}
+
 export interface LiveSessionEntry {
   sessionId: string;
+  deviceId?: string;
   uid: string | null;
   playerName: string;
   email: string | null;
@@ -60,6 +70,7 @@ export interface LiveSessionEntry {
   playMode: string;
   firstSeenAtMs: number;
   lastSeenAtMs: number;
+  statsSummary?: SessionStatsSummary;
 }
 
 export interface UserHistoryEntry {
@@ -77,6 +88,7 @@ export interface UserHistoryEntry {
   lastCity: string;
   lastPlayMode: string;
   isOnlineNow: boolean;
+  statsSummary?: SessionStatsSummary;
   activeBan: {
     id: string;
     type: BanType;
@@ -109,6 +121,7 @@ export interface AuditLogItem {
 
 export interface AdminOverviewData {
   ok: boolean;
+  mode?: 'server' | 'static';
   serverTimeMs: number;
   liveSessions: LiveSessionEntry[];
   userHistory: UserHistoryEntry[];
@@ -138,9 +151,32 @@ interface StaticAdminStore {
   userHistory: Record<string, UserHistoryEntry>;
   bans: BanEntry[];
   announcements: GlobalAnnouncementItem[];
+  kickedSessions?: Record<string, { kickedAtMs: number; reason: string }>;
+  directNotices?: Array<{
+    id: string;
+    targetSessionId: string | null;
+    targetUid: string | null;
+    targetIp: string | null;
+    message: string;
+    createdAtMs: number;
+    expiresAtMs: number;
+  }>;
   maintenance: MaintenanceState;
   hiddenRecordIds: string[];
   auditLogs: AuditLogItem[];
+}
+
+function appendStaticAudit(store: StaticAdminStore, action: string, detail: string) {
+  store.auditLogs.unshift({
+    id: `audit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    action: action.slice(0, 48),
+    detail: detail.slice(0, 240),
+    actorIp: cachedPublicIp || 'local-admin',
+    createdAtMs: Date.now(),
+  });
+  if (store.auditLogs.length > 100) {
+    store.auditLogs.length = 100;
+  }
 }
 
 function loadStaticStore(): StaticAdminStore {
@@ -149,6 +185,8 @@ function loadStaticStore(): StaticAdminStore {
     userHistory: {},
     bans: [],
     announcements: [],
+    kickedSessions: {},
+    directNotices: [],
     maintenance: {
       enabled: false,
       message: '현재 시스템 점검 및 업데이트가 진행 중입니다. 잠시 후 다시 접속해 주세요.',
@@ -166,6 +204,8 @@ function loadStaticStore(): StaticAdminStore {
       userHistory: parsed.userHistory || {},
       bans: Array.isArray(parsed.bans) ? parsed.bans : [],
       announcements: Array.isArray(parsed.announcements) ? parsed.announcements : [],
+      kickedSessions: parsed.kickedSessions || {},
+      directNotices: Array.isArray(parsed.directNotices) ? parsed.directNotices : [],
       maintenance: parsed.maintenance || fallback.maintenance,
       hiddenRecordIds: Array.isArray(parsed.hiddenRecordIds) ? parsed.hiddenRecordIds : [],
       auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
@@ -177,32 +217,94 @@ function loadStaticStore(): StaticAdminStore {
 
 function saveStaticStore(store: StaticAdminStore) {
   try {
+    const now = Date.now();
+    for (const [sid, sess] of Object.entries(store.liveSessions)) {
+      if (now - sess.lastSeenAtMs > 5 * 60_000) {
+        delete store.liveSessions[sid];
+      }
+    }
+    if (store.directNotices) {
+      store.directNotices = store.directNotices.filter((n) => n.expiresAtMs > now).slice(0, 40);
+    }
     localStorage.setItem(STATIC_STORE_KEY, JSON.stringify(store));
   } catch {
     // ignore storage quota errors
   }
 }
 
-async function resolveFallbackPublicIp(): Promise<string> {
-  if (cachedPublicIp) return cachedPublicIp;
+export function getCachedPublicIp(): string | null {
+  return isRealPublicIp(cachedPublicIp) ? cachedPublicIp : null;
+}
+
+function isRealPublicIp(ip: string | null | undefined): ip is string {
+  if (!ip || typeof ip !== 'string') return false;
+  const t = ip.trim();
+  if (
+    !t ||
+    t === 'unknown' ||
+    t === 'local-client' ||
+    t === '127.0.0.1' ||
+    t === '::1' ||
+    t === 'localhost' ||
+    t.startsWith('10.') ||
+    t.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(t)
+  ) {
+    return false;
+  }
+  return /^[0-9a-fA-F:.]{3,64}$/.test(t);
+}
+
+export async function resolvePublicClientIp(): Promise<string> {
+  if (isRealPublicIp(cachedPublicIp)) return cachedPublicIp;
   if (publicIpPromise) return publicIpPromise;
+
   publicIpPromise = (async () => {
-    try {
-      const r = await fetch('https://api.ipify.org?format=json', {
-        signal: AbortSignal.timeout(2500),
-      });
-      if (r.ok) {
-        const d = (await r.json()) as { ip?: string };
-        if (d.ip) {
-          cachedPublicIp = d.ip;
-          return d.ip;
-        }
+    const fetchJsonIp = async (url: string): Promise<string | null> => {
+      try {
+        const r = await fetch(url, { signal: AbortSignal.timeout(2500) });
+        if (!r.ok) return null;
+        const d = (await r.json()) as { ip?: string; ipAddress?: string };
+        const candidate = d.ip || d.ipAddress;
+        return isRealPublicIp(candidate) ? candidate : null;
+      } catch {
+        return null;
       }
-    } catch {
-      // ignore fallback IP error
+    };
+
+    const fetchCloudflareTraceIp = async (): Promise<string | null> => {
+      try {
+        const r = await fetch('https://www.cloudflare.com/cdn-cgi/trace', {
+          signal: AbortSignal.timeout(2500),
+        });
+        if (!r.ok) return null;
+        const txt = await r.text();
+        const m = txt.match(/^ip=([^\r\n]+)/m);
+        const candidate = m?.[1]?.trim();
+        return isRealPublicIp(candidate) ? candidate : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const candidates = await Promise.all([
+      fetchCloudflareTraceIp(),
+      fetchJsonIp('https://api64.ipify.org?format=json'),
+      fetchJsonIp('https://api.ipify.org?format=json'),
+      fetchJsonIp('https://api.seeip.org/jsonip'),
+      fetchJsonIp('https://ipwho.is/'),
+    ]);
+
+    const found = candidates.find((ip): ip is string => Boolean(ip));
+    if (found) {
+      cachedPublicIp = found;
+      return found;
     }
-    return 'local-client';
-  })();
+    return 'unknown';
+  })().finally(() => {
+    publicIpPromise = null;
+  });
+
   return publicIpPromise;
 }
 
@@ -269,38 +371,50 @@ export function getOrCreateDeviceId(): string {
   }
 }
 
-export async function sendSessionHeartbeat(params: {
-  sessionId: string;
-  deviceId?: string;
-  uid?: string | null;
-  email?: string | null;
-  playerName: string;
-  isAuthenticated: boolean;
-  currentCity: string;
-  playMode: string;
-  event?: 'login' | 'ping';
-}): Promise<SessionHeartbeatResponse | null> {
-  try {
-    const res = await fetch('/api/session/heartbeat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
-    });
-    const ct = res.headers.get('content-type') || '';
-    if (res.ok && ct.includes('application/json')) {
-      return (await res.json()) as SessionHeartbeatResponse;
-    }
-  } catch {
-    // Fall through to static/offline session fallback
-  }
+function mergeStatsSummary(
+  a?: SessionStatsSummary,
+  b?: SessionStatsSummary
+): SessionStatsSummary | undefined {
+  if (!a && !b) return undefined;
+  return {
+    totalShotsFired: Math.max(a?.totalShotsFired || 0, b?.totalShotsFired || 0),
+    totalFpsHits: Math.max(a?.totalFpsHits || 0, b?.totalFpsHits || 0),
+    totalCompletedCities: Math.max(a?.totalCompletedCities || 0, b?.totalCompletedCities || 0),
+    totalDestroyedBuildings: Math.max(
+      a?.totalDestroyedBuildings || 0,
+      b?.totalDestroyedBuildings || 0
+    ),
+    totalPlayTimeSec: Math.max(a?.totalPlayTimeSec || 0, b?.totalPlayTimeSec || 0),
+    rankScore: Math.max(a?.rankScore || 0, b?.rankScore || 0),
+  };
+}
 
-  const now = Date.now();
-  const ip = await resolveFallbackPublicIp();
+function recordStaticMirrorSession(
+  params: {
+    sessionId: string;
+    deviceId?: string;
+    uid?: string | null;
+    email?: string | null;
+    playerName: string;
+    isAuthenticated: boolean;
+    currentCity: string;
+    playMode: string;
+    event?: 'login' | 'ping';
+    statsSummary?: SessionStatsSummary;
+  },
+  ip: string,
+  now: number
+): StaticAdminStore {
   const store = loadStaticStore();
-  const accountKey = params.uid ? `uid_${params.uid}` : `guest_${params.deviceId || params.sessionId}`;
+  const deviceId = params.deviceId || params.sessionId;
+  const accountKey = params.uid ? `uid_${params.uid}` : `guest_${deviceId}`;
   const prevSess = store.liveSessions[params.sessionId];
+  const prevHist = store.userHistory[accountKey];
+  const mergedStats = mergeStatsSummary(params.statsSummary, prevHist?.statsSummary);
+
   store.liveSessions[params.sessionId] = {
     sessionId: params.sessionId,
+    deviceId,
     uid: params.uid || null,
     playerName: params.playerName,
     email: params.email || null,
@@ -311,18 +425,27 @@ export async function sendSessionHeartbeat(params: {
     playMode: params.playMode,
     firstSeenAtMs: prevSess?.firstSeenAtMs || now,
     lastSeenAtMs: now,
+    statsSummary: mergedStats,
   };
-  const prevHist = store.userHistory[accountKey];
+  const resolvedIp =
+    ip !== 'unknown' && ip !== 'local-client'
+      ? ip
+      : prevHist?.lastIp && prevHist.lastIp !== 'unknown'
+        ? prevHist.lastIp
+        : 'unknown';
   const ips = new Set(prevHist?.ipHistory || []);
-  ips.add(ip);
+  if (resolvedIp !== 'unknown') {
+    ips.delete(resolvedIp);
+    ips.add(resolvedIp);
+  }
   store.userHistory[accountKey] = {
     accountKey,
     uid: params.uid || null,
     playerName: params.playerName,
     email: params.email || prevHist?.email || null,
     isAuthenticated: params.isAuthenticated,
-    lastIp: ip,
-    ipHistory: Array.from(ips).slice(-10),
+    lastIp: resolvedIp,
+    ipHistory: Array.from(ips).slice(-15),
     loginCount: (prevHist?.loginCount || 0) + (!prevHist || params.event === 'login' ? 1 : 0),
     firstLoginAtMs: prevHist?.firstLoginAtMs || now,
     lastLoginAtMs: params.event === 'login' ? now : prevHist?.lastLoginAtMs || now,
@@ -330,9 +453,54 @@ export async function sendSessionHeartbeat(params: {
     lastCity: params.currentCity,
     lastPlayMode: params.playMode,
     isOnlineNow: true,
+    statsSummary: mergedStats,
     activeBan: null,
   };
   saveStaticStore(store);
+  return store;
+}
+
+export async function sendSessionHeartbeat(params: {
+  sessionId: string;
+  deviceId?: string;
+  uid?: string | null;
+  email?: string | null;
+  playerName: string;
+  isAuthenticated: boolean;
+  currentCity: string;
+  playMode: string;
+  event?: 'login' | 'ping';
+  statsSummary?: SessionStatsSummary;
+}): Promise<SessionHeartbeatResponse | null> {
+  if (!isRealPublicIp(cachedPublicIp)) {
+    void resolvePublicClientIp();
+  }
+
+  try {
+    const res = await fetch('/api/session/heartbeat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...params,
+        reportedPublicIp: isRealPublicIp(cachedPublicIp) ? cachedPublicIp : undefined,
+      }),
+    });
+    const ct = res.headers.get('content-type') || '';
+    if (res.ok && ct.includes('application/json')) {
+      const serverResp = (await res.json()) as SessionHeartbeatResponse;
+      if (isRealPublicIp(serverResp.ip)) {
+        cachedPublicIp = serverResp.ip;
+      }
+      recordStaticMirrorSession(params, serverResp.ip, serverResp.serverTimeMs || Date.now());
+      return serverResp;
+    }
+  } catch {
+    // Fall through to static/offline session fallback
+  }
+
+  const now = Date.now();
+  const ip = await resolvePublicClientIp();
+  const store = recordStaticMirrorSession(params, ip, now);
 
   const matchedBan =
     store.bans.find(
@@ -341,6 +509,14 @@ export async function sendSessionHeartbeat(params: {
         (!b.expiresAtMs || b.expiresAtMs > now) &&
         ((b.targetIp && b.targetIp === ip) || (b.targetUid && params.uid && b.targetUid === params.uid))
     ) || null;
+  const kickInfo = store.kickedSessions?.[params.sessionId] || null;
+  const matchingDirect = (store.directNotices || []).filter(
+    (n) =>
+      n.expiresAtMs > now &&
+      ((n.targetSessionId && n.targetSessionId === params.sessionId) ||
+        (n.targetUid && params.uid && n.targetUid === params.uid) ||
+        (n.targetIp && ip !== 'unknown' && n.targetIp === ip))
+  );
 
   return {
     ok: true,
@@ -357,12 +533,17 @@ export async function sendSessionHeartbeat(params: {
           createdAtMs: matchedBan.createdAtMs,
         }
       : null,
-    kicked: false,
-    kickReason: null,
+    kicked: Boolean(kickInfo),
+    kickReason: kickInfo?.reason || null,
     announcements: store.announcements.filter(
       (a) => a.active && a.scheduledAtMs <= now && (!a.expiresAtMs || a.expiresAtMs > now)
     ),
-    directNotices: [],
+    directNotices: matchingDirect.map((d) => ({
+      id: d.id,
+      message: d.message,
+      createdAtMs: d.createdAtMs,
+      expiresAtMs: d.expiresAtMs,
+    })),
     maintenance: store.maintenance,
     hiddenRecordIds: store.hiddenRecordIds,
   };
@@ -487,19 +668,30 @@ export async function fetchAdminOverview(token: string): Promise<AdminOverviewDa
   }
   const now = Date.now();
   const store = loadStaticStore();
+  let changed = false;
+  for (const ban of store.bans) {
+    if (ban.active && ban.expiresAtMs && ban.expiresAtMs <= now) {
+      ban.active = false;
+      changed = true;
+    }
+  }
+  if (changed) saveStaticStore(store);
+
   const liveSessions = Object.values(store.liveSessions).filter(
     (s) => now - s.lastSeenAtMs <= 45_000
   );
   const liveKeys = new Set(
-    liveSessions.map((s) => (s.uid ? `uid_${s.uid}` : `guest_${s.sessionId}`))
+    liveSessions.map((s) => (s.uid ? `uid_${s.uid}` : `guest_${s.deviceId || s.sessionId}`))
   );
   const userHistory = Object.values(store.userHistory).map((u) => {
+    const ipSet = new Set(u.ipHistory || []);
+    if (u.lastIp && u.lastIp !== 'unknown') ipSet.add(u.lastIp);
     const activeBan =
       store.bans.find(
         (b) =>
           b.active &&
           (!b.expiresAtMs || b.expiresAtMs > now) &&
-          ((b.targetIp && b.targetIp === u.lastIp) || (b.targetUid && u.uid && b.targetUid === u.uid))
+          ((b.targetIp && ipSet.has(b.targetIp)) || (b.targetUid && u.uid && b.targetUid === u.uid))
       ) || null;
     return {
       ...u,
@@ -516,6 +708,7 @@ export async function fetchAdminOverview(token: string): Promise<AdminOverviewDa
   });
   return {
     ok: true,
+    mode: 'static',
     serverTimeMs: now,
     liveSessions,
     userHistory,
@@ -563,6 +756,11 @@ export async function createAdminBan(
     createdByIp: cachedPublicIp || 'local-admin',
   };
   store.bans.unshift(ban);
+  appendStaticAudit(
+    store,
+    'BAN_CREATE',
+    `[${ban.type.toUpperCase()}] ${ban.targetName || ban.targetIp || ban.targetUid} (${ban.reason})`
+  );
   saveStaticStore(store);
   return { ok: true, ban };
 }
@@ -578,6 +776,11 @@ export async function revokeAdminBan(token: string, banId: string): Promise<{ ok
   if (b) {
     b.active = false;
     b.unbannedAtMs = Date.now();
+    appendStaticAudit(
+      store,
+      'BAN_REVOKE',
+      `[${b.type.toUpperCase()}] ${b.targetName || b.targetIp || b.targetUid} 차단 해제`
+    );
     saveStaticStore(store);
   }
   return { ok: true };
@@ -594,6 +797,7 @@ export async function deleteAdminBanRecord(
   }
   const store = loadStaticStore();
   store.bans = store.bans.filter((b) => b.id !== banId);
+  appendStaticAudit(store, 'BAN_DELETE', `차단 이력 삭제 (${banId})`);
   saveStaticStore(store);
   return { ok: true };
 }
@@ -610,7 +814,14 @@ export async function kickLiveSession(
     });
   }
   const store = loadStaticStore();
+  const kickedName = store.liveSessions[sessionId]?.playerName || sessionId;
   delete store.liveSessions[sessionId];
+  store.kickedSessions = store.kickedSessions || {};
+  store.kickedSessions[sessionId] = {
+    kickedAtMs: Date.now(),
+    reason: reason || '관리자에 의해 접속이 강제 종료되었습니다.',
+  };
+  appendStaticAudit(store, 'SESSION_KICK', `강제 퇴장: ${kickedName}`);
   saveStaticStore(store);
   return { ok: true };
 }
@@ -630,6 +841,24 @@ export async function sendDirectSessionNotice(
       body: JSON.stringify(payload),
     });
   }
+  const now = Date.now();
+  const store = loadStaticStore();
+  store.directNotices = store.directNotices || [];
+  store.directNotices.unshift({
+    id: `dn_${now}_${Math.random().toString(36).slice(2, 6)}`,
+    targetSessionId: payload.targetSessionId || null,
+    targetUid: payload.targetUid || null,
+    targetIp: payload.targetIp || null,
+    message: payload.message,
+    createdAtMs: now,
+    expiresAtMs: now + 90_000,
+  });
+  appendStaticAudit(
+    store,
+    'DIRECT_NOTICE',
+    `개별 알림 (${payload.targetIp || payload.targetUid || payload.targetSessionId}): ${payload.message}`
+  );
+  saveStaticStore(store);
   return { ok: true };
 }
 
@@ -663,6 +892,7 @@ export async function createAdminAnnouncement(
   };
   const store = loadStaticStore();
   store.announcements.unshift(ann);
+  appendStaticAudit(store, 'ANNOUNCEMENT_CREATE', `${ann.title}: ${ann.message}`);
   saveStaticStore(store);
   return { ok: true, announcement: ann };
 }
@@ -683,6 +913,7 @@ export async function updateAdminAnnouncement(
   if (ann) {
     if (typeof payload.active === 'boolean') ann.active = payload.active;
     if (typeof payload.scheduledAtMs === 'number') ann.scheduledAtMs = payload.scheduledAtMs;
+    appendStaticAudit(store, 'ANNOUNCEMENT_UPDATE', `${ann.title} 상태 변경`);
     saveStaticStore(store);
   }
   return { ok: true };
@@ -699,6 +930,7 @@ export async function deleteAdminAnnouncement(
   }
   const store = loadStaticStore();
   store.announcements = store.announcements.filter((a) => a.id !== id);
+  appendStaticAudit(store, 'ANNOUNCEMENT_DELETE', `공지 삭제 (${id})`);
   saveStaticStore(store);
   return { ok: true };
 }
@@ -719,6 +951,7 @@ export async function updateMaintenanceMode(
     message: payload.message,
     updatedAtMs: Date.now(),
   };
+  appendStaticAudit(store, 'MAINTENANCE_TOGGLE', `점검 모드 ${payload.enabled ? '활성화' : '해제'}`);
   saveStaticStore(store);
   return { ok: true, maintenance: store.maintenance };
 }
@@ -739,6 +972,23 @@ export async function moderatePublicRecordVisibility(
   if (hide) next.add(recordId);
   else next.delete(recordId);
   store.hiddenRecordIds = Array.from(next);
+  appendStaticAudit(store, 'RECORD_MODERATE', `기록 ${hide ? '숨김' : '복구'}: ${recordId}`);
   saveStaticStore(store);
   return { ok: true, hiddenRecordIds: store.hiddenRecordIds };
 }
+
+export async function clearAdminAuditLogs(
+  token: string
+): Promise<{ ok: boolean; auditLogs: AuditLogItem[] }> {
+  if (!isStaticToken(token)) {
+    return adminRequest(token, '/api/admin/audit/clear', {
+      method: 'POST',
+    });
+  }
+  const store = loadStaticStore();
+  store.auditLogs = [];
+  appendStaticAudit(store, 'AUDIT_CLEAR', '이전 감사 로그 기록 정리됨');
+  saveStaticStore(store);
+  return { ok: true, auditLogs: store.auditLogs };
+}
+

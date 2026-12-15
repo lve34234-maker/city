@@ -55,9 +55,17 @@
           "type": "object",
           "description": "Per-category volume map (explosion, laser, gunfire, creature, vehicle) in 0..1"
         },
+        "email": {
+          "type": "string",
+          "maxLength": 120
+        },
         "lastIp": {
           "type": "string",
           "maxLength": 64
+        },
+        "ipHistory": {
+          "type": "array",
+          "description": "Bounded recent IP addresses (max 15)"
         },
         "loginCount": {
           "type": "integer"
@@ -65,6 +73,18 @@
         "lastLoginAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastCity": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "lastPlayMode": {
+          "type": "string",
+          "maxLength": 32
         },
         "createdAt": {
           "type": "string",
@@ -280,6 +300,66 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PlayerRanking": {
+      "title": "PlayerRanking",
+      "description": "Public player leaderboard summary without PII (hits, completed demolitions, buildings, playtime, rank score).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "playerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "totalShotsFired": {
+          "type": "integer"
+        },
+        "totalFpsHits": {
+          "type": "integer"
+        },
+        "totalCompletedCities": {
+          "type": "integer"
+        },
+        "totalDestroyedBuildings": {
+          "type": "integer"
+        },
+        "maxDestructionPercent": {
+          "type": "number"
+        },
+        "totalPlayTimeSec": {
+          "type": "integer"
+        },
+        "rankScore": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "playerName",
+        "totalShotsFired",
+        "totalFpsHits",
+        "totalCompletedCities",
+        "totalDestroyedBuildings",
+        "maxDestructionPercent",
+        "totalPlayTimeSec",
+        "rankScore",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -302,6 +382,10 @@
     "/announcements/{announcementId}": {
       "schema": { "$ref": "#/entities/GlobalAnnouncement" },
       "description": "Global announcements writable only by admins and readable when active."
+    },
+    "/playerRankings/{userId}": {
+      "schema": { "$ref": "#/entities/PlayerRanking" },
+      "description": "Public player cumulative rank statistics without PII."
     }
   }
 }

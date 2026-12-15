@@ -14,6 +14,7 @@ import {
   RotateCcw,
   Settings,
   Sun,
+  Trophy,
   Volume2,
   VolumeX,
   X,
@@ -66,6 +67,7 @@ interface CompactUiSidebarProps {
   soundMuted: boolean;
   onToggleMute: () => void;
   onOpenSettings: () => void;
+  onOpenRankings?: () => void;
   onReturnToLobby: () => void;
   onEnterFpsMode: () => void;
 }
@@ -103,6 +105,7 @@ export const CompactUiSidebar: React.FC<CompactUiSidebarProps> = ({
   soundMuted,
   onToggleMute,
   onOpenSettings,
+  onOpenRankings,
   onReturnToLobby,
   onEnterFpsMode,
 }) => {
@@ -656,17 +659,34 @@ export const CompactUiSidebar: React.FC<CompactUiSidebarProps> = ({
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onReturnToLobby();
-                  }}
-                  className="w-full flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#152036] dark:hover:bg-[#1d2c4a] border border-slate-200 dark:border-white/10 text-xs font-bold cursor-pointer"
-                >
-                  <Home className="w-3.5 h-3.5 text-orange-500" />
-                  <span>타이틀 로비로 나가기</span>
-                </button>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {onOpenRankings && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenRankings();
+                      }}
+                      className="flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-600 dark:text-amber-300 text-xs font-bold cursor-pointer"
+                    >
+                      <Trophy className="w-3.5 h-3.5" />
+                      <span>전체 랭킹</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onReturnToLobby();
+                    }}
+                    className={`flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#152036] dark:hover:bg-[#1d2c4a] border border-slate-200 dark:border-white/10 text-xs font-bold cursor-pointer ${
+                      onOpenRankings ? '' : 'col-span-2'
+                    }`}
+                  >
+                    <Home className="w-3.5 h-3.5 text-orange-500" />
+                    <span>타이틀 로비</span>
+                  </button>
+                </div>
               </section>
             </div>
           </aside>

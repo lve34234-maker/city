@@ -10,6 +10,7 @@ import {
   Clock,
   Copy,
   Database,
+  Download,
   Globe,
   History,
   LogOut,
@@ -23,18 +24,22 @@ import {
   ShieldCheck,
   ShieldOff,
   Trash2,
+  Trophy,
   UserCheck,
   UserX,
   Users,
   Wifi,
   Wrench,
 } from 'lucide-react';
-import { DestroyedCityEntry } from '../types/city';
+import { DestroyedCityEntry, PlayerRankingEntry } from '../types/city';
 import {
   AdminOverviewData,
   BanType,
+  GlobalAnnouncementItem,
+  LiveSessionEntry,
   NoticeSeverity,
   UserHistoryEntry,
+  clearAdminAuditLogs,
   createAdminAnnouncement,
   createAdminBan,
   deleteAdminAnnouncement,
@@ -47,14 +52,27 @@ import {
   updateAdminAnnouncement,
   updateMaintenanceMode,
 } from '../services/adminApi';
-import { FirestoreAdminUserSummary, loadAllUsersForAdmin } from '../services/userRecords';
+import {
+  FirestoreAdminUserSummary,
+  deleteAnnouncementFromFirestore,
+  loadAllUsersForAdmin,
+  loadAnnouncementsFromFirestore,
+  saveAnnouncementToFirestore,
+  updateAnnouncementInFirestore,
+} from '../services/userRecords';
+import { formatPlayTime, getRankTierInfo } from '../utils/ranking';
 
 interface AdminDashboardProps {
   adminToken: string;
+  adminUid?: string | null;
   currentIp: string;
   publicRecords: DestroyedCityEntry[];
+  rankings: PlayerRankingEntry[];
   canDeleteFirestorePublicRecords: boolean;
+  onRequestAdminGoogleLogin?: () => void;
   onDeleteFirestoreRecord?: (recordId: string) => Promise<void>;
+  onDeleteRankingRecord?: (uid: string) => Promise<void>;
+  onRefreshRankings?: () => void;
   onHiddenRecordsUpdated?: (hiddenIds: string[]) => void;
   onAdminActionSynced?: () => void;
   onAuthExpired?: () => void;
@@ -98,12 +116,43 @@ function toDatetimeLocalValue(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function parseDeviceLabel(ua: string | undefined): string {
+  if (!ua) return '알 수 없는 기기';
+  if (ua === 'Firestore Presence') return 'Firestore 원격 동기화';
+  const os = ua.includes('Android')
+    ? 'Android'
+    : ua.includes('iPhone') || ua.includes('iPad')
+      ? 'iOS'
+      : ua.includes('Windows')
+        ? 'Windows'
+        : ua.includes('Mac OS')
+          ? 'macOS'
+          : ua.includes('Linux')
+            ? 'Linux'
+            : '기타 OS';
+  const browser = ua.includes('Edg/')
+    ? 'Edge'
+    : ua.includes('Chrome/')
+      ? 'Chrome'
+      : ua.includes('Safari/') && !ua.includes('Chrome/')
+        ? 'Safari'
+        : ua.includes('Firefox/')
+          ? 'Firefox'
+          : 'Browser';
+  return `${os} · ${browser}`;
+}
+
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   adminToken,
+  adminUid = null,
   currentIp,
   publicRecords,
+  rankings,
   canDeleteFirestorePublicRecords,
+  onRequestAdminGoogleLogin,
   onDeleteFirestoreRecord,
+  onDeleteRankingRecord,
+  onRefreshRankings,
   onHiddenRecordsUpdated,
   onAdminActionSynced,
   onAuthExpired,
@@ -114,6 +163,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [activeTab, setActiveTab] = useState<AdminTab>('live');
   const [overview, setOverview] = useState<AdminOverviewData | null>(null);
   const [firestoreUsers, setFirestoreUsers] = useState<FirestoreAdminUserSummary[]>([]);
+  const [firestoreAnnouncements, setFirestoreAnnouncements] = useState<GlobalAnnouncementItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -178,6 +228,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }, 3200);
   }, []);
 
+  const handleMutationError = useCallback((err: unknown, fallback: string) => {
+    const msg = err instanceof Error ? err.message : fallback;
+    if (msg.includes('401') || msg.includes('만료') || msg.includes('유효하지 않습니다')) {
+      onAuthExpiredRef.current?.();
+      return;
+    }
+    setError(msg);
+  }, []);
+
   const loadOverview = useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
@@ -210,8 +269,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   );
 
   useEffect(() => {
-    if (!canDeleteFirestorePublicRecords) return;
-    void loadAllUsersForAdmin().then(setFirestoreUsers);
+    if (!canDeleteFirestorePublicRecords) {
+      setFirestoreUsers([]);
+      setFirestoreAnnouncements([]);
+      return;
+    }
+    const loadFs = () => {
+      void loadAllUsersForAdmin().then(setFirestoreUsers).catch(() => {});
+      void loadAnnouncementsFromFirestore(true).then(setFirestoreAnnouncements).catch(() => {});
+    };
+    loadFs();
+    const fsPoll = window.setInterval(loadFs, 12_000);
+    return () => window.clearInterval(fsPoll);
   }, [canDeleteFirestorePublicRecords]);
 
   useEffect(() => {
@@ -306,7 +375,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await loadOverview(true);
       onAdminActionSyncedRef.current?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '차단 등록에 실패했습니다.');
+      handleMutationError(err, '차단 등록에 실패했습니다.');
     } finally {
       setBanSubmitting(false);
     }
@@ -337,7 +406,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await loadOverview(true);
       onAdminActionSyncedRef.current?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '제재 적용 실패');
+      handleMutationError(err, '제재 적용 실패');
     }
   };
 
@@ -348,7 +417,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await loadOverview(true);
       onAdminActionSyncedRef.current?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '차단 해제 실패');
+      handleMutationError(err, '차단 해제 실패');
     }
   };
 
@@ -359,7 +428,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await loadOverview(true);
       onAdminActionSyncedRef.current?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '차단 기록 삭제 실패');
+      handleMutationError(err, '차단 기록 삭제 실패');
     }
   };
 
@@ -370,7 +439,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await loadOverview(true);
       onAdminActionSyncedRef.current?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '강제 퇴장 실패');
+      handleMutationError(err, '강제 퇴장 실패');
     }
   };
 
@@ -390,7 +459,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await loadOverview(true);
       onAdminActionSyncedRef.current?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '알림 전송 실패');
+      handleMutationError(err, '알림 전송 실패');
     }
   };
 
@@ -410,13 +479,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     setAnnSubmitting(true);
     try {
-      await createAdminAnnouncement(adminToken, {
+      const created = await createAdminAnnouncement(adminToken, {
         title: annTitle.trim() || '전체 공지',
         message: annMessage.trim(),
         severity: annSeverity,
         scheduledAtMs,
         durationMinutes: annDurationMins > 0 ? annDurationMins : undefined,
       });
+      if (canDeleteFirestorePublicRecords && adminUid && created.announcement) {
+        try {
+          await saveAnnouncementToFirestore(adminUid, created.announcement);
+          setFirestoreAnnouncements(await loadAnnouncementsFromFirestore(true));
+        } catch (fsErr) {
+          console.warn('Firestore announcement mirror skipped:', fsErr);
+        }
+      }
       setAnnMessage('');
       showToast(
         annMode === 'scheduled' && scheduledAtMs > Date.now() + 5000
@@ -426,9 +503,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await loadOverview(true);
       onAdminActionSyncedRef.current?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '공지 등록 실패');
+      handleMutationError(err, '공지 등록 실패');
     } finally {
       setAnnSubmitting(false);
+    }
+  };
+
+  const handleToggleAnnouncement = async (ann: GlobalAnnouncementItem) => {
+    try {
+      const nextActive = !ann.active;
+      await updateAdminAnnouncement(adminToken, ann.id, { active: nextActive });
+      if (canDeleteFirestorePublicRecords) {
+        await updateAnnouncementInFirestore(ann.id, { active: nextActive }).catch(() => {});
+        setFirestoreAnnouncements(await loadAnnouncementsFromFirestore(true));
+      }
+      showToast(nextActive ? '공지가 재개되었습니다.' : '공지가 일시 중지되었습니다.');
+      await loadOverview(true);
+      onAdminActionSyncedRef.current?.();
+    } catch (err) {
+      handleMutationError(err, '공지 상태 변경 실패');
+    }
+  };
+
+  const handleDeleteAnnouncement = async (annId: string) => {
+    try {
+      await deleteAdminAnnouncement(adminToken, annId);
+      if (canDeleteFirestorePublicRecords) {
+        await deleteAnnouncementFromFirestore(annId).catch(() => {});
+        setFirestoreAnnouncements(await loadAnnouncementsFromFirestore(true));
+      }
+      showToast('공지가 삭제되었습니다.');
+      await loadOverview(true);
+      onAdminActionSyncedRef.current?.();
+    } catch (err) {
+      handleMutationError(err, '공지 삭제 실패');
     }
   };
 
@@ -444,37 +552,180 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       await loadOverview(true);
       onAdminActionSyncedRef.current?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '점검 모드 변경 실패');
+      handleMutationError(err, '점검 모드 변경 실패');
     }
   };
 
+  const handleModerateRecord = async (recId: string, hide: boolean) => {
+    try {
+      await moderatePublicRecordVisibility(adminToken, recId, hide);
+      showToast(hide ? '로비 목록에서 숨김 처리했습니다.' : '로비 목록에 다시 복구했습니다.');
+      await loadOverview(true);
+      onAdminActionSyncedRef.current?.();
+    } catch (err) {
+      handleMutationError(err, '기록 공개 상태 변경 실패');
+    }
+  };
+
+  const handleDeleteRecordPermanent = async (recId: string) => {
+    if (!onDeleteFirestoreRecord) return;
+    try {
+      await onDeleteFirestoreRecord(recId);
+      showToast('DB에서 파괴 기록이 영구 삭제되었습니다.');
+      onRefreshPublicRecords?.();
+    } catch (err) {
+      handleMutationError(err, 'DB 파괴 기록 삭제 실패');
+    }
+  };
+
+  const handleDeleteRankingPermanent = async (uid: string, name: string) => {
+    if (!onDeleteRankingRecord) return;
+    try {
+      await onDeleteRankingRecord(uid);
+      showToast(`${name} 랭킹 기록이 삭제되었습니다.`);
+      onRefreshRankings?.();
+    } catch (err) {
+      handleMutationError(err, '랭킹 기록 삭제 실패');
+    }
+  };
+
+  const handleClearAuditLogs = async () => {
+    try {
+      await clearAdminAuditLogs(adminToken);
+      showToast('이전 감사 로그가 정리되었습니다.');
+      await loadOverview(true);
+    } catch (err) {
+      handleMutationError(err, '감사 로그 정리 실패');
+    }
+  };
+
+  const handleExportSnapshot = () => {
+    const snapshot = {
+      exportedAt: new Date().toISOString(),
+      mode: overview?.mode || 'server',
+      liveSessions: mergedLiveSessions,
+      userHistory: mergedUserHistory,
+      bans: overview?.bans || [],
+      announcements: mergedAnnouncements,
+      rankings,
+      auditLogs: overview?.auditLogs || [],
+    };
+    const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `admin-snapshot-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('관리자 운영 데이터 JSON 파일이 저장되었습니다.');
+  };
+
   const mergedUserHistory = useMemo(() => {
-    const base: UserHistoryEntry[] = [...(overview?.userHistory || [])];
-    const seenUids = new Set(base.map((u) => u.uid).filter(Boolean));
-    for (const fu of firestoreUsers) {
-      if (seenUids.has(fu.uid)) continue;
-      seenUids.add(fu.uid);
-      const matchingBan =
+    const byKey = new Map<string, UserHistoryEntry>();
+    for (const u of overview?.userHistory || []) {
+      byKey.set(u.accountKey, { ...u, ipHistory: [...(u.ipHistory || [])] });
+    }
+
+    const resolveBanFor = (uid: string | null, ip: string, ipList: string[] = []) => {
+      const candidateIps = new Set(ipList.filter((x) => x && x !== 'unknown' && x !== 'local-client'));
+      if (ip && ip !== 'unknown' && ip !== 'local-client') candidateIps.add(ip);
+      return (
         (overview?.bans || []).find(
           (b) =>
             b.active &&
             (!b.expiresAtMs || b.expiresAtMs > nowMs) &&
-            ((b.targetUid && b.targetUid === fu.uid) ||
-              (b.targetIp && fu.lastIp !== 'unknown' && b.targetIp === fu.lastIp))
-        ) || null;
-      base.push({
-        accountKey: `uid_${fu.uid}`,
-        uid: fu.uid,
-        playerName: fu.nickname,
+            ((b.targetUid && uid && b.targetUid === uid) ||
+              (b.targetIp && candidateIps.has(b.targetIp)))
+        ) || null
+      );
+    };
+
+    // 1. Merge verified Firestore users (/users collection — works across Dev, Shared, and GitHub Pages!)
+    for (const fu of firestoreUsers) {
+      const key = `uid_${fu.uid}`;
+      const existing = byKey.get(key);
+      const isOnlineFirestore = fu.lastSeenAtMs > 0 && nowMs - fu.lastSeenAtMs <= 90_000;
+      if (existing) {
+        const mergedIpSet = new Set<string>(existing.ipHistory || []);
+        for (const hIp of fu.ipHistory || []) {
+          if (hIp && hIp !== 'unknown') mergedIpSet.add(hIp);
+        }
+        if (fu.lastIp !== 'unknown') mergedIpSet.add(fu.lastIp);
+        const bestIp =
+          existing.lastIp && existing.lastIp !== 'unknown' && existing.lastIp !== 'local-client'
+            ? existing.lastIp
+            : fu.lastIp;
+        const mergedIps = Array.from(mergedIpSet).slice(-15);
+        const bestSeen = Math.max(existing.lastSeenAtMs || 0, fu.lastSeenAtMs || 0);
+        const bestBan = existing.activeBan || resolveBanFor(fu.uid, bestIp, mergedIps);
+        byKey.set(key, {
+          ...existing,
+          playerName: fu.nickname || existing.playerName,
+          email: existing.email || fu.email,
+          lastIp: bestIp,
+          ipHistory: mergedIps,
+          loginCount: Math.max(existing.loginCount || 0, fu.loginCount || 1),
+          lastLoginAtMs: Math.max(existing.lastLoginAtMs || 0, fu.lastLoginAtMs || 0),
+          lastSeenAtMs: bestSeen,
+          lastCity: existing.lastCity && existing.lastCity !== '-' ? existing.lastCity : fu.lastCity,
+          isOnlineNow: existing.isOnlineNow || isOnlineFirestore,
+          activeBan: bestBan
+            ? {
+                id: bestBan.id,
+                type: bestBan.type,
+                reason: bestBan.reason,
+                expiresAtMs: bestBan.expiresAtMs,
+              }
+            : null,
+        });
+      } else {
+        const matchingBan = resolveBanFor(fu.uid, fu.lastIp, fu.ipHistory);
+        byKey.set(key, {
+          accountKey: key,
+          uid: fu.uid,
+          playerName: fu.nickname,
+          email: fu.email,
+          isAuthenticated: true,
+          lastIp: fu.lastIp,
+          ipHistory: fu.ipHistory.length > 0 ? fu.ipHistory : fu.lastIp !== 'unknown' ? [fu.lastIp] : [],
+          loginCount: fu.loginCount,
+          firstLoginAtMs: fu.createdAtMs || fu.lastLoginAtMs || fu.lastSeenAtMs,
+          lastLoginAtMs: fu.lastLoginAtMs || fu.lastSeenAtMs,
+          lastSeenAtMs: fu.lastSeenAtMs || fu.lastLoginAtMs,
+          lastCity: fu.lastCity || '-',
+          lastPlayMode: fu.lastPlayMode || 'destruction',
+          isOnlineNow: isOnlineFirestore,
+          activeBan: matchingBan
+            ? {
+                id: matchingBan.id,
+                type: matchingBan.type,
+                reason: matchingBan.reason,
+                expiresAtMs: matchingBan.expiresAtMs,
+              }
+            : null,
+        });
+      }
+    }
+
+    // 2. Fallback: include players visible in publicDestructions if not yet in /users (e.g. legacy accounts or when not Google Admin)
+    for (const rec of publicRecords) {
+      if (!rec.ownerId) continue;
+      const key = `uid_${rec.ownerId}`;
+      if (byKey.has(key)) continue;
+      const matchingBan = resolveBanFor(rec.ownerId, 'unknown');
+      byKey.set(key, {
+        accountKey: key,
+        uid: rec.ownerId,
+        playerName: rec.playerName || '플레이어',
         email: null,
         isAuthenticated: true,
-        lastIp: fu.lastIp,
-        ipHistory: fu.lastIp !== 'unknown' ? [fu.lastIp] : [],
-        loginCount: fu.loginCount,
-        firstLoginAtMs: fu.createdAtMs || fu.lastLoginAtMs,
-        lastLoginAtMs: fu.lastLoginAtMs,
-        lastSeenAtMs: fu.lastLoginAtMs,
-        lastCity: '-',
+        lastIp: 'unknown',
+        ipHistory: [],
+        loginCount: 1,
+        firstLoginAtMs: rec.updatedAtMs || 0,
+        lastLoginAtMs: rec.updatedAtMs || 0,
+        lastSeenAtMs: rec.updatedAtMs || 0,
+        lastCity: rec.districtName ? `${rec.cityName} · ${rec.districtName}` : rec.cityName,
         lastPlayMode: 'destruction',
         isOnlineNow: false,
         activeBan: matchingBan
@@ -487,18 +738,53 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           : null,
       });
     }
-    return base.sort((a, b) => (b.lastSeenAtMs || 0) - (a.lastSeenAtMs || 0));
-  }, [overview?.userHistory, overview?.bans, firestoreUsers, nowMs]);
+
+    return Array.from(byKey.values()).sort((a, b) => (b.lastSeenAtMs || 0) - (a.lastSeenAtMs || 0));
+  }, [overview?.userHistory, overview?.bans, firestoreUsers, publicRecords, nowMs]);
+
+  const mergedLiveSessions = useMemo(() => {
+    const list: LiveSessionEntry[] = [...(overview?.liveSessions || [])];
+    const seenUids = new Set(list.map((s) => s.uid).filter(Boolean));
+    for (const fu of firestoreUsers) {
+      if (!fu.lastSeenAtMs || nowMs - fu.lastSeenAtMs > 90_000) continue;
+      if (seenUids.has(fu.uid)) continue;
+      seenUids.add(fu.uid);
+      list.push({
+        sessionId: `fs_${fu.uid}`,
+        uid: fu.uid,
+        playerName: fu.nickname,
+        email: fu.email,
+        isAuthenticated: true,
+        ip: fu.lastIp,
+        userAgent: 'Firestore Presence',
+        currentCity: fu.lastCity || '-',
+        playMode: fu.lastPlayMode || 'destruction',
+        firstSeenAtMs: fu.lastLoginAtMs || fu.lastSeenAtMs,
+        lastSeenAtMs: fu.lastSeenAtMs,
+      });
+    }
+    return list.sort((a, b) => b.lastSeenAtMs - a.lastSeenAtMs);
+  }, [overview?.liveSessions, firestoreUsers, nowMs]);
 
   const q = searchTerm.trim().toLowerCase();
 
   const filteredLiveSessions = useMemo(() => {
-    const list = overview?.liveSessions || [];
-    if (!q) return list;
-    return list.filter((s) =>
+    if (!q) return mergedLiveSessions;
+    return mergedLiveSessions.filter((s) =>
       `${s.playerName} ${s.email || ''} ${s.uid || ''} ${s.ip} ${s.currentCity}`.toLowerCase().includes(q)
     );
-  }, [overview?.liveSessions, q]);
+  }, [mergedLiveSessions, q]);
+
+  const recentGuestAndUserIps = useMemo(() => {
+    return mergedUserHistory
+      .filter((u) => {
+        if (!q) return true;
+        return `${u.playerName} ${u.email || ''} ${u.uid || ''} ${u.lastIp} ${u.ipHistory.join(' ')}`
+          .toLowerCase()
+          .includes(q);
+      })
+      .slice(0, 20);
+  }, [mergedUserHistory, q]);
 
   const filteredUserHistory = useMemo(() => {
     return mergedUserHistory.filter((u) => {
@@ -514,16 +800,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [mergedUserHistory, historyFilter, q]);
 
   const activeBansCount = useMemo(
-    () => (overview?.bans || []).filter((b) => b.active).length,
-    [overview?.bans]
+    () => (overview?.bans || []).filter((b) => b.active && (!b.expiresAtMs || b.expiresAtMs > nowMs)).length,
+    [overview?.bans, nowMs]
   );
+
+  const mergedAnnouncements = useMemo(() => {
+    const map = new Map<string, GlobalAnnouncementItem>();
+    for (const a of overview?.announcements || []) {
+      map.set(a.id, a);
+    }
+    for (const fa of firestoreAnnouncements) {
+      if (!map.has(fa.id)) map.set(fa.id, fa);
+    }
+    return Array.from(map.values()).sort((a, b) => b.scheduledAtMs - a.scheduledAtMs);
+  }, [overview?.announcements, firestoreAnnouncements]);
 
   const scheduledOrActiveAnnCount = useMemo(
     () =>
-      (overview?.announcements || []).filter(
-        (a) => a.active && (!a.expiresAtMs || a.expiresAtMs > nowMs)
-      ).length,
-    [overview?.announcements, nowMs]
+      mergedAnnouncements.filter((a) => a.active && (!a.expiresAtMs || a.expiresAtMs > nowMs))
+        .length,
+    [mergedAnnouncements, nowMs]
   );
 
   const hiddenRecordSet = useMemo(
@@ -555,6 +851,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-[10px] font-bold text-emerald-300">
                 LIVE · {currentIp}
               </span>
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                  overview?.mode === 'static'
+                    ? 'bg-amber-500/15 border-amber-400/40 text-amber-300'
+                    : 'bg-sky-500/15 border-sky-400/40 text-sky-300'
+                }`}
+              >
+                {overview?.mode === 'static' ? '정적 + Firestore' : '실시간 서버 연동'}
+              </span>
             </div>
             <p className="text-[11px] text-slate-400">
               실시간 접속자 IP 모니터링 · 누적 로그인 기록 · IP/계정/임시 밴 · 예약 전체공지 · 시스템 제어
@@ -562,13 +867,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={handleExportSnapshot}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 border border-white/10 text-xs font-semibold text-slate-200 cursor-pointer"
+            title="접속자·IP·차단·랭킹 JSON 내보내기"
+          >
+            <Download className="w-3.5 h-3.5 text-emerald-400" />
+            <span>내보내기</span>
+          </button>
           <button
             type="button"
             onClick={() => {
               void loadOverview(false);
+              onRefreshRankings?.();
+              onRefreshPublicRecords?.();
               if (canDeleteFirestorePublicRecords) {
-                void loadAllUsersForAdmin().then(setFirestoreUsers);
+                void loadAllUsersForAdmin().then(setFirestoreUsers).catch(() => {});
+                void loadAnnouncementsFromFirestore(true).then(setFirestoreAnnouncements).catch(() => {});
               }
             }}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 border border-white/10 text-xs font-semibold text-slate-200 cursor-pointer"
@@ -605,7 +922,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <Wifi className="w-3.5 h-3.5 text-emerald-400" />
               </div>
               <div className="text-lg font-extrabold text-emerald-300 font-mono-tabular mt-0.5">
-                {overview?.liveSessions.length ?? 0}명
+                {mergedLiveSessions.length}명
               </div>
             </div>
 
@@ -728,151 +1045,343 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* Main Scrollable Content */}
       <main className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-4 custom-scrollbar">
         <div className="max-w-[1560px] mx-auto space-y-5">
-          {/* TAB 1: LIVE SESSIONS */}
-          {activeTab === 'live' && (
-            <section className="space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-extrabold text-white flex items-center gap-2">
-                  <Wifi className="w-4 h-4 text-emerald-400" />
-                  <span>실시간 접속 중인 사용자 ({filteredLiveSessions.length}명)</span>
-                </h2>
-                <span className="text-[11px] text-slate-400">4.5초마다 자동 갱신</span>
+          {!canDeleteFirestorePublicRecords && (
+            <div className="rounded-2xl bg-[#101c33] border border-sky-400/35 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="text-sky-200">
+                다른 기기에서 로그인한 전체 회원 및 DB 기록을 조회하려면 관리자 Google 계정(
+                <span className="font-mono-tabular font-bold">lve34234@gmail.com</span>) 인증이 필요합니다.
               </div>
+              {onRequestAdminGoogleLogin && (
+                <button
+                  type="button"
+                  onClick={onRequestAdminGoogleLogin}
+                  className="px-3.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-xs font-extrabold text-white cursor-pointer shrink-0"
+                >
+                  Google 관리자 로그인
+                </button>
+              )}
+            </div>
+          )}
 
-              {filteredLiveSessions.length === 0 ? (
-                <div className="rounded-2xl bg-[#0c1322] border border-white/10 p-8 text-center text-xs text-slate-400">
-                  현재 조건에 해당하는 실시간 접속자가 없습니다.
+          {/* TAB 1: LIVE SESSIONS + GUEST/USER IP OVERVIEW */}
+          {activeTab === 'live' && (
+            <section className="space-y-6">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-extrabold text-white flex items-center gap-2">
+                    <Wifi className="w-4 h-4 text-emerald-400" />
+                    <span>실시간 접속 중인 사용자 ({filteredLiveSessions.length}명)</span>
+                  </h2>
+                  <span className="text-[11px] text-slate-400">4.5초마다 자동 갱신</span>
                 </div>
-              ) : (
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                  {filteredLiveSessions.map((sess) => {
-                    const secAgo = Math.max(0, Math.floor((nowMs - sess.lastSeenAtMs) / 1000));
-                    const canIpBan = Boolean(sess.ip && sess.ip !== 'unknown' && sess.ip !== 'local-client');
-                    return (
-                      <div
-                        key={sess.sessionId}
-                        className="rounded-2xl bg-[#0c1322] border border-white/12 p-4 flex flex-col gap-3"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                              <span className="text-sm font-extrabold text-white truncate">
-                                {sess.playerName}
-                              </span>
-                              <span
-                                className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                                  sess.isAuthenticated
-                                    ? 'bg-sky-500/20 text-sky-300 border border-sky-400/30'
-                                    : 'bg-slate-700/60 text-slate-300 border border-white/10'
-                                }`}
-                              >
-                                {sess.isAuthenticated ? 'Google 로그인' : '게스트'}
-                              </span>
+
+                {filteredLiveSessions.length === 0 ? (
+                  <div className="rounded-2xl bg-[#0c1322] border border-white/10 p-8 text-center text-xs text-slate-400">
+                    현재 조건에 해당하는 실시간 접속자가 없습니다.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                    {filteredLiveSessions.map((sess) => {
+                      const secAgo = Math.max(0, Math.floor((nowMs - sess.lastSeenAtMs) / 1000));
+                      const canIpBan = Boolean(sess.ip && sess.ip !== 'unknown' && sess.ip !== 'local-client');
+                      const isFirestoreSyncedOnly = sess.sessionId.startsWith('fs_');
+                      return (
+                        <div
+                          key={sess.sessionId}
+                          className="rounded-2xl bg-[#0c1322] border border-white/12 p-4 flex flex-col gap-3"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                                <span className="text-sm font-extrabold text-white truncate">
+                                  {sess.playerName}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                    sess.isAuthenticated
+                                      ? 'bg-sky-500/20 text-sky-300 border border-sky-400/30'
+                                      : 'bg-slate-700/60 text-slate-300 border border-white/10'
+                                  }`}
+                                >
+                                  {sess.isAuthenticated ? 'Google 로그인' : '게스트'}
+                                </span>
+                                {isFirestoreSyncedOnly && (
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/30 text-[10px] font-bold text-indigo-200">
+                                    DB 동기화
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-slate-400 mt-1 space-y-0.5">
+                                {sess.email && <div>이메일: {sess.email}</div>}
+                                {sess.uid && (
+                                  <div className="font-mono-tabular truncate">UID: {sess.uid}</div>
+                                )}
+                                <div>
+                                  현재 위치: <span className="text-amber-300 font-semibold">{sess.currentCity}</span> ·{' '}
+                                  <span className="text-slate-200">{sess.playMode}</span> ·{' '}
+                                  <span className="text-slate-400">{parseDeviceLabel(sess.userAgent)}</span>
+                                </div>
+                                {sess.statsSummary && (
+                                  <div className="font-mono-tabular text-[10px] text-sky-300/90">
+                                    점수 {sess.statsSummary.rankScore.toLocaleString('ko-KR')} · 타격{' '}
+                                    {sess.statsSummary.totalShotsFired.toLocaleString('ko-KR')}회 · 완파{' '}
+                                    {sess.statsSummary.totalCompletedCities}개 · 시간{' '}
+                                    {formatPlayTime(sess.statsSummary.totalPlayTimeSec)}
+                                  </div>
+                                )}
+                              </div>
                             </div>
-                            <div className="text-[11px] text-slate-400 mt-1 space-y-0.5">
-                              {sess.email && <div>이메일: {sess.email}</div>}
-                              {sess.uid && (
-                                <div className="font-mono-tabular truncate">UID: {sess.uid}</div>
-                              )}
-                              <div>
-                                현재 위치: <span className="text-amber-300 font-semibold">{sess.currentCity}</span> ·{' '}
-                                <span className="text-slate-200">{sess.playMode}</span>
+
+                            <div className="text-right shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleCopyText(sess.ip)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#152038] hover:bg-[#1e2d4d] border border-emerald-500/35 text-xs font-bold text-emerald-300 font-mono-tabular cursor-pointer"
+                                title="IP 복사"
+                              >
+                                <Globe className="w-3.5 h-3.5" />
+                                <span>{sess.ip}</span>
+                                <Copy className="w-3 h-3 opacity-70" />
+                              </button>
+                              <div className="text-[10px] text-slate-400 mt-1 font-mono-tabular">
+                                응답 {secAgo}초 전 · 접속 {formatPlayTime(Math.max(0, Math.floor((nowMs - sess.firstSeenAtMs) / 1000)))}
                               </div>
                             </div>
                           </div>
 
-                          <div className="text-right shrink-0">
+                          <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-white/8">
                             <button
                               type="button"
-                              onClick={() => handleCopyText(sess.ip)}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#152038] hover:bg-[#1e2d4d] border border-emerald-500/35 text-xs font-bold text-emerald-300 font-mono-tabular cursor-pointer"
-                              title="IP 복사"
+                              disabled={!canIpBan}
+                              onClick={() =>
+                                void handleQuickBan({
+                                  type: 'ip',
+                                  ip: sess.ip,
+                                  name: sess.playerName,
+                                })
+                              }
+                              className="px-2.5 py-1.5 rounded-lg bg-red-600/20 hover:bg-red-600/35 disabled:opacity-40 border border-red-500/40 text-[11px] font-bold text-red-200 cursor-pointer"
                             >
-                              <Globe className="w-3.5 h-3.5" />
-                              <span>{sess.ip}</span>
-                              <Copy className="w-3 h-3 opacity-70" />
+                              즉시 IP 밴
                             </button>
-                            <div className="text-[10px] text-slate-400 mt-1 font-mono-tabular">
-                              응답 {secAgo}초 전
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-white/8">
-                          <button
-                            type="button"
-                            disabled={!canIpBan}
-                            onClick={() =>
-                              void handleQuickBan({
-                                type: 'ip',
-                                ip: sess.ip,
-                                name: sess.playerName,
-                              })
-                            }
-                            className="px-2.5 py-1.5 rounded-lg bg-red-600/20 hover:bg-red-600/35 disabled:opacity-40 border border-red-500/40 text-[11px] font-bold text-red-200 cursor-pointer"
-                          >
-                            즉시 IP 밴
-                          </button>
-                          {sess.uid && (
+                            {sess.uid && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleQuickBan({
+                                    type: 'account',
+                                    uid: sess.uid,
+                                    name: sess.playerName,
+                                  })
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-[11px] font-bold text-rose-200 cursor-pointer"
+                              >
+                                계정 영구 밴
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={!canIpBan && !sess.uid}
+                              onClick={() =>
+                                void handleQuickBan({
+                                  type: 'temp',
+                                  ip: canIpBan ? sess.ip : null,
+                                  uid: sess.uid,
+                                  name: sess.playerName,
+                                  durationMinutes: 10,
+                                })
+                              }
+                              className="px-2 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 disabled:opacity-40 border border-amber-400/35 text-[11px] font-bold text-amber-200 cursor-pointer"
+                            >
+                              10분 밴
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!canIpBan && !sess.uid}
+                              onClick={() =>
+                                void handleQuickBan({
+                                  type: 'temp',
+                                  ip: canIpBan ? sess.ip : null,
+                                  uid: sess.uid,
+                                  name: sess.playerName,
+                                  durationMinutes: 60,
+                                })
+                              }
+                              className="px-2 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 disabled:opacity-40 border border-amber-400/35 text-[11px] font-bold text-amber-200 cursor-pointer"
+                            >
+                              1시간 밴
+                            </button>
                             <button
                               type="button"
                               onClick={() =>
-                                void handleQuickBan({
-                                  type: 'account',
+                                prefillBanTarget({
+                                  type: 'temp',
+                                  ip: sess.ip,
                                   uid: sess.uid,
                                   name: sess.playerName,
                                 })
                               }
-                              className="px-2.5 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-[11px] font-bold text-rose-200 cursor-pointer"
+                              className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-[11px] font-bold text-amber-200 cursor-pointer"
                             >
-                              계정 영구 밴
+                              임시 밴 (시간설정)
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() =>
-                              prefillBanTarget({
-                                type: 'temp',
-                                ip: sess.ip,
-                                uid: sess.uid,
-                                name: sess.playerName,
-                              })
-                            }
-                            className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-[11px] font-bold text-amber-200 cursor-pointer"
-                          >
-                            임시 밴 (시간설정)
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDirectTarget({
-                                sessionId: sess.sessionId,
-                                uid: sess.uid,
-                                ip: sess.ip,
-                                name: sess.playerName,
-                              });
-                              setDirectText('');
-                            }}
-                            className="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/40 text-[11px] font-bold text-sky-200 cursor-pointer flex items-center gap-1"
-                          >
-                            <MessageSquare className="w-3 h-3" />
-                            <span>개별 알림</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleKickSession(sess.sessionId, sess.playerName)}
-                            className="ml-auto px-2.5 py-1.5 rounded-lg bg-white/8 hover:bg-white/16 border border-white/15 text-[11px] font-bold text-slate-200 cursor-pointer flex items-center gap-1"
-                          >
-                            <UserX className="w-3 h-3" />
-                            <span>강제 퇴장</span>
-                          </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDirectTarget({
+                                  sessionId: isFirestoreSyncedOnly ? null : sess.sessionId,
+                                  uid: sess.uid,
+                                  ip: sess.ip,
+                                  name: sess.playerName,
+                                });
+                                setDirectText('');
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/40 text-[11px] font-bold text-sky-200 cursor-pointer flex items-center gap-1"
+                            >
+                              <MessageSquare className="w-3 h-3" />
+                              <span>개별 알림</span>
+                            </button>
+                            {!isFirestoreSyncedOnly && (
+                              <button
+                                type="button"
+                                onClick={() => void handleKickSession(sess.sessionId, sess.playerName)}
+                                className="ml-auto px-2.5 py-1.5 rounded-lg bg-white/8 hover:bg-white/16 border border-white/15 text-[11px] font-bold text-slate-200 cursor-pointer flex items-center gap-1"
+                              >
+                                <UserX className="w-3 h-3" />
+                                <span>강제 퇴장</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Recent Guest & Logged-in User IPs right on the main Live screen */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-extrabold text-white flex items-center gap-2">
+                    <History className="w-4 h-4 text-sky-400" />
+                    <span>최근 접속 게스트 · 로그인 계정 IP 현황 ({recentGuestAndUserIps.length}건)</span>
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('history')}
+                    className="text-[11px] font-bold text-orange-300 hover:text-orange-200 cursor-pointer"
+                  >
+                    전체 이력 보기 →
+                  </button>
                 </div>
-              )}
+
+                <div className="rounded-2xl bg-[#0c1322] border border-white/12 overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-[#111b30] text-slate-300 border-b border-white/10 text-[11px]">
+                          <th className="px-4 py-2.5 font-bold">구분 / 닉네임</th>
+                          <th className="px-4 py-2.5 font-bold">접속 IP</th>
+                          <th className="px-4 py-2.5 font-bold">최근 활동 · 위치</th>
+                          <th className="px-4 py-2.5 font-bold text-right">즉시 제재</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/8">
+                        {recentGuestAndUserIps.length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="px-4 py-6 text-center text-slate-400">
+                              아직 수집된 접속 IP 기록이 없습니다.
+                            </td>
+                          </tr>
+                        ) : (
+                          recentGuestAndUserIps.map((u) => {
+                            const canIpBan = Boolean(
+                              u.lastIp && u.lastIp !== 'unknown' && u.lastIp !== 'local-client'
+                            );
+                            return (
+                              <tr key={u.accountKey} className="hover:bg-white/[0.03]">
+                                <td className="px-4 py-2.5">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span
+                                      className={`w-2 h-2 rounded-full ${
+                                        u.isOnlineNow ? 'bg-emerald-400' : 'bg-slate-600'
+                                      }`}
+                                    />
+                                    <span className="font-bold text-white">{u.playerName}</span>
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                        u.isAuthenticated
+                                          ? 'bg-sky-500/20 text-sky-300'
+                                          : 'bg-slate-700 text-slate-300'
+                                      }`}
+                                    >
+                                      {u.isAuthenticated ? 'Google' : '게스트'}
+                                    </span>
+                                  </div>
+                                  {(u.email || u.uid) && (
+                                    <div className="text-[10px] text-slate-400 font-mono-tabular mt-0.5">
+                                      {u.email ? `${u.email} · ` : ''}
+                                      {u.uid ? `UID: ${u.uid}` : ''}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-4 py-2.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCopyText(u.lastIp)}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono-tabular font-bold cursor-pointer"
+                                  >
+                                    <span>{u.lastIp}</span>
+                                    <Copy className="w-3 h-3 opacity-70" />
+                                  </button>
+                                </td>
+                                <td className="px-4 py-2.5 text-[11px] text-slate-300">
+                                  <div>{formatDateTime(u.lastSeenAtMs)}</div>
+                                  <div className="text-[10px] text-slate-400">{u.lastCity}</div>
+                                </td>
+                                <td className="px-4 py-2.5 text-right">
+                                  <div className="inline-flex gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={!canIpBan}
+                                      onClick={() =>
+                                        prefillBanTarget({
+                                          type: 'ip',
+                                          ip: u.lastIp,
+                                          uid: u.uid,
+                                          name: u.playerName,
+                                        })
+                                      }
+                                      className="px-2 py-1 rounded bg-red-500/20 hover:bg-red-500/35 disabled:opacity-40 border border-red-500/40 text-[10px] font-bold text-red-200 cursor-pointer"
+                                    >
+                                      IP 밴
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        prefillBanTarget({
+                                          type: 'temp',
+                                          ip: u.lastIp,
+                                          uid: u.uid,
+                                          name: u.playerName,
+                                        })
+                                      }
+                                      className="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-[10px] font-bold text-amber-200 cursor-pointer"
+                                    >
+                                      임시 밴
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
             </section>
           )}
 
@@ -985,6 +1494,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   로그인 <span className="font-bold text-white">{user.loginCount}회</span> ·{' '}
                                   {user.lastCity}
                                 </div>
+                                {user.statsSummary && (
+                                  <div className="font-mono-tabular text-[10px] text-sky-300/90">
+                                    {user.statsSummary.rankScore.toLocaleString('ko-KR')} pts · 타격{' '}
+                                    {user.statsSummary.totalShotsFired.toLocaleString('ko-KR')} · 완파{' '}
+                                    {user.statsSummary.totalCompletedCities} ·{' '}
+                                    {formatPlayTime(user.statsSummary.totalPlayTimeSec)}
+                                  </div>
+                                )}
                                 <div className="text-slate-400">
                                   최근: {formatDateTime(user.lastSeenAtMs)}
                                 </div>
@@ -1554,16 +2071,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="xl:col-span-7 space-y-3">
                 <h2 className="text-sm font-extrabold text-white flex items-center gap-2">
                   <Bell className="w-4 h-4 text-amber-400" />
-                  <span>예약 및 송출 중인 전체 공지 ({overview?.announcements.length ?? 0}건)</span>
+                  <span>예약 및 송출 중인 전체 공지 ({mergedAnnouncements.length}건)</span>
                 </h2>
 
-                {(overview?.announcements || []).length === 0 ? (
+                {mergedAnnouncements.length === 0 ? (
                   <div className="rounded-2xl bg-[#0c1322] border border-white/10 p-8 text-center text-xs text-slate-400">
                     등록된 전체 공지가 없습니다.
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {(overview?.announcements || []).map((ann) => {
+                    {mergedAnnouncements.map((ann) => {
                       const isScheduledFuture = ann.active && ann.scheduledAtMs > nowMs;
                       const isExpired = Boolean(ann.expiresAtMs && ann.expiresAtMs <= nowMs);
                       const isLiveNow = ann.active && !isScheduledFuture && !isExpired;
@@ -1606,26 +2123,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               type="button"
-                              onClick={() =>
-                                void updateAdminAnnouncement(adminToken, ann.id, {
-                                  active: !ann.active,
-                                }).then(() => {
-                                  void loadOverview(true);
-                                  onAdminActionSyncedRef.current?.();
-                                })
-                              }
+                              onClick={() => void handleToggleAnnouncement(ann)}
                               className="px-2.5 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 border border-white/12 text-[11px] font-bold text-slate-200 cursor-pointer"
                             >
                               {ann.active ? '중지' : '재개'}
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                void deleteAdminAnnouncement(adminToken, ann.id).then(() => {
-                                  void loadOverview(true);
-                                  onAdminActionSyncedRef.current?.();
-                                })
-                              }
+                              onClick={() => void handleDeleteAnnouncement(ann.id)}
                               className="p-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/30 text-red-300 cursor-pointer"
                               title="공지 삭제"
                             >
@@ -1641,7 +2146,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </section>
           )}
 
-          {/* TAB 5: PUBLIC RECORDS MODERATION + MAINTENANCE + AUDIT LOGS */}
+          {/* TAB 5: PUBLIC RECORDS + RANKINGS MODERATION + MAINTENANCE + AUDIT LOGS */}
           {activeTab === 'system' && (
             <section className="grid grid-cols-1 xl:grid-cols-12 gap-5">
               {/* Left: Maintenance & Audit */}
@@ -1685,118 +2190,192 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
 
                 <div className="rounded-2xl bg-[#0c1322] border border-white/12 p-5 space-y-3">
-                  <h2 className="text-sm font-extrabold text-white flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-sky-400" />
-                    <span>최근 관리자 감사 로그</span>
-                  </h2>
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-sm font-extrabold text-white flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-sky-400" />
+                      <span>최근 관리자 감사 로그 ({overview?.auditLogs.length ?? 0}건)</span>
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => void handleClearAuditLogs()}
+                      className="px-2.5 py-1 rounded-lg bg-white/8 hover:bg-white/15 text-[11px] font-bold text-slate-300 cursor-pointer"
+                    >
+                      로그 정리
+                    </button>
+                  </div>
                   <div className="max-h-72 overflow-y-auto space-y-2 custom-scrollbar pr-1">
-                    {(overview?.auditLogs || []).map((log) => (
-                      <div
-                        key={log.id}
-                        className="rounded-xl bg-[#111b30] border border-white/8 px-3 py-2 text-[11px]"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-extrabold text-amber-300">{log.action}</span>
-                          <span className="font-mono-tabular text-[10px] text-slate-400">
-                            {formatDateTime(log.createdAtMs)}
-                          </span>
-                        </div>
-                        <div className="text-slate-200 mt-0.5">{log.detail}</div>
-                        <div className="text-[10px] text-slate-500 font-mono-tabular">
-                          IP: {log.actorIp}
-                        </div>
+                    {(overview?.auditLogs || []).length === 0 ? (
+                      <div className="py-6 text-center text-xs text-slate-400">
+                        감사 로그 내역이 없습니다.
                       </div>
-                    ))}
+                    ) : (
+                      (overview?.auditLogs || []).map((log) => (
+                        <div
+                          key={log.id}
+                          className="rounded-xl bg-[#111b30] border border-white/8 px-3 py-2 text-[11px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-extrabold text-amber-300">{log.action}</span>
+                            <span className="font-mono-tabular text-[10px] text-slate-400">
+                              {formatDateTime(log.createdAtMs)}
+                            </span>
+                          </div>
+                          <div className="text-slate-200 mt-0.5">{log.detail}</div>
+                          <div className="text-[10px] text-slate-500 font-mono-tabular">
+                            IP: {log.actorIp}
+                          </div>
+                        </div>
+                      ))
+                    )}
                   </div>
                 </div>
               </div>
 
-              {/* Right: Public Destruction Feed Moderation */}
-              <div className="xl:col-span-7 rounded-2xl bg-[#0c1322] border border-white/12 p-5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-sm font-extrabold text-white flex items-center gap-2">
-                    <Database className="w-4 h-4 text-orange-400" />
-                    <span>공용 도시 파괴 기록 관리 ({publicRecords.length}건)</span>
-                  </h2>
-                  {onRefreshPublicRecords && (
-                    <button
-                      type="button"
-                      onClick={onRefreshPublicRecords}
-                      className="px-2.5 py-1 rounded-lg bg-white/8 hover:bg-white/15 text-[11px] font-bold text-slate-200 cursor-pointer"
-                    >
-                      목록 갱신
-                    </button>
-                  )}
+              {/* Right: Public Destruction Feed + Player Rankings Moderation */}
+              <div className="xl:col-span-7 space-y-4">
+                <div className="rounded-2xl bg-[#0c1322] border border-white/12 p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-sm font-extrabold text-white flex items-center gap-2">
+                      <Trophy className="w-4 h-4 text-amber-400" />
+                      <span>플레이어 랭킹 통계 관리 ({rankings.length}명)</span>
+                    </h2>
+                    {onRefreshRankings && (
+                      <button
+                        type="button"
+                        onClick={onRefreshRankings}
+                        className="px-2.5 py-1 rounded-lg bg-white/8 hover:bg-white/15 text-[11px] font-bold text-slate-200 cursor-pointer"
+                      >
+                        랭킹 갱신
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="space-y-2 max-h-64 overflow-y-auto custom-scrollbar pr-1">
+                    {rankings.length === 0 ? (
+                      <div className="py-6 text-center text-xs text-slate-400">
+                        등록된 랭킹 데이터가 없습니다.
+                      </div>
+                    ) : (
+                      rankings.map((rk, idx) => {
+                        const tier = getRankTierInfo(rk.rankScore);
+                        const canDeleteRank =
+                          canDeleteFirestorePublicRecords &&
+                          !rk.isFallback &&
+                          rk.uid !== 'local_guest' &&
+                          Boolean(onDeleteRankingRecord);
+                        return (
+                          <div
+                            key={rk.uid}
+                            className="rounded-xl bg-[#111b30] border border-white/10 px-3.5 py-2.5 flex items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 text-xs font-extrabold text-white">
+                                <span className="font-mono-tabular text-amber-300">#{idx + 1}</span>
+                                <span className="truncate">{rk.playerName}</span>
+                                <span className={`text-[11px] ${tier.textClass}`}>{tier.label}</span>
+                              </div>
+                              <div className="text-[10px] text-slate-400 font-mono-tabular mt-0.5">
+                                {rk.rankScore.toLocaleString('ko-KR')} pts · 타격{' '}
+                                {rk.totalShotsFired.toLocaleString('ko-KR')} (FPS{' '}
+                                {rk.totalFpsHits.toLocaleString('ko-KR')}) · 완파{' '}
+                                {rk.totalCompletedCities} · 건물{' '}
+                                {rk.totalDestroyedBuildings.toLocaleString('ko-KR')} ·{' '}
+                                {formatPlayTime(rk.totalPlayTimeSec)}
+                              </div>
+                            </div>
+
+                            {canDeleteRank && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleDeleteRankingPermanent(rk.uid, rk.playerName)
+                                }
+                                className="px-2.5 py-1 rounded-lg bg-red-600/25 hover:bg-red-600/45 border border-red-500/40 text-[11px] font-bold text-red-200 cursor-pointer shrink-0"
+                              >
+                                랭킹 삭제
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
                 </div>
 
-                <div className="space-y-2 max-h-[500px] overflow-y-auto custom-scrollbar pr-1">
-                  {publicRecords.length === 0 ? (
-                    <div className="py-8 text-center text-xs text-slate-400">
-                      등록된 공용 파괴 기록이 없습니다.
-                    </div>
-                  ) : (
-                    publicRecords.map((rec, idx) => {
-                      const recId = rec.recordId || `${rec.cityId}_${idx}`;
-                      const isHidden = hiddenRecordSet.has(recId);
-                      return (
-                        <div
-                          key={recId}
-                          className={`rounded-xl border px-3.5 py-2.5 flex items-center justify-between gap-3 ${
-                            isHidden
-                              ? 'bg-red-950/20 border-red-500/30 opacity-65'
-                              : 'bg-[#111b30] border-white/10'
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <div className="text-xs font-extrabold text-white truncate">
-                              {rec.cityName}
-                              {rec.districtName ? ` · ${rec.districtName}` : ''}{' '}
-                              <span className="text-orange-400 font-mono-tabular">
-                                ({rec.destructionPercent.toFixed(1)}%)
-                              </span>
-                            </div>
-                            <div className="text-[11px] text-slate-400 truncate">
-                              파괴자: <span className="text-sky-300 font-bold">{rec.playerName}</span> ·
-                              붕괴 {rec.destroyedBuildings}/{rec.totalBuildings}동
-                            </div>
-                          </div>
+                <div className="rounded-2xl bg-[#0c1322] border border-white/12 p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-sm font-extrabold text-white flex items-center gap-2">
+                      <Database className="w-4 h-4 text-orange-400" />
+                      <span>공용 도시 파괴 기록 관리 ({publicRecords.length}건)</span>
+                    </h2>
+                    {onRefreshPublicRecords && (
+                      <button
+                        type="button"
+                        onClick={onRefreshPublicRecords}
+                        className="px-2.5 py-1 rounded-lg bg-white/8 hover:bg-white/15 text-[11px] font-bold text-slate-200 cursor-pointer"
+                      >
+                        목록 갱신
+                      </button>
+                    )}
+                  </div>
 
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void moderatePublicRecordVisibility(adminToken, recId, !isHidden).then(
-                                  () => {
-                                    void loadOverview(true);
-                                    onAdminActionSyncedRef.current?.();
-                                  }
-                                )
-                              }
-                              className="px-2.5 py-1 rounded-lg bg-white/8 hover:bg-white/16 text-[11px] font-bold text-slate-200 cursor-pointer"
-                            >
-                              {isHidden ? '숨김 해제' : '로비 숨김'}
-                            </button>
-                            {canDeleteFirestorePublicRecords &&
-                              rec.recordId &&
-                              onDeleteFirestoreRecord && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void onDeleteFirestoreRecord(rec.recordId!).then(() => {
-                                      showToast('DB에서 영구 삭제되었습니다.');
-                                      onRefreshPublicRecords?.();
-                                    })
-                                  }
-                                  className="px-2.5 py-1 rounded-lg bg-red-600/25 hover:bg-red-600/45 border border-red-500/40 text-[11px] font-bold text-red-200 cursor-pointer"
-                                >
-                                  영구 삭제
-                                </button>
-                              )}
+                  <div className="space-y-2 max-h-[340px] overflow-y-auto custom-scrollbar pr-1">
+                    {publicRecords.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-slate-400">
+                        등록된 공용 파괴 기록이 없습니다.
+                      </div>
+                    ) : (
+                      publicRecords.map((rec, idx) => {
+                        const recId = rec.recordId || `${rec.cityId}_${idx}`;
+                        const isHidden = hiddenRecordSet.has(recId);
+                        return (
+                          <div
+                            key={recId}
+                            className={`rounded-xl border px-3.5 py-2.5 flex items-center justify-between gap-3 ${
+                              isHidden
+                                ? 'bg-red-950/20 border-red-500/30 opacity-65'
+                                : 'bg-[#111b30] border-white/10'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-extrabold text-white truncate">
+                                {rec.cityName}
+                                {rec.districtName ? ` · ${rec.districtName}` : ''}{' '}
+                                <span className="text-orange-400 font-mono-tabular">
+                                  ({rec.destructionPercent.toFixed(1)}%)
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-400 truncate">
+                                파괴자: <span className="text-sky-300 font-bold">{rec.playerName}</span> ·
+                                붕괴 {rec.destroyedBuildings}/{rec.totalBuildings}동
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => void handleModerateRecord(recId, !isHidden)}
+                                className="px-2.5 py-1 rounded-lg bg-white/8 hover:bg-white/16 text-[11px] font-bold text-slate-200 cursor-pointer"
+                              >
+                                {isHidden ? '숨김 해제' : '로비 숨김'}
+                              </button>
+                              {canDeleteFirestorePublicRecords &&
+                                rec.recordId &&
+                                onDeleteFirestoreRecord && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteRecordPermanent(rec.recordId!)}
+                                    className="px-2.5 py-1 rounded-lg bg-red-600/25 hover:bg-red-600/45 border border-red-500/40 text-[11px] font-bold text-red-200 cursor-pointer"
+                                  >
+                                    영구 삭제
+                                  </button>
+                                )}
+                            </div>
                           </div>
-                        </div>
-                      );
-                    })
-                  )}
+                        );
+                      })
+                    )}
+                  </div>
                 </div>
               </div>
             </section>

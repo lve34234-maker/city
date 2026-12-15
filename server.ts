@@ -20,10 +20,10 @@ const DEFAULT_PW1_DIGEST =
 const DEFAULT_PW2_DIGEST =
   '78f2673cdc6a7c0b5168aa8a3b24ca42:374a9958864b0ae36ecef81517d6d82bc9181c22ffb80fe0f6c2ea68c7fdcc58';
 
-const ADMIN_SIGNING_SECRET =
+const ENV_ADMIN_SIGNING_SECRET =
   process.env.ADMIN_SESSION_SECRET && process.env.ADMIN_SESSION_SECRET.length >= 16
     ? Buffer.from(process.env.ADMIN_SESSION_SECRET, 'utf8')
-    : crypto.randomBytes(32);
+    : null;
 
 const STORE_FILE_PATH = path.join(os.tmpdir(), 'kcity_destruction_admin_state_v1.json');
 const LIVE_SESSION_TTL_MS = 45_000;
@@ -31,6 +31,15 @@ const ADMIN_TOKEN_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
 type BanType = 'ip' | 'account' | 'temp';
 type NoticeSeverity = 'info' | 'warning' | 'critical';
+
+interface SessionStatsSummary {
+  totalShotsFired: number;
+  totalFpsHits: number;
+  totalCompletedCities: number;
+  totalDestroyedBuildings: number;
+  totalPlayTimeSec: number;
+  rankScore: number;
+}
 
 interface LiveSessionRecord {
   sessionId: string;
@@ -45,6 +54,7 @@ interface LiveSessionRecord {
   playMode: string;
   firstSeenAtMs: number;
   lastSeenAtMs: number;
+  statsSummary?: SessionStatsSummary;
 }
 
 interface UserHistoryRecord {
@@ -61,6 +71,7 @@ interface UserHistoryRecord {
   lastSeenAtMs: number;
   lastCity: string;
   lastPlayMode: string;
+  statsSummary?: SessionStatsSummary;
 }
 
 interface BanRecord {
@@ -112,6 +123,7 @@ interface AuditLogEntry {
 }
 
 interface PersistedAdminState {
+  sessionSecret?: string;
   userHistory: Record<string, UserHistoryRecord>;
   bans: BanRecord[];
   announcements: AnnouncementRecord[];
@@ -126,6 +138,7 @@ interface PersistedAdminState {
 
 function loadPersistedState(): PersistedAdminState {
   const fallback: PersistedAdminState = {
+    sessionSecret: crypto.randomBytes(32).toString('hex'),
     userHistory: {},
     bans: [],
     announcements: [],
@@ -143,6 +156,10 @@ function loadPersistedState(): PersistedAdminState {
     const raw = fs.readFileSync(STORE_FILE_PATH, 'utf8');
     const parsed = JSON.parse(raw) as Partial<PersistedAdminState>;
     return {
+      sessionSecret:
+        typeof parsed.sessionSecret === 'string' && parsed.sessionSecret.length >= 32
+          ? parsed.sessionSecret
+          : fallback.sessionSecret,
       userHistory:
         parsed.userHistory && typeof parsed.userHistory === 'object' ? parsed.userHistory : {},
       bans: Array.isArray(parsed.bans) ? parsed.bans : [],
@@ -169,23 +186,33 @@ function loadPersistedState(): PersistedAdminState {
 }
 
 let stateSaveTimer: ReturnType<typeof setTimeout> | null = null;
+function saveStateNow(state: PersistedAdminState) {
+  try {
+    const tmpPath = `${STORE_FILE_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(state), 'utf8');
+    fs.renameSync(tmpPath, STORE_FILE_PATH);
+  } catch {
+    // non-fatal persistence fallback
+  }
+}
+
 function scheduleSaveState(state: PersistedAdminState) {
   if (stateSaveTimer) return;
   stateSaveTimer = setTimeout(() => {
     stateSaveTimer = null;
-    try {
-      const tmpPath = `${STORE_FILE_PATH}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(state), 'utf8');
-      fs.renameSync(tmpPath, STORE_FILE_PATH);
-    } catch {
-      // non-fatal persistence fallback
-    }
+    saveStateNow(state);
   }, 400);
 }
 
 function normalizeIp(raw: string | undefined | null): string {
   if (!raw || typeof raw !== 'string') return 'unknown';
   let candidate = raw.split(',')[0]?.trim() || '';
+  if (candidate.startsWith('"') && candidate.endsWith('"')) {
+    candidate = candidate.slice(1, -1).trim();
+  }
+  if (candidate.startsWith('[') && candidate.includes(']')) {
+    candidate = candidate.slice(1, candidate.indexOf(']'));
+  }
   if (candidate.startsWith('::ffff:')) {
     candidate = candidate.slice(7);
   }
@@ -195,17 +222,46 @@ function normalizeIp(raw: string | undefined | null): string {
   return candidate.slice(0, 64) || 'unknown';
 }
 
+function isLoopbackOrPrivateIp(ip: string): boolean {
+  return (
+    !ip ||
+    ip === 'unknown' ||
+    ip === '127.0.0.1' ||
+    ip === 'localhost' ||
+    ip.startsWith('10.') ||
+    ip.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ||
+    ip.startsWith('fc') ||
+    ip.startsWith('fd')
+  );
+}
+
 function extractClientIp(req: Request): string {
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    return normalizeIp(xff);
+  const headerKeys = [
+    'cf-connecting-ip',
+    'true-client-ip',
+    'fastly-client-ip',
+    'x-client-ip',
+    'x-forwarded-for',
+    'x-real-ip',
+  ] as const;
+  for (const key of headerKeys) {
+    const val = req.headers[key];
+    if (typeof val === 'string' && val.trim()) {
+      const normalized = normalizeIp(val);
+      if (normalized !== 'unknown') return normalized;
+    } else if (Array.isArray(val) && val[0]) {
+      const normalized = normalizeIp(val[0]);
+      if (normalized !== 'unknown') return normalized;
+    }
   }
-  if (Array.isArray(xff) && xff[0]) {
-    return normalizeIp(xff[0]);
-  }
-  const xRealIp = req.headers['x-real-ip'];
-  if (typeof xRealIp === 'string' && xRealIp.trim()) {
-    return normalizeIp(xRealIp);
+  const forwarded = req.headers.forwarded;
+  if (typeof forwarded === 'string') {
+    const m = forwarded.match(/for=([^;,\s]+)/i);
+    if (m?.[1]) {
+      const normalized = normalizeIp(m[1]);
+      if (normalized !== 'unknown') return normalized;
+    }
   }
   return normalizeIp(req.ip || req.socket.remoteAddress || '127.0.0.1');
 }
@@ -247,7 +303,7 @@ interface AdminTokenPayload {
 
 const revokedAdminTokens = new Map<string, number>();
 
-function issueAdminToken(): { token: string; expiresAtMs: number } {
+function issueAdminToken(signingSecret: Buffer): { token: string; expiresAtMs: number } {
   const now = Date.now();
   const expiresAtMs = now + ADMIN_TOKEN_TTL_MS;
   const payload: AdminTokenPayload = {
@@ -258,19 +314,19 @@ function issueAdminToken(): { token: string; expiresAtMs: number } {
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
-    .createHmac('sha256', ADMIN_SIGNING_SECRET)
+    .createHmac('sha256', signingSecret)
     .update(encodedPayload)
     .digest('base64url');
   return { token: `${encodedPayload}.${sig}`, expiresAtMs };
 }
 
-function verifyAdminToken(token: string): AdminTokenPayload | null {
+function verifyAdminToken(token: string, signingSecret: Buffer): AdminTokenPayload | null {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [encodedPayload, sig] = parts;
   const expectedSig = crypto
-    .createHmac('sha256', ADMIN_SIGNING_SECRET)
+    .createHmac('sha256', signingSecret)
     .update(encodedPayload)
     .digest('base64url');
   if (!safeCompareString(sig, expectedSig)) return null;
@@ -297,6 +353,9 @@ async function startServer() {
   app.use(express.json({ limit: '256kb' }));
 
   const persisted = loadPersistedState();
+  const signingSecret =
+    ENV_ADMIN_SIGNING_SECRET || Buffer.from(persisted.sessionSecret || 'default_dev_secret', 'utf8');
+  saveStateNow(persisted);
   const liveSessions = new Map<string, LiveSessionRecord>();
   const sessionAccounts = new Map<string, string>(); // sessionId -> last accountKey
   const kickedSessions = new Map<string, KickedSessionInfo>();
@@ -347,8 +406,15 @@ async function startServer() {
     if (changed) scheduleSaveState(persisted);
   };
 
-  const findActiveBan = (ip: string, uid: string | null): BanRecord | null => {
+  const findActiveBan = (
+    ip: string,
+    uid: string | null,
+    ipHistory: string[] = []
+  ): BanRecord | null => {
     const now = Date.now();
+    const candidateIps = new Set<string>(ipHistory.filter((x) => x && x !== 'unknown'));
+    if (ip && ip !== 'unknown') candidateIps.add(ip);
+
     for (const ban of persisted.bans) {
       if (!ban.active) continue;
       if (ban.expiresAtMs !== null && ban.expiresAtMs <= now) {
@@ -356,7 +422,7 @@ async function startServer() {
         scheduleSaveState(persisted);
         continue;
       }
-      if (ban.targetIp && ip !== 'unknown' && ban.targetIp === ip) {
+      if (ban.targetIp && candidateIps.has(ban.targetIp)) {
         return ban;
       }
       if (ban.targetUid && uid && ban.targetUid === uid) {
@@ -372,7 +438,7 @@ async function startServer() {
       typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
         ? authHeader.slice(7).trim()
         : '';
-    const payload = verifyAdminToken(token);
+    const payload = verifyAdminToken(token, signingSecret);
     if (!payload) {
       res.status(401).json({ ok: false, error: '관리자 인증이 만료되었거나 유효하지 않습니다.' });
       return;
@@ -385,12 +451,23 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.get('/api/client-ip', (req, res) => {
+    res.json({ ok: true, ip: extractClientIp(req) });
+  });
+
   // Public runtime heartbeat & IP / Ban / Announcement feed
   app.post('/api/session/heartbeat', (req, res) => {
     pruneAndExpire();
     const now = Date.now();
-    const ip = extractClientIp(req);
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const serverIp = extractClientIp(req);
+    const reportedIp =
+      typeof body.reportedPublicIp === 'string' &&
+      /^[0-9a-fA-F:.]{3,64}$/.test(body.reportedPublicIp.trim()) &&
+      !isLoopbackOrPrivateIp(body.reportedPublicIp.trim())
+        ? body.reportedPublicIp.trim()
+        : null;
+    const ip = isLoopbackOrPrivateIp(serverIp) && reportedIp ? reportedIp : serverIp;
 
     const rawSessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
     const sessionId = /^[a-zA-Z0-9_-]{4,80}$/.test(rawSessionId)
@@ -420,12 +497,59 @@ async function startServer() {
         ? body.playMode.trim().slice(0, 32)
         : 'destruction';
     const explicitLoginEvent = Boolean(body.event === 'login');
+    const rawStats =
+      body.statsSummary && typeof body.statsSummary === 'object'
+        ? (body.statsSummary as Record<string, unknown>)
+        : null;
+    const clampStat = (v: unknown, max: number) =>
+      typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(max, Math.round(v))) : 0;
+    const incomingStats: SessionStatsSummary | undefined = rawStats
+      ? {
+          totalShotsFired: clampStat(rawStats.totalShotsFired, 100_000_000),
+          totalFpsHits: clampStat(rawStats.totalFpsHits, 100_000_000),
+          totalCompletedCities: clampStat(rawStats.totalCompletedCities, 1_000_000),
+          totalDestroyedBuildings: clampStat(rawStats.totalDestroyedBuildings, 100_000_000),
+          totalPlayTimeSec: clampStat(rawStats.totalPlayTimeSec, 100_000_000),
+          rankScore: clampStat(rawStats.rankScore, 2_000_000_000),
+        }
+      : undefined;
 
     const prevSession = liveSessions.get(sessionId);
     const accountKey = uid ? `uid_${uid}` : `guest_${deviceId}`;
     const prevAccountForSession = sessionAccounts.get(sessionId);
     const isNewSessionOrAccountSwitch = prevAccountForSession !== accountKey;
     sessionAccounts.set(sessionId, accountKey);
+
+    const prevHist = persisted.userHistory[accountKey];
+    const mergedStats: SessionStatsSummary | undefined =
+      incomingStats || prevHist?.statsSummary
+        ? {
+            totalShotsFired: Math.max(
+              incomingStats?.totalShotsFired || 0,
+              prevHist?.statsSummary?.totalShotsFired || 0
+            ),
+            totalFpsHits: Math.max(
+              incomingStats?.totalFpsHits || 0,
+              prevHist?.statsSummary?.totalFpsHits || 0
+            ),
+            totalCompletedCities: Math.max(
+              incomingStats?.totalCompletedCities || 0,
+              prevHist?.statsSummary?.totalCompletedCities || 0
+            ),
+            totalDestroyedBuildings: Math.max(
+              incomingStats?.totalDestroyedBuildings || 0,
+              prevHist?.statsSummary?.totalDestroyedBuildings || 0
+            ),
+            totalPlayTimeSec: Math.max(
+              incomingStats?.totalPlayTimeSec || 0,
+              prevHist?.statsSummary?.totalPlayTimeSec || 0
+            ),
+            rankScore: Math.max(
+              incomingStats?.rankScore || 0,
+              prevHist?.statsSummary?.rankScore || 0
+            ),
+          }
+        : undefined;
 
     const existingKick = kickedSessions.get(sessionId);
     if (!existingKick) {
@@ -442,16 +566,22 @@ async function startServer() {
         playMode,
         firstSeenAtMs: prevSession?.firstSeenAtMs || now,
         lastSeenAtMs: now,
+        statsSummary: mergedStats,
       });
     } else {
       liveSessions.delete(sessionId);
     }
 
-    const prevHist = persisted.userHistory[accountKey];
+    const resolvedLastIp =
+      ip !== 'unknown'
+        ? ip
+        : prevHist?.lastIp && prevHist.lastIp !== 'unknown'
+          ? prevHist.lastIp
+          : 'unknown';
     const ipSet = new Set<string>(prevHist?.ipHistory || []);
-    if (ip !== 'unknown') {
-      ipSet.delete(ip);
-      ipSet.add(ip);
+    if (resolvedLastIp !== 'unknown') {
+      ipSet.delete(resolvedLastIp);
+      ipSet.add(resolvedLastIp);
     }
     const nextIpHistory = Array.from(ipSet).slice(-15);
 
@@ -462,7 +592,7 @@ async function startServer() {
       playerName,
       email: email || prevHist?.email || null,
       isAuthenticated: isAuthenticated || Boolean(prevHist?.isAuthenticated && uid),
-      lastIp: ip,
+      lastIp: resolvedLastIp,
       ipHistory: nextIpHistory,
       loginCount: (prevHist?.loginCount || 0) + (shouldIncrementLogin ? 1 : 0),
       firstLoginAtMs: prevHist?.firstLoginAtMs || now,
@@ -470,6 +600,7 @@ async function startServer() {
       lastSeenAtMs: now,
       lastCity: currentCity,
       lastPlayMode: playMode,
+      statsSummary: mergedStats,
     };
     scheduleSaveState(persisted);
 
@@ -578,8 +709,9 @@ async function startServer() {
     }
 
     loginAttemptsByIp.delete(ip);
-    const { token, expiresAtMs } = issueAdminToken();
+    const { token, expiresAtMs } = issueAdminToken(signingSecret);
     pushAudit('ADMIN_LOGIN', '관리자 콘솔 접속 인증 성공', ip);
+    saveStateNow(persisted);
     res.json({ ok: true, token, expiresAtMs });
   });
 
@@ -604,7 +736,7 @@ async function startServer() {
 
     const historyList = Object.values(persisted.userHistory)
       .map((u) => {
-        const ban = findActiveBan(u.lastIp, u.uid);
+        const ban = findActiveBan(u.lastIp, u.uid, u.ipHistory || []);
         return {
           ...u,
           isOnlineNow: onlineAccountKeys.has(u.accountKey),
@@ -627,6 +759,7 @@ async function startServer() {
 
     res.json({
       ok: true,
+      mode: 'server',
       serverTimeMs: now,
       liveSessions: liveList,
       userHistory: historyList,
@@ -710,10 +843,9 @@ async function startServer() {
     if (persisted.bans.length > 300) {
       persisted.bans.length = 300;
     }
-    scheduleSaveState(persisted);
-
     const targetDesc = [targetName, newBan.targetIp, newBan.targetUid].filter(Boolean).join(' / ');
     pushAudit('BAN_CREATE', `[${type.toUpperCase()}] ${targetDesc} (${reason})`, actorIp);
+    saveStateNow(persisted);
     res.json({ ok: true, ban: newBan });
   });
 
@@ -727,12 +859,12 @@ async function startServer() {
     }
     ban.active = false;
     ban.unbannedAtMs = Date.now();
-    scheduleSaveState(persisted);
     pushAudit(
       'BAN_REVOKE',
       `[${ban.type.toUpperCase()}] ${ban.targetName || ban.targetIp || ban.targetUid} 차단 해제`,
       actorIp
     );
+    saveStateNow(persisted);
     res.json({ ok: true, ban });
   });
 
@@ -745,12 +877,12 @@ async function startServer() {
       return;
     }
     const [removed] = persisted.bans.splice(idx, 1);
-    scheduleSaveState(persisted);
     pushAudit(
       'BAN_DELETE',
       `차단 이력 삭제: ${removed.targetName || removed.targetIp || removed.targetUid}`,
       actorIp
     );
+    saveStateNow(persisted);
     res.json({ ok: true });
   });
 
@@ -842,13 +974,12 @@ async function startServer() {
     };
     persisted.announcements.unshift(ann);
     if (persisted.announcements.length > 100) persisted.announcements.length = 100;
-    scheduleSaveState(persisted);
-
     const scheduleLabel =
       scheduledAtMs > now + 5_000
         ? `예약 (${new Date(scheduledAtMs).toLocaleString('ko-KR')})`
         : '즉시 발송';
     pushAudit('ANNOUNCEMENT_CREATE', `[${scheduleLabel}] ${title}: ${message}`, actorIp);
+    saveStateNow(persisted);
     res.json({ ok: true, announcement: ann });
   });
 
@@ -867,8 +998,8 @@ async function startServer() {
     if (typeof body.scheduledAtMs === 'number' && Number.isFinite(body.scheduledAtMs)) {
       ann.scheduledAtMs = Math.round(body.scheduledAtMs);
     }
-    scheduleSaveState(persisted);
     pushAudit('ANNOUNCEMENT_UPDATE', `${ann.title} 상태 변경 (active=${ann.active})`, actorIp);
+    saveStateNow(persisted);
     res.json({ ok: true, announcement: ann });
   });
 
@@ -881,8 +1012,8 @@ async function startServer() {
       return;
     }
     const [removed] = persisted.announcements.splice(idx, 1);
-    scheduleSaveState(persisted);
     pushAudit('ANNOUNCEMENT_DELETE', `공지 삭제: ${removed.title}`, actorIp);
+    saveStateNow(persisted);
     res.json({ ok: true });
   });
 
@@ -899,8 +1030,8 @@ async function startServer() {
       message,
       updatedAtMs: Date.now(),
     };
-    scheduleSaveState(persisted);
     pushAudit('MAINTENANCE_TOGGLE', `점검 모드 ${enabled ? '활성화' : '해제'}`, actorIp);
+    saveStateNow(persisted);
     res.json({ ok: true, maintenance: persisted.maintenance });
   });
 
@@ -917,9 +1048,17 @@ async function startServer() {
     if (hide) next.add(recordId);
     else next.delete(recordId);
     persisted.hiddenRecordIds = Array.from(next).slice(0, 200);
-    scheduleSaveState(persisted);
     pushAudit('RECORD_MODERATE', `파괴 기록 ${hide ? '숨김/제거' : '복구'}: ${recordId}`, actorIp);
+    saveStateNow(persisted);
     res.json({ ok: true, hiddenRecordIds: persisted.hiddenRecordIds });
+  });
+
+  app.post('/api/admin/audit/clear', requireAdmin, (req, res) => {
+    const actorIp = extractClientIp(req);
+    persisted.auditLogs = [];
+    pushAudit('AUDIT_CLEAR', '이전 감사 로그 기록 정리됨', actorIp);
+    saveStateNow(persisted);
+    res.json({ ok: true, auditLogs: persisted.auditLogs });
   });
 
   app.get('/api/place-search', async (req, res) => {
